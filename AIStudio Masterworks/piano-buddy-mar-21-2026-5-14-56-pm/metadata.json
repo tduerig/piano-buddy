@@ -1,0 +1,7 @@
+{
+  "name": "Piano Buddy",
+  "description": "An interactive piano game that listens to you play, transcribes sheet music, and turns learning into a fun, gamified experience.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}

@@ -1,0 +1,368 @@
+import { nameToMidi } from '../dsp/musicTheory';
+import { SheetNote, SheetSong, StaffHand } from './types';
+
+function n(
+  idPrefix: string,
+  idx: number,
+  name: string,
+  beat: number,
+  durationBeats: number,
+  hand: StaffHand = 'treble',
+  finger?: number,
+): SheetNote {
+  return {
+    id: `${idPrefix}-${idx}`,
+    name,
+    midi: nameToMidi(name),
+    beat,
+    durationBeats,
+    hand,
+    finger,
+  };
+}
+
+function buildNotes(
+  prefix: string,
+  raw: Array<[string, number, number, StaffHand?, number?]>,
+): SheetNote[] {
+  return raw
+    .map(([name, beat, dur, hand = 'treble', finger], idx) =>
+      n(prefix, idx, name, beat, dur, hand, finger),
+    )
+    .sort((a, b) => a.beat - b.beat || a.midi - b.midi);
+}
+
+export const SONG_TWINKLE: SheetSong = {
+  id: 'twinkle-grand',
+  title: 'Twinkle Twinkle Little Star',
+  composer: 'Traditional',
+  difficulty: 'Beginner',
+  bpm: 92,
+  timeSignature: [4, 4],
+  keySignatureFifths: 0,
+  keyName: 'C Major',
+  measuresPerSystem: 4,
+  description: 'Repeated notes with gentle left-hand bass roots — ideal for sight-reading & onset accuracy.',
+  notes: buildNotes('tw', [
+    // Measure 1
+    ['C4', 0, 1, 'treble', 1],
+    ['C3', 0, 2, 'bass', 5],
+    ['C4', 1, 1, 'treble', 1],
+    ['G4', 2, 1, 'treble', 5],
+    ['G3', 2, 2, 'bass', 1],
+    ['G4', 3, 1, 'treble', 5],
+    // Measure 2
+    ['A4', 4, 1, 'treble', 5],
+    ['F3', 4, 2, 'bass', 2],
+    ['A4', 5, 1, 'treble', 5],
+    ['G4', 6, 2, 'treble', 4],
+    ['C3', 6, 2, 'bass', 5],
+    // Measure 3
+    ['F4', 8, 1, 'treble', 4],
+    ['F3', 8, 2, 'bass', 2],
+    ['F4', 9, 1, 'treble', 4],
+    ['E4', 10, 1, 'treble', 3],
+    ['C3', 10, 2, 'bass', 5],
+    ['E4', 11, 1, 'treble', 3],
+    // Measure 4
+    ['D4', 12, 1, 'treble', 2],
+    ['G3', 12, 2, 'bass', 1],
+    ['D4', 13, 1, 'treble', 2],
+    ['C4', 14, 2, 'treble', 1],
+    ['C3', 14, 2, 'bass', 5],
+  ]),
+};
+
+export const SONG_ODE_TO_JOY: SheetSong = {
+  id: 'ode-to-joy',
+  title: 'Ode to Joy',
+  composer: 'L. van Beethoven',
+  difficulty: 'Beginner',
+  bpm: 100,
+  timeSignature: [4, 4],
+  keySignatureFifths: 0,
+  keyName: 'C Major',
+  measuresPerSystem: 4,
+  description: 'Stepwise five-finger melody paired with classic whole-note bass harmonies.',
+  notes: buildNotes('ode', [
+    // System 1: Measures 1-4
+    ['E4', 0, 1, 'treble', 3],
+    ['C3', 0, 4, 'bass', 5],
+    ['E4', 1, 1, 'treble', 3],
+    ['F4', 2, 1, 'treble', 4],
+    ['G4', 3, 1, 'treble', 5],
+
+    ['G4', 4, 1, 'treble', 5],
+    ['G3', 4, 4, 'bass', 1],
+    ['F4', 5, 1, 'treble', 4],
+    ['E4', 6, 1, 'treble', 3],
+    ['D4', 7, 1, 'treble', 2],
+
+    ['C4', 8, 1, 'treble', 1],
+    ['C3', 8, 4, 'bass', 5],
+    ['C4', 9, 1, 'treble', 1],
+    ['D4', 10, 1, 'treble', 2],
+    ['E4', 11, 1, 'treble', 3],
+
+    ['E4', 12, 1.5, 'treble', 3],
+    ['G3', 12, 4, 'bass', 1],
+    ['D4', 13.5, 0.5, 'treble', 2],
+    ['D4', 14, 2, 'treble', 2],
+
+    // System 2: Measures 5-8
+    ['E4', 16, 1, 'treble', 3],
+    ['C3', 16, 4, 'bass', 5],
+    ['E4', 17, 1, 'treble', 3],
+    ['F4', 18, 1, 'treble', 4],
+    ['G4', 19, 1, 'treble', 5],
+
+    ['G4', 20, 1, 'treble', 5],
+    ['G3', 20, 4, 'bass', 1],
+    ['F4', 21, 1, 'treble', 4],
+    ['E4', 22, 1, 'treble', 3],
+    ['D4', 23, 1, 'treble', 2],
+
+    ['C4', 24, 1, 'treble', 1],
+    ['C3', 24, 2, 'bass', 5],
+    ['C4', 25, 1, 'treble', 1],
+    ['D4', 26, 1, 'treble', 2],
+    ['G3', 26, 2, 'bass', 1],
+    ['E4', 27, 1, 'treble', 3],
+
+    ['D4', 28, 1.5, 'treble', 2],
+    ['G3', 28, 2, 'bass', 1],
+    ['C4', 29.5, 0.5, 'treble', 1],
+    ['C4', 30, 2, 'treble', 1],
+    ['C3', 30, 2, 'bass', 5],
+  ]),
+};
+
+export const SONG_CHORD_PROGRESSION: SheetSong = {
+  id: 'pop-chords-1564',
+  title: 'Four-Chord Groove (I – V – vi – IV)',
+  composer: 'Piano Buddy Studio',
+  difficulty: 'Chords',
+  bpm: 84,
+  timeSignature: [4, 4],
+  keySignatureFifths: 0,
+  keyName: 'C Major',
+  measuresPerSystem: 4,
+  description: 'Full 3-note triads in the right hand with root octaves in the left — tests real polyphonic hearing.',
+  notes: buildNotes('ch', [
+    // Measure 1: C Major
+    ['C3', 0, 4, 'bass', 5],
+    ['C4', 0, 2, 'treble', 1],
+    ['E4', 0, 2, 'treble', 3],
+    ['G4', 0, 2, 'treble', 5],
+    ['C4', 2, 2, 'treble', 1],
+    ['E4', 2, 2, 'treble', 3],
+    ['G4', 2, 2, 'treble', 5],
+
+    // Measure 2: G Major
+    ['G2', 4, 4, 'bass', 5],
+    ['B3', 4, 2, 'treble', 1],
+    ['D4', 4, 2, 'treble', 2],
+    ['G4', 4, 2, 'treble', 5],
+    ['B3', 6, 2, 'treble', 1],
+    ['D4', 6, 2, 'treble', 2],
+    ['G4', 6, 2, 'treble', 5],
+
+    // Measure 3: A Minor
+    ['A2', 8, 4, 'bass', 5],
+    ['C4', 8, 2, 'treble', 1],
+    ['E4', 8, 2, 'treble', 3],
+    ['A4', 8, 2, 'treble', 5],
+    ['C4', 10, 2, 'treble', 1],
+    ['E4', 10, 2, 'treble', 3],
+    ['A4', 10, 2, 'treble', 5],
+
+    // Measure 4: F Major -> C Resolution
+    ['F2', 12, 2, 'bass', 5],
+    ['C4', 12, 2, 'treble', 1],
+    ['F4', 12, 2, 'treble', 3],
+    ['A4', 12, 2, 'treble', 5],
+    ['C3', 14, 2, 'bass', 5],
+    ['C4', 14, 2, 'treble', 1],
+    ['E4', 14, 2, 'treble', 3],
+    ['G4', 14, 2, 'treble', 5],
+  ]),
+};
+
+export const SONG_MINUET_G: SheetSong = {
+  id: 'minuet-in-g',
+  title: 'Minuet in G (Excerpt)',
+  composer: 'Christian Petzold / J.S. Bach',
+  difficulty: 'Classical',
+  bpm: 108,
+  timeSignature: [3, 4],
+  keySignatureFifths: 1,
+  keyName: 'G Major',
+  measuresPerSystem: 4,
+  description: '3/4 waltz meter with F# key signature and independent bass accompaniment.',
+  notes: buildNotes('min', [
+    // Measure 1
+    ['D5', 0, 1, 'treble', 5],
+    ['G3', 0, 2, 'bass', 3],
+    ['G4', 1, 0.5, 'treble', 1],
+    ['A4', 1.5, 0.5, 'treble', 2],
+    ['B4', 2, 0.5, 'treble', 3],
+    ['A3', 2, 1, 'bass', 2],
+    ['C5', 2.5, 0.5, 'treble', 4],
+    // Measure 2
+    ['D5', 3, 1, 'treble', 5],
+    ['B3', 3, 3, 'bass', 1],
+    ['G4', 4, 1, 'treble', 1],
+    ['G4', 5, 1, 'treble', 1],
+    // Measure 3
+    ['E5', 6, 1, 'treble', 5],
+    ['C4', 6, 3, 'bass', 1],
+    ['C5', 7, 0.5, 'treble', 3],
+    ['D5', 7.5, 0.5, 'treble', 4],
+    ['E5', 8, 0.5, 'treble', 5],
+    ['F#5', 8.5, 0.5, 'treble', 5],
+    // Measure 4
+    ['G5', 9, 1, 'treble', 5],
+    ['B3', 9, 3, 'bass', 2],
+    ['G4', 10, 1, 'treble', 1],
+    ['G4', 11, 1, 'treble', 1],
+    // Measure 5
+    ['C5', 12, 1, 'treble', 4],
+    ['A3', 12, 3, 'bass', 3],
+    ['D5', 13, 0.5, 'treble', 5],
+    ['C5', 13.5, 0.5, 'treble', 4],
+    ['B4', 14, 0.5, 'treble', 3],
+    ['A4', 14.5, 0.5, 'treble', 2],
+    // Measure 6
+    ['B4', 15, 1, 'treble', 3],
+    ['G3', 15, 3, 'bass', 4],
+    ['C5', 16, 0.5, 'treble', 4],
+    ['B4', 16.5, 0.5, 'treble', 3],
+    ['A4', 17, 0.5, 'treble', 2],
+    ['G4', 17.5, 0.5, 'treble', 1],
+    // Measure 7
+    ['F#4', 18, 1, 'treble', 2],
+    ['D3', 18, 3, 'bass', 5],
+    ['G4', 19, 0.5, 'treble', 3],
+    ['A4', 19.5, 0.5, 'treble', 4],
+    ['B4', 20, 0.5, 'treble', 5],
+    ['G4', 20.5, 0.5, 'treble', 1],
+    // Measure 8
+    ['A4', 21, 3, 'treble', 2],
+    ['D3', 21, 3, 'bass', 5],
+  ]),
+};
+
+export const SONG_PRELUDE_C: SheetSong = {
+  id: 'prelude-in-c',
+  title: 'Prelude in C (Arpeggio Study)',
+  composer: 'J.S. Bach',
+  difficulty: 'Intermediate',
+  bpm: 80,
+  timeSignature: [4, 4],
+  keySignatureFifths: 0,
+  keyName: 'C Major',
+  measuresPerSystem: 4,
+  description: 'Flowing broken chords spanning Bass and Treble staves with overlapping piano sustain.',
+  notes: buildNotes('pre', [
+    // Measure 1: C major arpeggio
+    ['C4', 0, 2, 'bass', 2],
+    ['E4', 0.5, 1.5, 'bass', 1],
+    ['G4', 1, 0.5, 'treble', 1],
+    ['C5', 1.5, 0.5, 'treble', 3],
+    ['E5', 2, 0.5, 'treble', 5],
+    ['G4', 2.5, 0.5, 'treble', 1],
+    ['C5', 3, 0.5, 'treble', 3],
+    ['E5', 3.5, 0.5, 'treble', 5],
+    // Measure 2: Dm7/C
+    ['C4', 4, 2, 'bass', 2],
+    ['D4', 4.5, 1.5, 'bass', 1],
+    ['A4', 5, 0.5, 'treble', 1],
+    ['D5', 5.5, 0.5, 'treble', 3],
+    ['F5', 6, 0.5, 'treble', 5],
+    ['A4', 6.5, 0.5, 'treble', 1],
+    ['D5', 7, 0.5, 'treble', 3],
+    ['F5', 7.5, 0.5, 'treble', 5],
+    // Measure 3: G7/B
+    ['B3', 8, 2, 'bass', 2],
+    ['D4', 8.5, 1.5, 'bass', 1],
+    ['G4', 9, 0.5, 'treble', 1],
+    ['D5', 9.5, 0.5, 'treble', 3],
+    ['F5', 10, 0.5, 'treble', 5],
+    ['G4', 10.5, 0.5, 'treble', 1],
+    ['D5', 11, 0.5, 'treble', 3],
+    ['F5', 11.5, 0.5, 'treble', 5],
+    // Measure 4: C resolution
+    ['C4', 12, 4, 'bass', 2],
+    ['E4', 12, 4, 'treble', 1],
+    ['G4', 12, 4, 'treble', 3],
+    ['C5', 12, 4, 'treble', 5],
+  ]),
+};
+
+export const SONG_HAPPY_BIRTHDAY: SheetSong = {
+  id: 'happy-birthday',
+  title: 'Happy Birthday',
+  composer: 'Traditional',
+  difficulty: 'Beginner',
+  bpm: 104,
+  timeSignature: [3, 4],
+  keySignatureFifths: -1,
+  keyName: 'F Major',
+  measuresPerSystem: 4,
+  description: '3/4 party favorite in F Major (with Bb!) and easy left-hand waltz roots.',
+  notes: buildNotes('hb', [
+    // Measure 1
+    ['C4', 0, 0.5, 'treble', 1],
+    ['C4', 0.5, 0.5, 'treble', 1],
+    ['D4', 1, 1, 'treble', 2],
+    ['F3', 1, 2, 'bass', 2],
+    ['C4', 2, 1, 'treble', 1],
+    // Measure 2
+    ['F4', 3, 1, 'treble', 4],
+    ['F3', 3, 1, 'bass', 2],
+    ['E4', 4, 2, 'treble', 3],
+    ['C3', 4, 2, 'bass', 5],
+    // Measure 3
+    ['C4', 6, 0.5, 'treble', 1],
+    ['C4', 6.5, 0.5, 'treble', 1],
+    ['D4', 7, 1, 'treble', 2],
+    ['C3', 7, 2, 'bass', 5],
+    ['C4', 8, 1, 'treble', 1],
+    // Measure 4
+    ['G4', 9, 1, 'treble', 5],
+    ['C3', 9, 1, 'bass', 5],
+    ['F4', 10, 2, 'treble', 4],
+    ['F3', 10, 2, 'bass', 2],
+    // Measure 5
+    ['C4', 12, 0.5, 'treble', 1],
+    ['C4', 12.5, 0.5, 'treble', 1],
+    ['C5', 13, 1, 'treble', 5],
+    ['F3', 13, 2, 'bass', 2],
+    ['A4', 14, 1, 'treble', 3],
+    // Measure 6
+    ['F4', 15, 1, 'treble', 2],
+    ['Bb2', 15, 3, 'bass', 5],
+    ['E4', 16, 1, 'treble', 2],
+    ['D4', 17, 1, 'treble', 1],
+    // Measure 7
+    ['Bb4', 18, 0.5, 'treble', 4],
+    ['Bb4', 18.5, 0.5, 'treble', 4],
+    ['A4', 19, 1, 'treble', 3],
+    ['C3', 19, 2, 'bass', 5],
+    ['F4', 20, 1, 'treble', 1],
+    // Measure 8
+    ['G4', 21, 1, 'treble', 2],
+    ['C3', 21, 1, 'bass', 5],
+    ['F4', 22, 2, 'treble', 1],
+    ['F3', 22, 2, 'bass', 2],
+  ]),
+};
+
+export const SONG_LIBRARY: SheetSong[] = [
+  SONG_TWINKLE,
+  SONG_ODE_TO_JOY,
+  SONG_CHORD_PROGRESSION,
+  SONG_MINUET_G,
+  SONG_PRELUDE_C,
+  SONG_HAPPY_BIRTHDAY,
+];

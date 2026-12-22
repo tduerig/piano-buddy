@@ -1,0 +1,166 @@
+import React, { useMemo } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { isBlackKey, midiToName } from '../dsp/musicTheory';
+
+export interface CompactKeyboardProps {
+  startMidi?: number; // default 41 (F2)
+  endMidi?: number; // default 84 (C6)
+  activeMidis: Set<number>;
+  targetMidis: Set<number>;
+  wrongMidi: number | null;
+  onPressKey: (midi: number) => void;
+  onReleaseKey?: (midi: number) => void;
+  height?: number;
+}
+
+export const CompactKeyboard: React.FC<CompactKeyboardProps> = ({
+  startMidi = 41, // F2
+  endMidi = 84, // C6
+  activeMidis,
+  targetMidis,
+  wrongMidi,
+  onPressKey,
+  onReleaseKey,
+  height = 84,
+}) => {
+  const { whiteKeys, blackKeys } = useMemo(() => {
+    const whites: Array<{ midi: number; name: string; index: number }> = [];
+    const blacks: Array<{ midi: number; name: string; whiteIndexBefore: number }> = [];
+
+    for (let m = startMidi; m <= endMidi; m++) {
+      if (isBlackKey(m)) {
+        blacks.push({
+          midi: m,
+          name: midiToName(m),
+          whiteIndexBefore: whites.length,
+        });
+      } else {
+        whites.push({
+          midi: m,
+          name: midiToName(m),
+          index: whites.length,
+        });
+      }
+    }
+    return { whiteKeys: whites, blackKeys: blacks };
+  }, [startMidi, endMidi]);
+
+  const whiteCount = whiteKeys.length;
+  const whitePct = 100 / Math.max(1, whiteCount);
+
+  return (
+    <View style={[styles.container, { height }]}>
+      <View style={styles.whiteRow}>
+        {whiteKeys.map((k) => {
+          const isActive = activeMidis.has(k.midi);
+          const isTarget = targetMidis.has(k.midi);
+          const isWrong = wrongMidi === k.midi;
+          const isMiddleC = k.midi === 60;
+
+          let bg = '#F8FAFC';
+          if (isWrong) bg = '#FDA4AF';
+          else if (isActive && isTarget) bg = '#34D399';
+          else if (isActive) bg = '#38BDF8';
+          else if (isTarget) bg = '#BFDBFE';
+
+          return (
+            <Pressable
+              key={k.midi}
+              onPressIn={() => onPressKey(k.midi)}
+              onPressOut={() => onReleaseKey?.(k.midi)}
+              style={[styles.whiteKey, { backgroundColor: bg }]}
+            >
+              {isTarget && <View style={styles.targetDot} />}
+              {(isMiddleC || k.name.startsWith('C')) && (
+                <Text style={[styles.keyLabel, isMiddleC && styles.middleCLabel]}>
+                  {k.name}
+                </Text>
+              )}
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {/* Black keys positioned accurately on boundaries */}
+      {blackKeys.map((k) => {
+        const isActive = activeMidis.has(k.midi);
+        const isTarget = targetMidis.has(k.midi);
+        const isWrong = wrongMidi === k.midi;
+
+        let bg = '#1E293B';
+        if (isWrong) bg = '#E11D48';
+        else if (isActive && isTarget) bg = '#059669';
+        else if (isActive) bg = '#0284C7';
+        else if (isTarget) bg = '#2563EB';
+
+        const leftPct = k.whiteIndexBefore * whitePct - whitePct * 0.32;
+        return (
+          <Pressable
+            key={k.midi}
+            onPressIn={() => onPressKey(k.midi)}
+            onPressOut={() => onReleaseKey?.(k.midi)}
+            style={[
+              styles.blackKey,
+              {
+                left: `${leftPct}%`,
+                width: `${whitePct * 0.64}%`,
+                height: height * 0.6,
+                backgroundColor: bg,
+              },
+            ]}
+          />
+        );
+      })}
+    </View>
+  );
+};
+
+const styles = StyleSheet.create({
+  container: {
+    width: '100%',
+    position: 'relative',
+    backgroundColor: '#0F172A',
+    borderRadius: 10,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  whiteRow: {
+    flex: 1,
+    flexDirection: 'row',
+  },
+  whiteKey: {
+    flex: 1,
+    height: '100%',
+    borderRightWidth: 1,
+    borderRightColor: '#CBD5E1',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    paddingBottom: 4,
+  },
+  blackKey: {
+    position: 'absolute',
+    top: 0,
+    zIndex: 10,
+    borderBottomLeftRadius: 5,
+    borderBottomRightRadius: 5,
+    borderWidth: 1,
+    borderColor: '#0F172A',
+  },
+  targetDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: '#2563EB',
+    marginBottom: 4,
+  },
+  keyLabel: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: '#64748B',
+  },
+  middleCLabel: {
+    color: '#D97706',
+    fontWeight: '900',
+  },
+});

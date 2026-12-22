@@ -1,0 +1,48 @@
+name: Publish Web Build for Homey
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Export Expo Web bundle
+        env:
+          EXPO_NO_TELEMETRY: "1"
+        run: npx expo export --platform web
+
+      - name: Stamp build metadata & package tarball
+        run: |
+          printf '{"commit":"%s","synced_at":"%s"}\n' \
+            "${GITHUB_SHA}" \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > dist/meta.json
+          tar -czf web-dist.tar.gz -C dist .
+
+      - name: Publish rolling latest-main release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest-main >/dev/null 2>&1; then
+            gh release upload latest-main web-dist.tar.gz --clobber
+            gh release edit latest-main --notes "Latest main build: ${GITHUB_SHA}"
+          else
+            gh release create latest-main web-dist.tar.gz \
+              --title "Latest Main Web Build (Homey)" \
+              --notes "Latest main build: ${GITHUB_SHA}"
+          fi
