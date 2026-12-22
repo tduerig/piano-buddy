@@ -65,7 +65,10 @@
       "reactCompiler": true
     },
     "extra": {
-      "router": {}
+      "router": {},
+      "eas": {
+        "projectId": "42100b7a-c2a2-4cfc-b339-63731f626dc8"
+      }
     },
     "owner": "tduerig"
   }
