@@ -235,15 +235,17 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
     currentBeat <= systemEndBeat + 0.05;
   const playheadX = beatToX(currentBeat);
 
-  // Live heard ghost notes plotted at playhead X (or center in freeplay)
+  // Live heard ghost notes plotted at playhead X (or center in freeplay).
+  // In Wait/Flow modes, printed notes already highlight emerald green on hit and live keys light on
+  // the bottom keyboard — plotting every lingering sustain note on top of the sheet clutters reading,
+  // so only plot genuine wrong-note hints on the staff during Wait/Flow while plotting all notes in Free Play.
   const ghostX = mode === 'freeplay' ? musicStartX + musicWidth * 0.5 : playheadX;
   const ghostMidis = useMemo(() => {
-    const list = [...liveHeardMidis];
-    if (wrongHeardMidi !== null && !list.includes(wrongHeardMidi)) {
-      list.push(wrongHeardMidi);
+    if (mode === 'freeplay') {
+      return [...liveHeardMidis];
     }
-    return list;
-  }, [liveHeardMidis, wrongHeardMidi]);
+    return wrongHeardMidi !== null ? [wrongHeardMidi] : [];
+  }, [liveHeardMidis, mode, wrongHeardMidi]);
 
   const preferFlats = song.keySignatureFifths < 0;
 

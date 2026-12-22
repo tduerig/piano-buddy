@@ -101,6 +101,7 @@ export default function PianoBuddyApp() {
   const songRef = useRef(song);
   const chordGroupsRef = useRef(chordGroups);
   const waitSatisfiedNoteIdsRef = useRef<Set<string>>(new Set());
+  const recentHitNotesRef = useRef<Array<{ midi: number; ts: number }>>([]);
   const wrongNotesByMeasureRef = useRef<Record<number, Array<{ expected: number; heard: number }>>>({});
   const wrongTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastMetronomeBeatRef = useRef<number>(-1);
@@ -188,6 +189,7 @@ export default function PianoBuddyApp() {
       setWrongHeardMidi(null);
       setManualSystemIndex(null);
       waitSatisfiedNoteIdsRef.current.clear();
+      recentHitNotesRef.current = [];
       wrongNotesByMeasureRef.current = {};
       lastMetronomeBeatRef.current = -1;
     },
@@ -228,6 +230,11 @@ export default function PianoBuddyApp() {
         );
 
         if (match) {
+          const nowMs = Date.now();
+          recentHitNotesRef.current = [
+            ...recentHitNotesRef.current.filter((h) => nowMs - h.ts < 850),
+            { midi: match.midi, ts: nowMs },
+          ];
           waitSatisfiedNoteIdsRef.current.add(match.id);
           const nextOutcomes: Record<string, NoteOutcome> = {
             ...outcomesRef.current,
@@ -291,8 +298,21 @@ export default function PianoBuddyApp() {
           );
           if (pendingNotes.length === 0) return;
 
-          // Ignore octave-harmonic bounce if already satisfied in this same group
-          if (group.notes.some((n) => n.midi === ev.midi)) return;
+          // Ignore exact rebound OR acoustic octave/12th harmonic echoes (±12, ±24, +19) of
+          // already-satisfied notes in this group or notes genuinely hit within the last 750ms!
+          const nowMs = Date.now();
+          const recentHits = recentHitNotesRef.current.filter((h) => nowMs - h.ts < 750);
+          recentHitNotesRef.current = recentHits;
+          const isHarmonicEchoOf = (refMidi: number) => {
+            const diff = ev.midi - refMidi;
+            return diff === 0 || Math.abs(diff) === 12 || Math.abs(diff) === 24 || diff === 19;
+          };
+          if (
+            group.notes.some((n) => waitSatisfiedNoteIdsRef.current.has(n.id) && isHarmonicEchoOf(n.midi)) ||
+            recentHits.some((h) => isHarmonicEchoOf(h.midi))
+          ) {
+            return;
+          }
 
           const nearestTarget = pendingNotes.reduce((best, n) =>
             Math.abs(n.midi - ev.midi) < Math.abs(best.midi - ev.midi) ? n : best,

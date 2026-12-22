@@ -413,6 +413,7 @@ export class PolyphonicPianoDetector {
     // Iterative envelope-bounded harmonic-subtraction extraction
     const pickedCandidates: CandidateScore[] = [];
     const pickedMidiSet = new Set<number>();
+    const frameAttackBoost = this.prevFrameRms > 1e-5 ? rms / this.prevFrameRms : 1.0;
 
     if (rms > 0.0025) {
       let strongestSalience = 0;
@@ -456,7 +457,14 @@ export class PolyphonicPianoDetector {
         if (iter === 0) {
           strongestSalience = best.salience;
         } else {
-          if (best.salience < strongestSalience * this.polyphonyRelativeFloor) {
+          const isRichInnerChordNote =
+            best.matchedHarmonics >= 4 &&
+            best.upperHarmonicEnergy >= best.fundamentalEnergy * 0.35 &&
+            best.meanProminence >= 4.0;
+          const relFloor = isRichInnerChordNote
+            ? Math.min(this.polyphonyRelativeFloor, 0.15)
+            : this.polyphonyRelativeFloor;
+          if (best.salience < strongestSalience * relFloor) {
             break;
           }
           const isAdjacentSkirt =
@@ -473,25 +481,85 @@ export class PolyphonicPianoDetector {
             this.subtractHarmonicTemplate(best, res, binHz, 0.75);
             continue;
           }
-          // Reject 2nd/3rd harmonic residual ghosts above an already-picked OR currently-ringing mid/treble note,
-          // while preserving true Bass+Treble simultaneous octaves (e.g. C3+C4, G3+G4)!
+          // Reject 2nd/3rd harmonic residual ghosts ABOVE an already-picked OR currently-ringing note,
+          // while preserving genuine Bass+Treble simultaneous octaves (e.g. C3+C4, G3+G4)!
           const parentOct = pickedCandidates.find((c) => c.midi === best!.midi - 12);
           const parentTwelfth = pickedCandidates.find((c) => c.midi === best!.midi - 19);
           const harmonicParent = parentOct ?? parentTwelfth;
           const activeOctIdx = best.midi - 12 - this.minMidi;
           const activeTwelfthIdx = best.midi - 19 - this.minMidi;
+          const activeOctState = activeOctIdx >= 0 ? this.noteStates[activeOctIdx] : null;
+          const activeTwelfthState = activeTwelfthIdx >= 0 ? this.noteStates[activeTwelfthIdx] : null;
           const ringingParentPeak = Math.max(
-            activeOctIdx >= 0 && this.noteStates[activeOctIdx].active ? this.noteStates[activeOctIdx].peakEnergy : 0,
-            activeTwelfthIdx >= 0 && this.noteStates[activeTwelfthIdx].active ? this.noteStates[activeTwelfthIdx].peakEnergy : 0,
+            activeOctState?.active ? activeOctState.peakEnergy : 0,
+            activeTwelfthState?.active ? activeTwelfthState.peakEnergy : 0,
           );
           const parentRefSalience = Math.max(harmonicParent?.salience ?? 0, ringingParentPeak);
           if (parentRefSalience > 0) {
-            const ghostRatio = best.midi >= 72 ? 0.64 : best.midi >= 70 ? 0.56 : 0.25;
+            // Genuine simultaneous octaves (e.g. C3+C4, G3+G4) retain rich independent upper harmonics
+            // (k=2,3,4 of the upper note) after the bass note is subtracted; a bright upright's k=2
+            // leak is dominated by a single residual peak at 2*f0 with tiny upper harmonics!
+            const isAlreadyActive = this.noteStates[best.midi - this.minMidi].active;
+            const hasRichIndependentHarmonics =
+              best.matchedHarmonics >= 3 &&
+              best.upperHarmonicEnergy >= best.fundamentalEnergy * 0.35;
+            let ghostRatio = best.midi >= 72 ? 0.64 : best.midi >= 70 ? 0.56 : 0.16;
+            if (!hasRichIndependentHarmonics) {
+              ghostRatio = Math.max(ghostRatio, 0.58);
+            }
+            // Only treat as a delayed decaying-tail / AGC-pumped echo if the parent has ALREADY
+            // been ringing >250ms and there is no fresh hammer strike flux!
+            const parentAgeMs = Math.max(
+              activeOctState?.active ? timeMs - activeOctState.onsetTimeMs : 0,
+              activeTwelfthState?.active ? timeMs - activeTwelfthState.onsetTimeMs : 0,
+            );
+            if (!isAlreadyActive && parentAgeMs > 250 && fluxRatio < 1.15 && frameAttackBoost < 1.12) {
+              ghostRatio = Math.max(ghostRatio, 0.55);
+            }
             if (best.salience < parentRefSalience * ghostRatio) {
               this.subtractHarmonicTemplate(best, res, binHz, 0.85);
               continue;
             }
           }
+
+          // Reject sympathetic sub-octave echoes BELOW an already-picked OR currently-ringing note
+          // (e.g. playing C4/E4/A3 loudly excites sympathetic C3/E3/A2 soundboard resonance).
+          // Genuine two-hand octaves (C3+C4) have strong bass salience + real odd harmonics (k=3, k=5).
+          const upperOct = pickedCandidates.find((c) => c.midi === best!.midi + 12);
+          const upper2Oct = pickedCandidates.find((c) => c.midi === best!.midi + 24);
+          const upperOctIdx = best.midi + 12 - this.minMidi;
+          const upper2OctIdx = best.midi + 24 - this.minMidi;
+          const activeUpperOct =
+            upperOctIdx < this.numNotes && this.noteStates[upperOctIdx].active
+              ? this.noteStates[upperOctIdx]
+              : null;
+          const activeUpper2Oct =
+            upper2OctIdx < this.numNotes && this.noteStates[upper2OctIdx].active
+              ? this.noteStates[upper2OctIdx]
+              : null;
+          const upperRefSalience = Math.max(
+            upperOct?.salience ?? 0,
+            upper2Oct?.salience ?? 0,
+            activeUpperOct ? activeUpperOct.peakEnergy : 0,
+            activeUpper2Oct ? activeUpper2Oct.peakEnergy : 0,
+          );
+          if (upperRefSalience > 0) {
+            const isAlreadyActive = this.noteStates[best.midi - this.minMidi].active;
+            let subGhostRatio = best.oddHarmonicRatio < 0.36 ? 0.52 : 0.35;
+            const upperAgeMs = Math.max(
+              activeUpperOct ? timeMs - activeUpperOct.onsetTimeMs : 0,
+              activeUpper2Oct ? timeMs - activeUpper2Oct.onsetTimeMs : 0,
+            );
+            // Delayed sub-octave bloom on a dying tail (e.g. phone AGC pumping room resonance)
+            if (!isAlreadyActive && upperAgeMs > 250 && fluxRatio < 1.15 && frameAttackBoost < 1.12) {
+              subGhostRatio = Math.max(subGhostRatio, 0.58);
+            }
+            if (best.salience < upperRefSalience * subGhostRatio) {
+              this.subtractHarmonicTemplate(best, res, binHz, 0.70);
+              continue;
+            }
+          }
+
           // Reject isolated ultra-high overtone / glass-clink spikes (>= E6) when lower piano notes dominate
           if (best.midi >= 88 && best.salience < strongestSalience * 0.55) {
             this.subtractHarmonicTemplate(best, res, binHz, 0.80);
@@ -547,7 +615,6 @@ export class PolyphonicPianoDetector {
 
     const events: MidiNoteEvent[] = [];
     const activeNotes: ActiveDetectedNote[] = [];
-    const frameAttackBoost = this.prevFrameRms > 1e-5 ? rms / this.prevFrameRms : 1.0;
 
     for (let idx = 0; idx < this.numNotes; idx++) {
       const midi = this.minMidi + idx;
@@ -558,10 +625,12 @@ export class PolyphonicPianoDetector {
       const curUpper = detected ? detected.upperHarmonicEnergy : rawNoteUpper[idx];
 
       if (detected) {
-        // Pitch stationarity check during confirmation: gliding human speech shifts >18¢ per hop,
-        // while a rigid steel piano wire holds its pitch steady!
+        // Pitch stationarity check during confirmation: gliding human speech (low-to-moderate
+        // prominence) shifts >18¢ per hop, while razor-sharp piano needles (prominence >= 5.0)
+        // can shift ~20-30¢ on frame 1->2 solely from bass-octave lobe subtraction!
         const pitchStable =
           st.presentFrames === 0 ||
+          detected.meanProminence >= 5.0 ||
           Math.abs(detected.centsOffset - st.pendingCents) <= 18;
 
         if (!st.active && !pitchStable) {
@@ -578,7 +647,27 @@ export class PolyphonicPianoDetector {
         st.lastCentsOffset = detected.centsOffset;
 
         if (!st.active) {
+          // Block 1-frame fastStrike on sub-octave neighbors or on upper harmonic neighbors that lack
+          // rich independent upper harmonics (stops 1-frame hammer overtone ghosts while keeping crisp
+          // simultaneous 4-note chords like C3+C4+E4+G4!).
+          const hasSubOctaveNeighbor =
+            pickedMidiSet.has(midi + 12) ||
+            pickedMidiSet.has(midi + 24) ||
+            (midi + 12 <= this.maxMidi && this.noteStates[midi + 12 - this.minMidi].active);
+          const hasUpperHarmonicParent =
+            pickedMidiSet.has(midi - 12) ||
+            pickedMidiSet.has(midi - 19) ||
+            pickedMidiSet.has(midi - 24) ||
+            (midi - 12 >= this.minMidi && this.noteStates[midi - 12 - this.minMidi].active) ||
+            (midi - 19 >= this.minMidi && this.noteStates[midi - 19 - this.minMidi].active);
+          const richIndependent =
+            detected.matchedHarmonics >= 3 &&
+            detected.upperHarmonicEnergy >= detected.fundamentalEnergy * 0.35;
+          const blockFastStrike =
+            hasSubOctaveNeighbor || (hasUpperHarmonicParent && !richIndependent);
+
           const fastStrike =
+            !blockFastStrike &&
             detected.salience > this.minSalience * 2.6 &&
             detected.matchedHarmonics >= 3 &&
             detected.meanProminence >= 2.6 &&

@@ -271,9 +271,11 @@ export function useAudioInput({
         sampleRate: targetSr,
         channels: 1,
         encoding: 'pcm_16bit',
+        streamFormat: 'float32',
         interval: 22,
         keepAwake: true,
         enableProcessing: false,
+        keepFullAnalysis: false,
         output: {
           primary: { enabled: false },
         },
@@ -292,6 +294,8 @@ export function useAudioInput({
           let floatChunk: Float32Array;
           if (raw instanceof Float32Array) {
             floatChunk = raw;
+          } else if (Array.isArray(raw)) {
+            floatChunk = Float32Array.from(raw);
           } else if (raw instanceof Int16Array) {
             floatChunk = new Float32Array(raw.length);
             for (let i = 0; i < raw.length; i++) floatChunk[i] = raw[i] / 32768;
