@@ -19,3 +19,9 @@ yarn-error.*
 .env*.local
 *.tsbuildinfo
 web-dist.tar.gz
+/android
+/ios
+*.keystore
+*.aab
+*.apk
+signing.properties

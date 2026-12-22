@@ -36,6 +36,7 @@
     },
     "plugins": [
       "expo-router",
+      "./plugins/withReleaseSigning",
       [
         "@siteed/audio-studio",
         {
