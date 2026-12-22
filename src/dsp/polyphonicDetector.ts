@@ -42,32 +42,25 @@ export interface DspFrameSnapshot {
   minMidi: number;
   maxMidi: number;
   estimatedA4Hz: number;
+  /** Crystalline tonal-to-noise ratio (higher = cleaner piano signal over bar noise) */
+  tonalityScore: number;
 }
 
 export interface PolyphonicDetectorConfig {
   sampleRate: number;
-  fftSize?: number; // default 4096 (~42ms latency @ 48kHz)
+  fftSize?: number; // window size default 4096 zero-padded to 8192 (~54ms latency, 5.86 Hz/bin)
   hopSize?: number; // default 1024 (~21ms hop @ 48kHz)
   minMidi?: number; // default 36 (C2)
   maxMidi?: number; // default 96 (C7)
   maxPolyphony?: number; // default 6 simultaneous piano notes
-  /** Minimum absolute salience threshold above noise floor */
   minSalience?: number;
-  /** Minimum SNR ratio over adaptive noise floor */
   minSnrRatio?: number;
-  /** Ratio of secondary chord note salience relative to loudest note in frame */
   polyphonyRelativeFloor?: number;
-  /** Consecutive frames required to confirm a new note onset (reduces noise spikes) */
   onsetConfirmFrames?: number;
-  /** Frames a note must stay absent before emitting noteOff */
   releaseHoldFrames?: number;
-  /** Minimum ms between repeated attacks of the exact same key */
   minReattackMs?: number;
-  /** Multiplicative energy jump from decayed valley to trigger a repeated-note onset */
   reattackEnergyRatio?: number;
-  /** Max semitone/cent detune tolerance for old acoustic pianos (in cents) */
   detuneToleranceCents?: number;
-  /** Reference tuning (Hz) */
   a4Hz?: number;
 }
 
@@ -77,46 +70,53 @@ interface NoteTrackerState {
   absentFrames: number;
   onsetTimeMs: number;
   lastOnsetMs: number;
+  lastNoteOffMs: number;
+  lastPeakEnergy: number;
   smoothedEnergy: number;
   prevEnergy: number;
   prevFund: number;
   peakFund: number;
   minFundSincePeak: number;
-  /** True while note energy is still climbing to its initial hammer attack peak */
+  prevUpperHarm: number;
+  peakUpperHarm: number;
+  minUpperHarmSincePeak: number;
   inInitialAttack: boolean;
-  /** True once energy has meaningfully dipped below initial peak (eligible for re-attack) */
   hasDecayed: boolean;
   minEnergySincePeak: number;
   peakEnergy: number;
   lastConfidence: number;
   lastCentsOffset: number;
+  pendingCents: number;
 }
 
 interface CandidateScore {
   midi: number;
   salience: number;
   fundamentalEnergy: number;
+  upperHarmonicEnergy: number;
   oddHarmonicRatio: number;
   matchedHarmonics: number;
   centsOffset: number;
-  /** Robust estimate of note's base partial amplitude (used for bounded harmonic subtraction) */
   estimatedBaseAmp: number;
+  /** Average peak-to-local-floor prominence of matched partials */
+  meanProminence: number;
 }
 
 /**
- * Polyphonic Acoustic Piano Audio-to-MIDI Detector.
+ * Polyphonic Acoustic Piano Audio-to-MIDI Detector ("Crystalline Bar Edition").
  *
- * Key properties designed for real acoustic pianos on iPad/Android/Web:
- * 1. Explicit true hardware sample rate (44.1kHz / 48kHz / 96kHz — never hardcoded).
- * 2. 4096-sample Hann window zero-padded to 8192-point FFT (~42ms latency + 5.86 Hz/bin resolution)
- *    with parabolic interpolation and strict cent-window gating so adjacent bass keys never bleed.
- * 3. Piano-inharmonicity-aware harmonic comb scoring with ENVELOPE-BOUNDED iterative
- *    spectral subtraction — cleanly detects simultaneous octaves (C3+C4), fifths/twelfths
- *    (C3+G4), and 4-note chords without wiping out upper notes or creating ghost harmonics.
- * 4. Odd-vs-even harmonic balance guard to suppress sub-octave hallucinations.
- * 5. Adaptive per-bin noise floor tracking so rooms with HVAC / chatter auto-calibrate.
- * 6. Fundamental-energy-gated re-attack onset detection so repeated identical notes (C4 -> C4)
- *    fire cleanly even under sustain pedal, without triggering false re-attacks on lower bass notes.
+ * Engineered to find crisp piano notes even when an iPad is tossed onto a dirty,
+ * out-of-tune honky-tonk piano in a noisy bar with people talking right over it:
+ * 1. Explicit hardware sample rate (44.1 / 48 / 96 kHz — never hardcoded).
+ * 2. 4096-sample Hann window zero-padded to 8192-pt FFT (~55ms latency + 5.86 Hz/bin).
+ * 3. Local Spectral Prominence filter (tonal-vs-noise separation): suppresses broad vowel
+ *    formants, crowd roar, and bar babble while preserving razor-sharp steel string partials.
+ * 4. Envelope-bounded iterative harmonic subtraction calibrated to piano stiffness B(m).
+ * 5. Polyphonic median Auto-A4 tuning lock (420–462 Hz): rapidly snaps onto -32¢ flat or
+ *    +24¢ sharp dive-bar pianos even when playing 4-note chords.
+ * 6. Hammer-brightness + spectral-flux gated re-attack detection: cleanly catches repeated
+ *    keys under sustain pedal while ignoring 2–5 Hz honky-tonk unison string beating!
+ * 7. Frame-to-frame pitch stationarity gate: rejects gliding human speech syllables.
  */
 export class PolyphonicPianoDetector {
   public readonly sampleRate: number;
@@ -140,6 +140,9 @@ export class PolyphonicPianoDetector {
   private readonly ringBuffer: Float32Array;
   private readonly frameBuffer: Float32Array;
   private readonly magSpectrum: Float32Array;
+  private readonly prevMagSpectrum: Float32Array;
+  private readonly tonalSpectrum: Float32Array;
+  private readonly localFloor: Float32Array;
   private readonly residualSpectrum: Float32Array;
   private readonly noiseFloor: Float32Array;
   private readonly noteEnergies: Float32Array;
@@ -151,7 +154,9 @@ export class PolyphonicPianoDetector {
   private noiseInitialized = false;
   private noiseFrameCount = 0;
   private estimatedA4Hz: number;
+  private a4UpdateCount = 0;
   private prevFrameRms = 0;
+  private emaFlux = 0;
 
   constructor(config: PolyphonicDetectorConfig) {
     if (!config.sampleRate || config.sampleRate < 8000) {
@@ -165,20 +170,23 @@ export class PolyphonicPianoDetector {
     this.maxMidi = config.maxMidi ?? DEFAULT_ANALYSIS_MAX_MIDI;
     this.numNotes = this.maxMidi - this.minMidi + 1;
     this.maxPolyphony = config.maxPolyphony ?? 6;
-    this.minSalience = config.minSalience ?? 0.014;
-    this.minSnrRatio = config.minSnrRatio ?? 3.8;
+    this.minSalience = config.minSalience ?? 0.013;
+    this.minSnrRatio = config.minSnrRatio ?? 3.6;
     this.polyphonyRelativeFloor = config.polyphonyRelativeFloor ?? 0.21;
     this.onsetConfirmFrames = config.onsetConfirmFrames ?? 2;
-    this.releaseHoldFrames = config.releaseHoldFrames ?? 4;
-    this.minReattackMs = config.minReattackMs ?? 175;
-    this.reattackEnergyRatio = config.reattackEnergyRatio ?? 1.45;
-    this.detuneToleranceCents = config.detuneToleranceCents ?? 42;
+    this.releaseHoldFrames = config.releaseHoldFrames ?? 8;
+    this.minReattackMs = config.minReattackMs ?? 190;
+    this.reattackEnergyRatio = config.reattackEnergyRatio ?? 1.55;
+    this.detuneToleranceCents = config.detuneToleranceCents ?? 46;
     this.estimatedA4Hz = config.a4Hz ?? 440;
 
     this.fft = new RealFFT(this.fftSize, this.windowSize);
     this.ringBuffer = new Float32Array(this.windowSize);
     this.frameBuffer = new Float32Array(this.windowSize);
     this.magSpectrum = new Float32Array(this.fft.halfSize);
+    this.prevMagSpectrum = new Float32Array(this.fft.halfSize);
+    this.tonalSpectrum = new Float32Array(this.fft.halfSize);
+    this.localFloor = new Float32Array(this.fft.halfSize);
     this.residualSpectrum = new Float32Array(this.fft.halfSize);
     this.noiseFloor = new Float32Array(this.fft.halfSize);
     this.noteEnergies = new Float32Array(this.numNotes);
@@ -189,47 +197,62 @@ export class PolyphonicPianoDetector {
       absentFrames: 0,
       onsetTimeMs: 0,
       lastOnsetMs: -1000,
+      lastNoteOffMs: -2000,
+      lastPeakEnergy: 0,
       smoothedEnergy: 0,
       prevEnergy: 0,
       prevFund: 0,
       peakFund: 0,
       minFundSincePeak: 0,
+      prevUpperHarm: 0,
+      peakUpperHarm: 0,
+      minUpperHarmSincePeak: 0,
       inInitialAttack: false,
       hasDecayed: false,
       minEnergySincePeak: 0,
       peakEnergy: 0,
       lastConfidence: 0,
       lastCentsOffset: 0,
+      pendingCents: 0,
     }));
   }
 
   public reset(): void {
     this.ringBuffer.fill(0);
     this.noiseFloor.fill(0);
+    this.prevMagSpectrum.fill(0);
     this.noteEnergies.fill(0);
     this.ringWritePos = 0;
     this.samplesSinceLastHop = 0;
     this.totalSamplesProcessed = 0;
     this.noiseInitialized = false;
     this.noiseFrameCount = 0;
+    this.a4UpdateCount = 0;
     this.prevFrameRms = 0;
+    this.emaFlux = 0;
     for (const s of this.noteStates) {
       s.active = false;
       s.presentFrames = 0;
       s.absentFrames = 0;
       s.onsetTimeMs = 0;
       s.lastOnsetMs = -1000;
+      s.lastNoteOffMs = -2000;
+      s.lastPeakEnergy = 0;
       s.smoothedEnergy = 0;
       s.prevEnergy = 0;
       s.prevFund = 0;
       s.peakFund = 0;
       s.minFundSincePeak = 0;
+      s.prevUpperHarm = 0;
+      s.peakUpperHarm = 0;
+      s.minUpperHarmSincePeak = 0;
       s.inInitialAttack = false;
       s.hasDecayed = false;
       s.minEnergySincePeak = 0;
       s.peakEnergy = 0;
       s.lastConfidence = 0;
       s.lastCentsOffset = 0;
+      s.pendingCents = 0;
     }
   }
 
@@ -270,7 +293,6 @@ export class PolyphonicPianoDetector {
     const frame = this.frameBuffer;
     const start = this.ringWritePos;
 
-    // Unwrap ring buffer chronologically
     const firstLen = W - start;
     frame.set(ring.subarray(start, W), 0);
     if (start > 0) {
@@ -283,7 +305,6 @@ export class PolyphonicPianoDetector {
     mean /= W;
     for (let i = 0; i < W; i++) frame[i] -= mean;
 
-    // Measure recent hop RMS (last hopSize*2 samples) for responsive attack/silence gating
     const rmsWindow = Math.min(W, this.hopSize * 2);
     const rmsStart = W - rmsWindow;
     let sumSq = 0;
@@ -299,10 +320,27 @@ export class PolyphonicPianoDetector {
     const binHz = this.sampleRate / this.fftSize;
     const minFreqBin = Math.max(
       2,
-      Math.floor((midiToFreq(this.minMidi, this.estimatedA4Hz) * 0.9) / binHz),
+      Math.floor((midiToFreq(this.minMidi, this.estimatedA4Hz) * 0.85) / binHz),
     );
-    const maxFreqBin = Math.min(this.fft.halfSize - 2, Math.ceil(6500 / binHz));
+    const maxFreqBin = Math.min(this.fft.halfSize - 2, Math.ceil(6800 / binHz));
 
+    // Positive high-mid spectral flux (distinguishes genuine felt hammer strikes from smooth beating!)
+    let posFlux = 0;
+    const fluxMinBin = Math.max(minFreqBin, Math.floor(240 / binHz));
+    const fluxMaxBin = Math.min(maxFreqBin, Math.ceil(4200 / binHz));
+    const mag = this.magSpectrum;
+    const prevMag = this.prevMagSpectrum;
+    for (let b = fluxMinBin; b <= fluxMaxBin; b++) {
+      const diff = mag[b] - prevMag[b];
+      if (diff > 0) posFlux += diff;
+    }
+    const fluxRatio = this.emaFlux > 1e-5 ? posFlux / this.emaFlux : 1.0;
+    this.emaFlux = this.emaFlux === 0 ? posFlux : this.emaFlux * 0.82 + posFlux * 0.18;
+    prevMag.set(mag);
+
+    // Compute local spectral baseline (flanking shelf median-approximation) across musical band.
+    // Broadband bar chatter & vowel formants elevate wide shelves; crystalline piano partials
+    // are razor-sharp spikes that pierce far above their flanking bins (±5..±12 bins)!
     let avgNoiseBin = 0;
     for (let b = minFreqBin; b <= maxFreqBin; b++) {
       avgNoiseBin += this.noiseFloor[b];
@@ -310,22 +348,66 @@ export class PolyphonicPianoDetector {
     avgNoiseBin /= Math.max(1, maxFreqBin - minFreqBin + 1);
     const noiseFloorDb = 20 * Math.log10(Math.max(avgNoiseBin, 1e-6));
 
-    // Soft spectral noise subtraction
-    const mag = this.magSpectrum;
-    const res = this.residualSpectrum;
     const floor = this.noiseFloor;
-    for (let b = 0; b < res.length; b++) {
-      const cleaned = mag[b] - floor[b] * 1.5;
-      res[b] = cleaned > 0 ? cleaned : 0;
+    const tonal = this.tonalSpectrum;
+    const locFloor = this.localFloor;
+    const res = this.residualSpectrum;
+
+    tonal.fill(0);
+    locFloor.fill(0);
+    res.fill(0);
+
+    let totalTonalEnergy = 0;
+    let totalBandEnergy = 0;
+
+    for (let b = Math.max(1, minFreqBin - 6); b <= maxFreqBin; b++) {
+      const m = mag[b];
+      totalBandEnergy += m;
+
+      // Estimate local surrounding noise/formant shelf from left & right flanks (bins ±6..±11)
+      // taking the lower of left/right flank averages so an adjacent chord note on one side
+      // doesn't artificially raise the local floor!
+      let leftSum = 0;
+      let leftCnt = 0;
+      let rightSum = 0;
+      let rightCnt = 0;
+      for (let d = 6; d <= 11; d++) {
+        if (b - d >= 1) {
+          leftSum += mag[b - d];
+          leftCnt++;
+        }
+        if (b + d < this.fft.halfSize) {
+          rightSum += mag[b + d];
+          rightCnt++;
+        }
+      }
+      const leftAvg = leftCnt > 0 ? leftSum / leftCnt : 0;
+      const rightAvg = rightCnt > 0 ? rightSum / rightCnt : 0;
+      // Blend min-flank (safe near dense chords) with mean-flank (rejects broadband humps)
+      const localShelf = Math.min(leftAvg, rightAvg) * 0.65 + ((leftAvg + rightAvg) * 0.5) * 0.35;
+      locFloor[b] = localShelf;
+
+      // Combine long-term room floor & instantaneous local spectral shelf subtraction!
+      const combinedFloor = Math.max(floor[b] * 1.45, localShelf * 1.15);
+      const cleaned = m - combinedFloor;
+      if (cleaned > 0) {
+        tonal[b] = cleaned;
+        res[b] = cleaned;
+        totalTonalEnergy += cleaned;
+      }
     }
 
-    // Snapshot raw note salience for UI visualizers & sustain tracking
+    const tonalityScore = totalBandEnergy > 1e-6 ? Math.min(1, totalTonalEnergy / totalBandEnergy) : 0;
+
+    // Snapshot raw note salience & fundamental & upper harmonic energies
     const rawNoteSalience = new Float32Array(this.numNotes);
     const rawNoteFund = new Float32Array(this.numNotes);
+    const rawNoteUpper = new Float32Array(this.numNotes);
     for (let idx = 0; idx < this.numNotes; idx++) {
       const c = this.scoreCandidate(this.minMidi + idx, res, binHz);
       rawNoteSalience[idx] = c.salience;
       rawNoteFund[idx] = c.fundamentalEnergy;
+      rawNoteUpper[idx] = c.upperHarmonicEnergy;
     }
 
     // Iterative envelope-bounded harmonic-subtraction extraction
@@ -353,8 +435,7 @@ export class PolyphonicPianoDetector {
 
         if (!best || best.salience < requiredSalience) break;
 
-        // Sub-octave ghost check: if nearly all energy is in even harmonics (2,4,6),
-        // prefer the octave above (midi+12) before accepting.
+        // Sub-octave ghost check
         if (
           best.midi + 12 <= this.maxMidi &&
           !pickedMidiSet.has(best.midi + 12) &&
@@ -366,26 +447,54 @@ export class PolyphonicPianoDetector {
           }
         }
 
+        // Crystalline prominence guard: in a noisy bar, genuine piano notes have sharp tonal needles
+        if (best.meanProminence < 1.55 && best.salience < requiredSalience * 2.2) {
+          this.subtractHarmonicTemplate(best, res, binHz, 0.5);
+          continue;
+        }
+
         if (iter === 0) {
           strongestSalience = best.salience;
         } else {
           if (best.salience < strongestSalience * this.polyphonyRelativeFloor) {
             break;
           }
-          // Reject immediate ±1 semitone spectral leakage skirts next to a loud picked note
           const isAdjacentSkirt =
             (pickedMidiSet.has(best.midi - 1) || pickedMidiSet.has(best.midi + 1)) &&
-            best.salience < strongestSalience * 0.50;
+            best.salience < strongestSalience * 0.52;
           if (isAdjacentSkirt) {
             this.subtractHarmonicTemplate(best, res, binHz, 0.5);
             continue;
           }
-          // Reject weak 2-octave / high-harmonic residue above an already-picked bass note
           const isHighHarmonicGhost =
             (pickedMidiSet.has(best.midi - 24) || pickedMidiSet.has(best.midi - 28)) &&
-            best.salience < strongestSalience * 0.42;
+            best.salience < strongestSalience * 0.65;
           if (isHighHarmonicGhost) {
-            this.subtractHarmonicTemplate(best, res, binHz, 0.65);
+            this.subtractHarmonicTemplate(best, res, binHz, 0.75);
+            continue;
+          }
+          // Reject 2nd/3rd harmonic residual ghosts above an already-picked OR currently-ringing mid/treble note,
+          // while preserving true Bass+Treble simultaneous octaves (e.g. C3+C4, G3+G4)!
+          const parentOct = pickedCandidates.find((c) => c.midi === best!.midi - 12);
+          const parentTwelfth = pickedCandidates.find((c) => c.midi === best!.midi - 19);
+          const harmonicParent = parentOct ?? parentTwelfth;
+          const activeOctIdx = best.midi - 12 - this.minMidi;
+          const activeTwelfthIdx = best.midi - 19 - this.minMidi;
+          const ringingParentPeak = Math.max(
+            activeOctIdx >= 0 && this.noteStates[activeOctIdx].active ? this.noteStates[activeOctIdx].peakEnergy : 0,
+            activeTwelfthIdx >= 0 && this.noteStates[activeTwelfthIdx].active ? this.noteStates[activeTwelfthIdx].peakEnergy : 0,
+          );
+          const parentRefSalience = Math.max(harmonicParent?.salience ?? 0, ringingParentPeak);
+          if (parentRefSalience > 0) {
+            const ghostRatio = best.midi >= 72 ? 0.64 : best.midi >= 70 ? 0.56 : 0.25;
+            if (best.salience < parentRefSalience * ghostRatio) {
+              this.subtractHarmonicTemplate(best, res, binHz, 0.85);
+              continue;
+            }
+          }
+          // Reject isolated ultra-high overtone / glass-clink spikes (>= E6) when lower piano notes dominate
+          if (best.midi >= 88 && best.salience < strongestSalience * 0.55) {
+            this.subtractHarmonicTemplate(best, res, binHz, 0.80);
             continue;
           }
         }
@@ -393,9 +502,32 @@ export class PolyphonicPianoDetector {
         pickedCandidates.push(best);
         pickedMidiSet.add(best.midi);
 
-        // Envelope-bounded subtraction removes `best`'s own harmonic series while preserving
-        // simultaneous octaves (m+12) and twelfths (m+19) that exceed `best`'s natural overtone curve!
         this.subtractHarmonicTemplate(best, res, binHz, 0.90);
+      }
+    }
+
+    // Polyphonic median Auto-A4 tuning tracker (works even during 4-note chords on a -32¢ bar piano!)
+    if (pickedCandidates.length >= 1 && pickedCandidates.length <= 4) {
+      const validOffsets = pickedCandidates
+        .filter(
+          (c) =>
+            c.midi >= 48 &&
+            c.midi <= 82 &&
+            c.matchedHarmonics >= 2 &&
+            c.meanProminence >= 2.0 &&
+            Math.abs(c.centsOffset) <= 44,
+        )
+        .map((c) => c.centsOffset);
+
+      if (validOffsets.length > 0) {
+        validOffsets.sort((a, b) => a - b);
+        const medianCents = validOffsets[validOffsets.length >> 1];
+        // Fast initial lock onto dirty bar piano tuning, then calm smooth tracking
+        const alpha = this.a4UpdateCount < 25 ? 0.14 : 0.035;
+        const targetA4 = this.estimatedA4Hz * Math.pow(2, medianCents / 1200);
+        const clampedA4 = Math.max(420, Math.min(462, targetA4));
+        this.estimatedA4Hz = this.estimatedA4Hz * (1 - alpha) + clampedA4 * alpha;
+        this.a4UpdateCount++;
       }
     }
 
@@ -423,9 +555,23 @@ export class PolyphonicPianoDetector {
       const detected = pickedMap.get(midi);
       const rawEnergy = rawNoteSalience[idx];
       const curFund = detected ? detected.fundamentalEnergy : rawNoteFund[idx];
+      const curUpper = detected ? detected.upperHarmonicEnergy : rawNoteUpper[idx];
 
       if (detected) {
-        st.presentFrames++;
+        // Pitch stationarity check during confirmation: gliding human speech shifts >18¢ per hop,
+        // while a rigid steel piano wire holds its pitch steady!
+        const pitchStable =
+          st.presentFrames === 0 ||
+          Math.abs(detected.centsOffset - st.pendingCents) <= 18;
+
+        if (!st.active && !pitchStable) {
+          st.presentFrames = 1;
+          st.pendingCents = detected.centsOffset;
+        } else {
+          st.presentFrames++;
+          st.pendingCents = detected.centsOffset;
+        }
+
         st.absentFrames = 0;
         const conf = Math.min(1, detected.salience / Math.max(this.minSalience * 4, 0.08));
         st.lastConfidence = conf;
@@ -433,10 +579,19 @@ export class PolyphonicPianoDetector {
 
         if (!st.active) {
           const fastStrike =
-            detected.salience > this.minSalience * 2.4 &&
-            detected.matchedHarmonics >= 2 &&
-            frameAttackBoost > 1.3;
-          if (st.presentFrames >= this.onsetConfirmFrames || fastStrike) {
+            detected.salience > this.minSalience * 2.6 &&
+            detected.matchedHarmonics >= 3 &&
+            detected.meanProminence >= 2.6 &&
+            frameAttackBoost > 1.35;
+          // Guard against weak honky-tonk beating rebound right after a noteOff dropout:
+          // if the exact same key just faded out <500ms ago, require strong fresh strike energy!
+          const recentlyEnded = timeMs - st.lastNoteOffMs < 500;
+          const isWeakBeatingRebound =
+            recentlyEnded &&
+            detected.salience < st.lastPeakEnergy * 0.62 &&
+            fluxRatio < 1.25;
+
+          if ((st.presentFrames >= this.onsetConfirmFrames || fastStrike) && !isWeakBeatingRebound) {
             st.active = true;
             st.onsetTimeMs = timeMs;
             st.lastOnsetMs = timeMs;
@@ -446,6 +601,8 @@ export class PolyphonicPianoDetector {
             st.minEnergySincePeak = detected.salience;
             st.peakFund = curFund;
             st.minFundSincePeak = curFund;
+            st.peakUpperHarm = curUpper;
+            st.minUpperHarmSincePeak = curUpper;
             const velocity = Math.min(1, Math.max(0.15, Math.sqrt(detected.salience * 3.5)));
             events.push({
               type: 'noteOn',
@@ -458,22 +615,7 @@ export class PolyphonicPianoDetector {
             });
           }
         } else {
-          // Gently auto-adapt reference A4 tuning for old slightly flat/sharp acoustic pianos
-          if (
-            pickedCandidates.length <= 2 &&
-            conf > 0.65 &&
-            Math.abs(detected.centsOffset) <= 35 &&
-            midi >= 48 &&
-            midi <= 79
-          ) {
-            const targetA4 = this.estimatedA4Hz * Math.pow(2, detected.centsOffset / 1200);
-            const clampedA4 = Math.max(428, Math.min(452, targetA4));
-            this.estimatedA4Hz = this.estimatedA4Hz * 0.96 + clampedA4 * 0.04;
-          }
-
-          // Track FUNDAMENTAL attack crest -> decay valley -> true repeated-key re-attack!
-          // Gating on fundamentalEnergy prevents a re-struck upper octave (e.g. C4) from
-          // falsely re-triggering a sustaining bass note (C3) via C3's 2nd harmonic!
+          // Track initial attack crest -> decay valley -> TRUE HAMMER RE-ATTACK!
           if (st.inInitialAttack) {
             if (curFund >= st.peakFund * 0.96) {
               if (curFund > st.peakFund) st.peakFund = curFund;
@@ -482,32 +624,48 @@ export class PolyphonicPianoDetector {
               st.inInitialAttack = false;
               st.minFundSincePeak = curFund;
             }
-            if (detected.salience > st.peakEnergy) {
-              st.peakEnergy = detected.salience;
-            }
+            if (detected.salience > st.peakEnergy) st.peakEnergy = detected.salience;
+            if (curUpper > st.peakUpperHarm) st.peakUpperHarm = curUpper;
             st.minEnergySincePeak = Math.min(st.peakEnergy, detected.salience);
+            st.minUpperHarmSincePeak = Math.min(st.peakUpperHarm, curUpper);
           } else {
-            if (curFund < st.minFundSincePeak) {
-              st.minFundSincePeak = curFund;
-            }
-            if (detected.salience < st.minEnergySincePeak) {
-              st.minEnergySincePeak = detected.salience;
-            }
-            if (st.minFundSincePeak < st.peakFund * 0.88) {
+            if (curFund < st.minFundSincePeak) st.minFundSincePeak = curFund;
+            if (detected.salience < st.minEnergySincePeak) st.minEnergySincePeak = detected.salience;
+            if (curUpper < st.minUpperHarmSincePeak) st.minUpperHarmSincePeak = curUpper;
+
+            if (
+              st.minFundSincePeak < st.peakFund * 0.88 ||
+              st.minUpperHarmSincePeak < st.peakUpperHarm * 0.76
+            ) {
               st.hasDecayed = true;
             }
 
             const sinceLast = timeMs - st.lastOnsetMs;
-            const fundJumped =
-              st.hasDecayed &&
-              st.minFundSincePeak > 0 &&
-              st.minEnergySincePeak > 0 &&
-              curFund / st.minFundSincePeak >= 1.26 &&
-              detected.salience / st.minEnergySincePeak >= 1.35 &&
-              curFund > st.prevFund * 1.12 &&
-              curFund - st.minFundSincePeak > this.minSalience * 0.7;
+            const fundRatio = st.minFundSincePeak > 0 ? curFund / st.minFundSincePeak : 1;
+            const salienceRatio =
+              st.minEnergySincePeak > 0 ? detected.salience / st.minEnergySincePeak : 1;
+            const upperRatio =
+              st.minUpperHarmSincePeak > 0 ? curUpper / st.minUpperHarmSincePeak : 1;
 
-            if (sinceLast >= this.minReattackMs && fundJumped) {
+            // Adaptive noise-aware hammer re-attack gate (calibrated to measured 8192-pt FFT noiseFloorDb):
+            // Quiet/living rooms (~-80 dB per-bin) stay at 0.0 (1.12 flux); noisy bars (-66..-63 dB)
+            // engage 0.8-1.0 (1.30+ flux) so speech bursts + honky-tonk beating crests never re-trigger!
+            const noisyBarFactor = Math.max(0, Math.min(1, (noiseFloorDb + 74) / 10));
+            const reqFlux = 1.12 + noisyBarFactor * 0.19;
+            const reqFundPeak = 0.56 + noisyBarFactor * 0.12;
+            const hasHammerFlux =
+              fluxRatio >= reqFlux && (frameAttackBoost >= 1.05 || upperRatio >= 1.25);
+            const recoveredNearPeak = curFund >= st.peakFund * reqFundPeak;
+            const isTrueReattack =
+              st.hasDecayed &&
+              recoveredNearPeak &&
+              hasHammerFlux &&
+              fundRatio >= 1.28 + noisyBarFactor * 0.10 &&
+              salienceRatio >= 1.35 + noisyBarFactor * 0.10 &&
+              curFund > st.prevFund * (1.12 + noisyBarFactor * 0.06) &&
+              curFund - st.minFundSincePeak > this.minSalience * (0.75 + noisyBarFactor * 0.25);
+
+            if (sinceLast >= this.minReattackMs && isTrueReattack) {
               st.lastOnsetMs = timeMs;
               st.onsetTimeMs = timeMs;
               st.inInitialAttack = true;
@@ -516,6 +674,8 @@ export class PolyphonicPianoDetector {
               st.minEnergySincePeak = detected.salience;
               st.peakFund = curFund;
               st.minFundSincePeak = curFund;
+              st.peakUpperHarm = curUpper;
+              st.minUpperHarmSincePeak = curUpper;
               const velocity = Math.min(1, Math.max(0.2, Math.sqrt(detected.salience * 3.5)));
               events.push({
                 type: 'noteOn',
@@ -533,19 +693,22 @@ export class PolyphonicPianoDetector {
 
         st.prevEnergy = detected.salience;
         st.prevFund = curFund;
+        st.prevUpperHarm = curUpper;
         st.smoothedEnergy = st.smoothedEnergy * 0.6 + detected.salience * 0.4;
       } else {
         st.presentFrames = 0;
         if (st.active) {
-          const stillRinging = rawEnergy > Math.max(this.minSalience * 0.65, st.peakEnergy * 0.18);
+          const stillRinging = rawEnergy > Math.max(this.minSalience * 0.48, st.peakEnergy * 0.14);
           if (stillRinging) {
             st.absentFrames = Math.max(0, st.absentFrames - 1);
             st.inInitialAttack = false;
             if (curFund < st.minFundSincePeak) {
               st.minFundSincePeak = curFund;
-              if (st.minFundSincePeak < st.peakFund * 0.80) {
-                st.hasDecayed = true;
-              }
+              if (st.minFundSincePeak < st.peakFund * 0.88) st.hasDecayed = true;
+            }
+            if (curUpper < st.minUpperHarmSincePeak) {
+              st.minUpperHarmSincePeak = curUpper;
+              if (st.minUpperHarmSincePeak < st.peakUpperHarm * 0.76) st.hasDecayed = true;
             }
             if (rawEnergy < st.minEnergySincePeak) {
               st.minEnergySincePeak = rawEnergy;
@@ -555,12 +718,16 @@ export class PolyphonicPianoDetector {
             if (st.absentFrames >= this.releaseHoldFrames) {
               st.active = false;
               st.absentFrames = 0;
+              st.lastNoteOffMs = timeMs;
+              st.lastPeakEnergy = st.peakEnergy;
               st.inInitialAttack = false;
               st.hasDecayed = false;
               st.peakEnergy = 0;
               st.minEnergySincePeak = 0;
               st.peakFund = 0;
               st.minFundSincePeak = 0;
+              st.peakUpperHarm = 0;
+              st.minUpperHarmSincePeak = 0;
               events.push({
                 type: 'noteOff',
                 midi,
@@ -575,6 +742,7 @@ export class PolyphonicPianoDetector {
         }
         st.prevEnergy = rawEnergy;
         st.prevFund = curFund;
+        st.prevUpperHarm = curUpper;
         st.smoothedEnergy = st.smoothedEnergy * 0.7 + rawEnergy * 0.3;
       }
 
@@ -606,6 +774,7 @@ export class PolyphonicPianoDetector {
       minMidi: this.minMidi,
       maxMidi: this.maxMidi,
       estimatedA4Hz: this.estimatedA4Hz,
+      tonalityScore,
     };
   }
 
@@ -614,7 +783,7 @@ export class PolyphonicPianoDetector {
     const floor = this.noiseFloor;
 
     if (!this.noiseInitialized) {
-      const cap = 0.008;
+      const cap = 0.012;
       for (let b = 0; b < floor.length; b++) {
         const sample = Math.min(mag[b], cap);
         floor[b] = this.noiseFrameCount === 0 ? sample : floor[b] * 0.8 + sample * 0.2;
@@ -627,7 +796,7 @@ export class PolyphonicPianoDetector {
     }
 
     const fastDrop = 0.12;
-    const slowRise = rms < 0.025 ? 0.008 : 0.0015;
+    const slowRise = rms < 0.03 ? 0.010 : 0.002;
     for (let b = 0; b < floor.length; b++) {
       const m = mag[b];
       if (m < floor[b]) {
@@ -638,9 +807,6 @@ export class PolyphonicPianoDetector {
     }
   }
 
-  /**
-   * Expected relative amplitude of piano harmonic k (normalized to k=1 -> 1.0).
-   */
   private expectedPartialGain(midi: number, k: number): number {
     let g = 1 / Math.pow(k, 1.05);
     if (midi < 48 && k === 1) g *= 0.72;
@@ -651,7 +817,9 @@ export class PolyphonicPianoDetector {
   private scoreCandidate(midi: number, spectrum: Float32Array, binHz: number): CandidateScore {
     const maxHarmonics = midi < 48 ? 7 : midi < 72 ? 6 : 4;
     const nyquistLimit = Math.min(this.sampleRate * 0.45, 7200);
-    const centFactor = Math.pow(2, this.detuneToleranceCents / 1200) - 1;
+    // Allow slightly wider detune search before auto-A4 locks (handles -32¢ bar pianos from note #1!)
+    const activeDetuneCents = this.a4UpdateCount < 8 ? Math.max(this.detuneToleranceCents, 50) : this.detuneToleranceCents;
+    const centFactor = Math.pow(2, activeDetuneCents / 1200) - 1;
 
     let weightedSum = 0;
     let weightTotal = 0;
@@ -659,7 +827,10 @@ export class PolyphonicPianoDetector {
     let evenEnergy = 0;
     let matchedHarmonics = 0;
     let fundamentalEnergy = 0;
+    let upperHarmonicEnergy = 0;
     let centsOffset = 0;
+    let prominenceSum = 0;
+    let prominenceCount = 0;
     const baseAmpEstimates: number[] = [];
 
     for (let k = 1; k <= maxHarmonics; k++) {
@@ -667,7 +838,7 @@ export class PolyphonicPianoDetector {
       if (expectedHz >= nyquistLimit) break;
 
       const centerBin = expectedHz / binHz;
-      const halfSpanBins = Math.max(1, Math.min(4, Math.ceil((expectedHz * centFactor) / binHz)));
+      const halfSpanBins = Math.max(1, Math.min(5, Math.ceil((expectedHz * centFactor) / binHz)));
       const lo = Math.max(1, Math.floor(centerBin - halfSpanBins));
       const hi = Math.min(spectrum.length - 2, Math.ceil(centerBin + halfSpanBins));
 
@@ -682,8 +853,8 @@ export class PolyphonicPianoDetector {
 
       const isPeak =
         bestVal > 0 &&
-        bestVal >= spectrum[bestBin - 1] * 0.90 &&
-        bestVal >= spectrum[bestBin + 1] * 0.90;
+        bestVal >= spectrum[bestBin - 1] * 0.88 &&
+        bestVal >= spectrum[bestBin + 1] * 0.88;
 
       let partialMag = 0;
       let measuredCents = 0;
@@ -692,13 +863,12 @@ export class PolyphonicPianoDetector {
         const { refinedBin, peakMag } = parabolicPeakBin(spectrum, bestBin);
         const measuredHz = refinedBin * binHz;
         measuredCents = 1200 * Math.log2(measuredHz / expectedHz);
-        // Strict cent-window gate: prevents adjacent bass keys (e.g. C3 -> B2 or C#3)
-        // from stealing each other's spectral bins!
-        const allowedCents = this.detuneToleranceCents + (k >= 3 ? 12 : 4);
+        // Clamp search gate strictly under ±49¢ so notes NEVER cross the ±50¢ semitone midpoint!
+        const allowedCents = Math.min(48, activeDetuneCents + (k >= 3 ? 6 : 2));
         if (Math.abs(measuredCents) <= allowedCents) {
           partialMag = isPeak ? peakMag : bestVal * 0.45;
-        } else if (Math.abs(measuredCents) <= allowedCents * 1.25 && isPeak) {
-          partialMag = peakMag * 0.35;
+        } else if (Math.abs(measuredCents) <= 50 && isPeak) {
+          partialMag = peakMag * 0.30;
         }
       }
 
@@ -714,10 +884,15 @@ export class PolyphonicPianoDetector {
         if (partialMag > 0.002) {
           centsOffset = measuredCents;
         }
+      } else if (k >= 2 && k <= 4) {
+        upperHarmonicEnergy += partialMag * (k === 2 ? 0.55 : 0.85);
       }
 
       if (partialMag > 0.0025) {
         matchedHarmonics++;
+        const shelf = Math.max(1e-4, this.localFloor[bestBin]);
+        prominenceSum += this.magSpectrum[bestBin] / shelf;
+        prominenceCount++;
       }
 
       if (k <= 5 && partialMag > 0) {
@@ -737,41 +912,38 @@ export class PolyphonicPianoDetector {
         midi,
         salience: 0,
         fundamentalEnergy: 0,
+        upperHarmonicEnergy: 0,
         oddHarmonicRatio: 0,
         matchedHarmonics: 0,
         centsOffset: 0,
         estimatedBaseAmp: 0,
+        meanProminence: 0,
       };
     }
 
     let salience = weightedSum / weightTotal;
     const oddHarmonicRatio = oddEnergy / Math.max(1e-9, oddEnergy + evenEnergy);
+    const meanProminence = prominenceCount > 0 ? prominenceSum / prominenceCount : 0;
 
-    // Require clear fundamental presence (blocks sub-octave bass hallucinations like B2 from B3!)
     if (midi >= 48) {
       if (fundamentalEnergy < salience * 0.22) {
         salience *= 0.25;
       }
     } else {
-      // Bass notes (< C3) can have rolled-off fundamentals on tablet mics, but NEVER near-zero!
       if (fundamentalEnergy < salience * 0.08) {
         salience *= 0.18;
       }
-      // Sub-octave ghosts of chord notes have weak odd harmonics (k=1,3,5) compared to even (k=2,4,6)
       if (oddHarmonicRatio < 0.34) {
         salience *= 0.35;
       }
     }
 
     if (matchedHarmonics >= 3) {
-      salience *= 1.12;
+      salience *= 1.14;
     } else if (matchedHarmonics === 1 && midi < 84) {
-      salience *= 0.45;
+      salience *= 0.42;
     }
 
-    // Robustly estimate this note's true base amplitude using the lower-median of partial estimates:
-    // If another note overlaps harmonic k=2 (e.g. C3 + C4 played together), k=1,3,5 give C3's true
-    // amplitude so we NEVER over-subtract C4!
     let estimatedBaseAmp = fundamentalEnergy;
     if (baseAmpEstimates.length >= 2) {
       baseAmpEstimates.sort((a, b) => a - b);
@@ -783,19 +955,15 @@ export class PolyphonicPianoDetector {
       midi,
       salience,
       fundamentalEnergy,
+      upperHarmonicEnergy,
       oddHarmonicRatio,
       matchedHarmonics,
       centsOffset,
       estimatedBaseAmp,
+      meanProminence,
     };
   }
 
-  /**
-   * Envelope-bounded harmonic template subtraction:
-   * - At k=1 (fundamental), subtracts up to `strength * peakVal` (removes the note's own fundamental).
-   * - At k>=2 (overtones), caps subtraction at `estimatedBaseAmp * expectedPartialGain(k) * 0.92`
-   *   so any simultaneous upper octave (C3+C4) or twelfth (C3+G4) retains its own energy!
-   */
   private subtractHarmonicTemplate(
     cand: CandidateScore,
     residual: Float32Array,
@@ -805,14 +973,17 @@ export class PolyphonicPianoDetector {
     const midi = cand.midi;
     const maxHarmonics = midi < 48 ? 10 : 8;
     const nyquistLimit = Math.min(this.sampleRate * 0.45, 7200);
-    const centFactor = Math.pow(2, this.detuneToleranceCents / 1200) - 1;
+    const activeDetuneCents = this.a4UpdateCount < 8 ? Math.max(this.detuneToleranceCents, 50) : this.detuneToleranceCents;
+    const centFactor = Math.pow(2, activeDetuneCents / 1200) - 1;
 
     for (let k = 1; k <= maxHarmonics; k++) {
       const expectedHz = pianoPartialFreq(midi, k, this.estimatedA4Hz);
       if (expectedHz >= nyquistLimit) break;
 
       const centerBin = expectedHz / binHz;
-      const halfSpanBins = Math.max(1, Math.min(3, Math.ceil((expectedHz * centFactor) / binHz)));
+      // Widen search slightly on k>=3 so stretched bar-upright overtones (1.6x stiffness) are cleanly subtracted
+      const kSpanMul = k >= 3 ? 1.45 : 1.0;
+      const halfSpanBins = Math.max(1, Math.min(6, Math.ceil((expectedHz * centFactor * kSpanMul) / binHz)));
       const lo = Math.max(1, Math.floor(centerBin - halfSpanBins));
       const hi = Math.min(residual.length - 2, Math.ceil(centerBin + halfSpanBins));
 
@@ -828,12 +999,12 @@ export class PolyphonicPianoDetector {
 
       let subtractMag = peakVal * strength;
       if (k >= 2 && cand.estimatedBaseAmp > 0) {
+        const capMul = midi >= 60 ? 1.55 : 1.02;
         const expectedPartialCap =
-          cand.estimatedBaseAmp * this.expectedPartialGain(midi, k) * 1.02;
+          cand.estimatedBaseAmp * this.expectedPartialGain(midi, k) * capMul;
         subtractMag = Math.min(subtractMag, expectedPartialCap);
       }
 
-      // Exact mainlobe profile for 2x zero-padded Hann window (W = fftSize / 2)
       const isZeroPadded = this.fftSize > this.windowSize;
       const lobeWeights = isZeroPadded
         ? [0.18, 0.50, 0.85, 1.0, 0.85, 0.50, 0.18]

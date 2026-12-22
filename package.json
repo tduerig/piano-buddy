@@ -1,7 +1,7 @@
 {
   "name": "piano-buddy",
   "main": "expo-router/entry",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "scripts": {
     "start": "expo start",
     "android": "expo run:android",
@@ -9,6 +9,7 @@
     "web": "expo start --web",
     "test": "jest --watchAll=false",
     "test:dsp": "jest __tests__/dspBenchmark.test.ts --watchAll=false",
+    "eval:videos": "node scripts/runClosedLoopEval.js eval-artifacts",
     "typecheck": "tsc --noEmit",
     "lint": "expo lint",
     "build:web": "EXPO_NO_TELEMETRY=1 npx expo export --platform web",

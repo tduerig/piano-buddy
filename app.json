@@ -2,7 +2,7 @@
   "expo": {
     "name": "Piano Buddy",
     "slug": "piano-buddy",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "landscape",
     "icon": "./assets/images/icon.png",
     "scheme": "pianobuddy",
@@ -11,7 +11,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.busybeaverdev.pianobuddy",
-      "buildNumber": "1",
+      "buildNumber": "2",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "NSMicrophoneUsageDescription": "Piano Buddy listens to your piano through the microphone so it can track your notes, timing, and chords in real time."
@@ -19,7 +19,7 @@
     },
     "android": {
       "package": "com.busybeaverdev.pianobuddy",
-      "versionCode": 1,
+      "versionCode": 2,
       "permissions": [
         "android.permission.RECORD_AUDIO"
       ],

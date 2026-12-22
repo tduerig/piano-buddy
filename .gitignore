@@ -25,3 +25,4 @@ web-dist.tar.gz
 *.aab
 *.apk
 signing.properties
+/eval-artifacts

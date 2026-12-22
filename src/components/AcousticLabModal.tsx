@@ -163,7 +163,9 @@ export const AcousticLabModal: React.FC<AcousticLabModalProps> = ({
                 disabled={isRunning}
                 style={styles.benchAllBtn}
               >
-                <Text style={styles.benchAllBtnText}>Run All 6 Rooms</Text>
+                <Text style={styles.benchAllBtnText}>
+                  Run All {ACOUSTIC_ENVIRONMENTS.length} Rooms
+                </Text>
               </Pressable>
             </View>
 
@@ -181,13 +183,14 @@ export const AcousticLabModal: React.FC<AcousticLabModalProps> = ({
               <View style={styles.resultsBox}>
                 <Text style={styles.sectionLabel}>DSP Benchmark Matrix</Text>
                 <View style={styles.tableHeader}>
-                  <Text style={[styles.th, { flex: 2.2 }]}>Environment</Text>
-                  <Text style={[styles.th, { flex: 0.9 }]}>F1</Text>
-                  <Text style={[styles.th, { flex: 0.9 }]}>Prec</Text>
-                  <Text style={[styles.th, { flex: 0.9 }]}>Recall</Text>
-                  <Text style={[styles.th, { flex: 1.0 }]}>TP / Exp</Text>
-                  <Text style={[styles.th, { flex: 0.8 }]}>OctErr</Text>
-                  <Text style={[styles.th, { flex: 0.9 }]}>Latency</Text>
+                  <Text style={[styles.th, { flex: 2.1 }]}>Environment</Text>
+                  <Text style={[styles.th, { flex: 0.85 }]}>F1</Text>
+                  <Text style={[styles.th, { flex: 0.8 }]}>Prec</Text>
+                  <Text style={[styles.th, { flex: 0.8 }]}>Recall</Text>
+                  <Text style={[styles.th, { flex: 0.95 }]}>TP/Exp</Text>
+                  <Text style={[styles.th, { flex: 0.7 }]}>Oct</Text>
+                  <Text style={[styles.th, { flex: 0.95 }]}>A4 Lock</Text>
+                  <Text style={[styles.th, { flex: 0.8 }]}>Lat</Text>
                 </View>
                 {results.map((r) => {
                   const f1Pct = r.f1 * 100;
@@ -195,23 +198,26 @@ export const AcousticLabModal: React.FC<AcousticLabModalProps> = ({
                     f1Pct >= 90 ? '#34D399' : f1Pct >= 82 ? '#FBBF24' : '#FB7185';
                   return (
                     <View key={`${r.songId}-${r.envId}`} style={styles.tableRow}>
-                      <Text style={[styles.td, { flex: 2.2, fontWeight: '700' }]} numberOfLines={1}>
+                      <Text style={[styles.td, { flex: 2.1, fontWeight: '700' }]} numberOfLines={1}>
                         {r.envName}
                       </Text>
-                      <Text style={[styles.td, { flex: 0.9, color: f1Color, fontWeight: '900' }]}>
+                      <Text style={[styles.td, { flex: 0.85, color: f1Color, fontWeight: '900' }]}>
                         {f1Pct.toFixed(1)}%
                       </Text>
-                      <Text style={[styles.td, { flex: 0.9 }]}>
+                      <Text style={[styles.td, { flex: 0.8 }]}>
                         {(r.precision * 100).toFixed(0)}%
                       </Text>
-                      <Text style={[styles.td, { flex: 0.9 }]}>
+                      <Text style={[styles.td, { flex: 0.8 }]}>
                         {(r.recall * 100).toFixed(0)}%
                       </Text>
-                      <Text style={[styles.td, { flex: 1.0 }]}>
+                      <Text style={[styles.td, { flex: 0.95 }]}>
                         {r.truePositives}/{r.expectedCount}
                       </Text>
-                      <Text style={[styles.td, { flex: 0.8 }]}>{r.octaveErrors}</Text>
-                      <Text style={[styles.td, { flex: 0.9 }]}>
+                      <Text style={[styles.td, { flex: 0.7 }]}>{r.octaveErrors}</Text>
+                      <Text style={[styles.td, { flex: 0.95, color: '#7DD3FC' }]}>
+                        {r.estimatedA4Hz.toFixed(1)}Hz
+                      </Text>
+                      <Text style={[styles.td, { flex: 0.8 }]}>
                         {Math.round(r.meanLatencyMs)}ms
                       </Text>
                     </View>

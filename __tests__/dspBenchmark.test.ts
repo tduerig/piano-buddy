@@ -4,6 +4,7 @@ import {
   ACOUSTIC_ENVIRONMENTS,
   evaluateDetectorOnSong,
   renderAcousticPianoAudio,
+  renderBarChatterOnly,
 } from '../src/sim/acousticPianoSim';
 import {
   SONG_CHORD_PROGRESSION,
@@ -91,41 +92,71 @@ describe('Polyphonic Acoustic Piano DSP Benchmarks', () => {
     expect(c4Onsets.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('achieves high F1 across realistic room environments on Twinkle (Grand Staff)', () => {
+  it('rejects pure noisy bar chatter, talking voices, and glass clinks when NO piano is played', () => {
+    const barEnv = ACOUSTIC_ENVIRONMENTS.find((e) => e.id === 'noisy_bar_honkytonk')!;
+    const rowdyEnv = ACOUSTIC_ENVIRONMENTS.find((e) => e.id === 'loud_bar_speech_storm')!;
+
+    for (const env of [barEnv, rowdyEnv]) {
+      const pcm = renderBarChatterOnly(6.0, env, 9001);
+      const detector = new PolyphonicPianoDetector({ sampleRate: env.sampleRate });
+      const falseNotes: string[] = [];
+      for (let i = 0; i < pcm.length; i += 512) {
+        for (const f of detector.processSamples(pcm.subarray(i, i + 512))) {
+          for (const ev of f.events) {
+            if (ev.type === 'noteOn') falseNotes.push(`${ev.name}@${Math.round(ev.timeMs)}ms`);
+          }
+        }
+      }
+      console.log(
+        `[DSP Torture] chatter-only  | ${env.id.padEnd(22)} | FalseNotes=${falseNotes.length} ${falseNotes.slice(0, 8).join(', ')}`,
+      );
+      expect(falseNotes.length).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it('achieves high F1 across ALL 8 room environments (including noisy bars & -32c honky-tonk) on Twinkle', () => {
     for (const env of ACOUSTIC_ENVIRONMENTS) {
       const res = evaluateDetectorOnSong(SONG_TWINKLE, env);
-      // Log benchmark matrix so every test run reports real numbers
       console.log(
-        `[DSP Bench] ${res.songId} | ${env.id.padEnd(21)} | F1=${(res.f1 * 100).toFixed(1)}% P=${(res.precision * 100).toFixed(1)}% R=${(res.recall * 100).toFixed(1)}% | TP=${res.truePositives}/${res.expectedCount} FP=${res.falsePositives} OctErr=${res.octaveErrors} | Lat=${res.meanLatencyMs.toFixed(0)}ms`,
+        `[DSP Bench] ${res.songId} | ${env.id.padEnd(22)} | F1=${(res.f1 * 100).toFixed(1)}% P=${(res.precision * 100).toFixed(1)}% R=${(res.recall * 100).toFixed(1)}% | TP=${res.truePositives}/${res.expectedCount} FP=${res.falsePositives} OctErr=${res.octaveErrors} | Lat=${res.meanLatencyMs.toFixed(0)}ms A4=${res.estimatedA4Hz.toFixed(1)}Hz`,
       );
-      expect(res.f1).toBeGreaterThanOrEqual(0.85);
+      const minF1 = env.id.includes('bar') ? 0.85 : 0.90;
+      expect(res.f1).toBeGreaterThanOrEqual(minF1);
       expect(res.meanLatencyMs).toBeLessThanOrEqual(95);
     }
   });
 
-  it('achieves strong polyphonic F1 on Four-Chord Groove (4-note two-hand chords)', () => {
-    const clean = evaluateDetectorOnSong(SONG_CHORD_PROGRESSION, ACOUSTIC_ENVIRONMENTS[0]);
-    const livingRoom = evaluateDetectorOnSong(SONG_CHORD_PROGRESSION, ACOUSTIC_ENVIRONMENTS[1]);
-    console.log(
-      `[DSP Bench] ${clean.songId} | studio_48k            | F1=${(clean.f1 * 100).toFixed(1)}% P=${(clean.precision * 100).toFixed(1)}% R=${(clean.recall * 100).toFixed(1)}% | TP=${clean.truePositives}/${clean.expectedCount} FP=${clean.falsePositives}`,
-    );
-    console.log(
-      `[DSP Bench] ${livingRoom.songId} | living_room_upright   | F1=${(livingRoom.f1 * 100).toFixed(1)}% P=${(livingRoom.precision * 100).toFixed(1)}% R=${(livingRoom.recall * 100).toFixed(1)}% | TP=${livingRoom.truePositives}/${livingRoom.expectedCount} FP=${livingRoom.falsePositives}`,
-    );
-    expect(clean.f1).toBeGreaterThanOrEqual(0.85);
-    expect(livingRoom.f1).toBeGreaterThanOrEqual(0.80);
+  it('achieves strong polyphonic F1 on Four-Chord Groove (clean, living room & noisy bar)', () => {
+    const envs = [
+      ACOUSTIC_ENVIRONMENTS[0], // studio_48k
+      ACOUSTIC_ENVIRONMENTS[1], // living_room_upright
+      ACOUSTIC_ENVIRONMENTS.find((e) => e.id === 'noisy_bar_honkytonk')!,
+    ];
+    for (const env of envs) {
+      const res = evaluateDetectorOnSong(SONG_CHORD_PROGRESSION, env);
+      console.log(
+        `[DSP Bench] ${res.songId} | ${env.id.padEnd(22)} | F1=${(res.f1 * 100).toFixed(1)}% P=${(res.precision * 100).toFixed(1)}% R=${(res.recall * 100).toFixed(1)}% | TP=${res.truePositives}/${res.expectedCount} FP=${res.falsePositives} A4=${res.estimatedA4Hz.toFixed(1)}Hz`,
+      );
+      const minF1 = env.id.includes('bar') ? 0.80 : 0.85;
+      expect(res.f1).toBeGreaterThanOrEqual(minF1);
+    }
   });
 
-  it('handles Ode to Joy & Minuet in G (two-hand + F# key signature) reliably', () => {
-    const ode = evaluateDetectorOnSong(SONG_ODE_TO_JOY, ACOUSTIC_ENVIRONMENTS[1]);
-    const minuet = evaluateDetectorOnSong(SONG_MINUET_G, ACOUSTIC_ENVIRONMENTS[2]); // old detuned piano!
-    console.log(
-      `[DSP Bench] ${ode.songId} | living_room_upright   | F1=${(ode.f1 * 100).toFixed(1)}% P=${(ode.precision * 100).toFixed(1)}% R=${(ode.recall * 100).toFixed(1)}%`,
+  it('handles Ode to Joy & Minuet in G in living room, detuned upright, and noisy bar', () => {
+    const odeLiving = evaluateDetectorOnSong(SONG_ODE_TO_JOY, ACOUSTIC_ENVIRONMENTS[1]);
+    const odeBar = evaluateDetectorOnSong(
+      SONG_ODE_TO_JOY,
+      ACOUSTIC_ENVIRONMENTS.find((e) => e.id === 'noisy_bar_honkytonk')!,
     );
-    console.log(
-      `[DSP Bench] ${minuet.songId} | old_detuned_piano     | F1=${(minuet.f1 * 100).toFixed(1)}% P=${(minuet.precision * 100).toFixed(1)}% R=${(minuet.recall * 100).toFixed(1)}%`,
-    );
-    expect(ode.f1).toBeGreaterThanOrEqual(0.85);
-    expect(minuet.f1).toBeGreaterThanOrEqual(0.80);
+    const minuetDetuned = evaluateDetectorOnSong(SONG_MINUET_G, ACOUSTIC_ENVIRONMENTS[2]);
+
+    for (const res of [odeLiving, odeBar, minuetDetuned]) {
+      console.log(
+        `[DSP Bench] ${res.songId.padEnd(13)} | ${res.envId.padEnd(22)} | F1=${(res.f1 * 100).toFixed(1)}% P=${(res.precision * 100).toFixed(1)}% R=${(res.recall * 100).toFixed(1)}% | TP=${res.truePositives}/${res.expectedCount} FP=${res.falsePositives} A4=${res.estimatedA4Hz.toFixed(1)}Hz`,
+      );
+    }
+    expect(odeLiving.f1).toBeGreaterThanOrEqual(0.88);
+    expect(odeBar.f1).toBeGreaterThanOrEqual(0.84);
+    expect(minuetDetuned.f1).toBeGreaterThanOrEqual(0.88);
   });
 });
