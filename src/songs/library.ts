@@ -358,6 +358,76 @@ export const SONG_HAPPY_BIRTHDAY: SheetSong = {
   ]),
 };
 
+export const SONG_RAIN_SKETCH: SheetSong = {
+  id: 'rain-grandson-sketch',
+  title: 'Rain (Simplified Sketch)',
+  composer: 'grandson (arr. Easy A Minor)',
+  difficulty: 'Intermediate',
+  bpm: 88,
+  timeSignature: [4, 4],
+  keySignatureFifths: 0,
+  keyName: 'A Minor',
+  measuresPerSystem: 4,
+  description:
+    'Simplified A-minor sketch of the iconic descending bass line (Am → Am/G♯ → G → D/F♯ → Dm → E7 → Am).',
+  notes: buildNotes('rain', [
+    // System 1 — Measures 1-4: Signature descending chromatic bass walk
+    // Measure 1: Am
+    ['A2', 0, 4, 'bass', 5],
+    ['E4', 0, 1, 'treble', 1],
+    ['A4', 1, 1, 'treble', 2],
+    ['C5', 2, 1, 'treble', 4],
+    ['B4', 3, 1, 'treble', 3],
+    // Measure 2: Am(maj7)/G#
+    ['G#2', 4, 4, 'bass', 4],
+    ['E4', 4, 1, 'treble', 1],
+    ['G#4', 5, 1, 'treble', 2],
+    ['B4', 6, 1, 'treble', 4],
+    ['C5', 7, 1, 'treble', 5],
+    // Measure 3: Am7/G
+    ['G2', 8, 4, 'bass', 3],
+    ['E4', 8, 1, 'treble', 1],
+    ['G4', 9, 1, 'treble', 2],
+    ['C5', 10, 1, 'treble', 4],
+    ['B4', 11, 1, 'treble', 3],
+    // Measure 4: D/F#
+    ['F#2', 12, 4, 'bass', 2],
+    ['F#4', 12, 1, 'treble', 2],
+    ['A4', 13, 1, 'treble', 3],
+    ['D5', 14, 2, 'treble', 5],
+
+    // System 2 — Measures 5-8: Chorus lift & minor cadence
+    // Measure 5: Dm
+    ['D3', 16, 2, 'bass', 1],
+    ['A4', 16, 1, 'treble', 4],
+    ['F4', 17, 1, 'treble', 2],
+    ['A2', 18, 2, 'bass', 4],
+    ['E4', 18, 1, 'treble', 1],
+    ['D4', 19, 1, 'treble', 1],
+    // Measure 6: E7
+    ['E3', 20, 2, 'bass', 1],
+    ['E4', 20, 1, 'treble', 1],
+    ['G#4', 21, 1, 'treble', 2],
+    ['B2', 22, 2, 'bass', 4],
+    ['B4', 22, 2, 'treble', 4],
+    // Measure 7: Am -> Am7/G
+    ['A2', 24, 2, 'bass', 5],
+    ['C5', 24, 1, 'treble', 5],
+    ['B4', 25, 1, 'treble', 4],
+    ['G2', 26, 2, 'bass', 4],
+    ['A4', 26, 1, 'treble', 3],
+    ['G4', 27, 1, 'treble', 2],
+    // Measure 8: F -> E7 -> Am resolution
+    ['F2', 28, 1, 'bass', 5],
+    ['F4', 28, 1, 'treble', 1],
+    ['E3', 29, 1, 'bass', 1],
+    ['G#4', 29, 1, 'treble', 2],
+    ['A2', 30, 2, 'bass', 4],
+    ['A4', 30, 2, 'treble', 3],
+    ['C5', 30, 2, 'treble', 5],
+  ]),
+};
+
 export const SONG_LIBRARY: SheetSong[] = [
   SONG_TWINKLE,
   SONG_ODE_TO_JOY,
@@ -365,4 +435,5 @@ export const SONG_LIBRARY: SheetSong[] = [
   SONG_MINUET_G,
   SONG_PRELUDE_C,
   SONG_HAPPY_BIRTHDAY,
+  SONG_RAIN_SKETCH,
 ];

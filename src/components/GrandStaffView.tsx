@@ -742,166 +742,211 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
 
           {/* Static Sheet Notes (Treble & Bass) + Optional Duration Review Badges */}
           {mode !== 'freeplay' &&
-            systemNotes.map((note: SheetNote) => {
-              const { letter, accidental, diatonic } = parseNoteSpelling(note.name);
-              const x = beatToX(note.beat);
-              const y = diatonicToY(diatonic, note.hand, yOffset);
-              const ledgerYs = getLedgerLineYs(diatonic, note.hand, yOffset);
-              const outcome = outcomes[note.id];
-              const isTarget = targetNoteIds.has(note.id);
-              const fill = noteColorForStatus(outcome?.status, isTarget);
+            (() => {
+              const chordGroupsMap = new Map<string, SheetNote[]>();
+              for (const n of systemNotes) {
+                const key = `${n.hand}:${Math.round(n.beat * 100)}`;
+                const arr = chordGroupsMap.get(key) ?? [];
+                arr.push(n);
+                chordGroupsMap.set(key, arr);
+              }
+              for (const arr of chordGroupsMap.values()) {
+                arr.sort((a, b) => a.midi - b.midi);
+              }
 
-              const isWhole = note.durationBeats >= 3.75;
-              const isHollow = note.durationBeats >= 1.9;
-              const isDotted =
-                Math.abs(note.durationBeats - 1.5) < 0.05 ||
-                Math.abs(note.durationBeats - 3.0) < 0.05;
-              const isEighth = note.durationBeats <= 0.6;
+              return systemNotes.map((note: SheetNote) => {
+                const { letter, accidental, diatonic } = parseNoteSpelling(note.name);
+                const x = beatToX(note.beat);
+                const y = diatonicToY(diatonic, note.hand, yOffset);
+                const ledgerYs = getLedgerLineYs(diatonic, note.hand, yOffset);
+                const outcome = outcomes[note.id];
+                const isTarget = targetNoteIds.has(note.id);
+                const fill = noteColorForStatus(outcome?.status, isTarget);
 
-              const midStaffDiatonic = note.hand === 'treble' ? 34 : 22; // B4 or D3
-              const stemUp = diatonic < midStaffDiatonic;
-              const stemX = stemUp ? x + 5.8 : x - 5.8;
-              const stemEndY = stemUp ? y - 32 : y + 32;
-              const accSymbol = accidentalToDisplay(letter, accidental, song.keySignatureFifths);
+                const chordKey = `${note.hand}:${Math.round(note.beat * 100)}`;
+                const chordArr = chordGroupsMap.get(chordKey) ?? [note];
+                const chordIdx = chordArr.findIndex((n) => n.id === note.id);
+                const chordCount = chordArr.length;
+                const chordYs = chordArr.map((n) =>
+                  diatonicToY(parseNoteSpelling(n.name).diatonic, n.hand, yOffset),
+                );
+                const minChordY = Math.min(...chordYs);
+                const maxChordY = Math.max(...chordYs);
 
-              const durGrade = showReviewStamps ? outcome?.durationGrade : undefined;
-              const showDurBadge =
-                (durGrade === 'too_short' || durGrade === 'too_long') &&
-                durationBadgeAnchorIds.has(note.id);
-              const badgeW = 38;
-              const badgeH = 12;
-              const rawBadgeY =
-                note.hand === 'treble'
-                  ? y - (showNoteLabels ? 33 : 22)
-                  : y + (showNoteLabels ? 24 : 14);
-              const badgeY = Math.max(
-                yOffset + 4,
-                Math.min(yOffset + LOGICAL_HEIGHT - badgeH - 4, rawBadgeY),
-              );
+                const isWhole = note.durationBeats >= 3.75;
+                const isHollow = note.durationBeats >= 1.9;
+                const isDotted =
+                  Math.abs(note.durationBeats - 1.5) < 0.05 ||
+                  Math.abs(note.durationBeats - 3.0) < 0.05;
+                const isEighth = note.durationBeats <= 0.6;
 
-              return (
-                <G key={note.id}>
-                  {/* Target Wait-Mode Halo */}
-                  {isTarget && (
-                    <Circle
+                const midStaffDiatonic = note.hand === 'treble' ? 34 : 22; // B4 or D3
+                const stemUp = diatonic < midStaffDiatonic;
+                const stemX = stemUp ? x + 5.8 : x - 5.8;
+                const stemEndY = stemUp ? y - 32 : y + 32;
+                const accSymbol = accidentalToDisplay(letter, accidental, song.keySignatureFifths);
+
+                const durGrade = showReviewStamps ? outcome?.durationGrade : undefined;
+                const showDurBadge =
+                  (durGrade === 'too_short' || durGrade === 'too_long') &&
+                  durationBadgeAnchorIds.has(note.id);
+                const badgeW = 38;
+                const badgeH = 12;
+                const rawBadgeY =
+                  note.hand === 'treble'
+                    ? y - (showNoteLabels ? 33 : 22)
+                    : y + (showNoteLabels ? 24 : 14);
+                const badgeY = Math.max(
+                  yOffset + 4,
+                  Math.min(yOffset + LOGICAL_HEIGHT - badgeH - 4, rawBadgeY),
+                );
+
+                // Avoid collisions between inner chord labels and adjacent noteheads
+                const isSideChordLabel =
+                  chordCount > 1 &&
+                  ((note.hand === 'treble' && chordIdx < chordCount - 1) ||
+                    (note.hand === 'bass' && chordIdx > 0));
+                const labelX = isSideChordLabel ? x + 13 : x;
+                const labelY = isSideChordLabel
+                  ? y + 3.5
+                  : note.hand === 'treble'
+                    ? y - 14
+                    : y + 19;
+                const labelAnchor = isSideChordLabel ? 'start' : 'middle';
+
+                // Dynamic finger positioning: clear low bass note labels & stack chord fingerings vertically
+                const fingerBaseY =
+                  note.hand === 'treble'
+                    ? Math.min(trebleTopY - 8, minChordY - (showNoteLabels ? 24 : 14))
+                    : Math.max(bassTopY + STAFF_HEIGHT + 16, maxChordY + (showNoteLabels ? 31 : 18));
+                const fingerY =
+                  note.hand === 'treble'
+                    ? fingerBaseY - chordIdx * 10
+                    : fingerBaseY + (chordCount - 1 - chordIdx) * 10;
+
+                return (
+                  <G key={note.id}>
+                    {/* Target Wait-Mode Halo */}
+                    {isTarget && (
+                      <Circle
+                        cx={x}
+                        cy={y}
+                        r={13}
+                        fill="#3B82F6"
+                        opacity={0.18}
+                        stroke="#2563EB"
+                        strokeWidth={1.5}
+                      />
+                    )}
+
+                    {/* Subtle Overlong Sustain-Bleed Tail in Review Mode */}
+                    {durGrade === 'too_long' && (
+                      <Line
+                        x1={x + 8}
+                        y1={y}
+                        x2={Math.min(musicEndX - 4, x + 28)}
+                        y2={y}
+                        stroke="#7C3AED"
+                        strokeWidth={2.6}
+                        strokeDasharray="4,2"
+                        strokeLinecap="round"
+                        opacity={0.78}
+                      />
+                    )}
+
+                    {/* Ledger lines */}
+                    {ledgerYs.map((ly, idx) => (
+                      <Line
+                        key={`led-${idx}`}
+                        x1={x - 11}
+                        y1={ly}
+                        x2={x + 11}
+                        y2={ly}
+                        stroke="#334155"
+                        strokeWidth={1.3}
+                      />
+                    ))}
+
+                    {/* Accidental */}
+                    {accSymbol && (
+                      <SvgText
+                        x={x - 17}
+                        y={y + 5}
+                        fontSize={16}
+                        fontWeight="700"
+                        fill={fill}
+                      >
+                        {accSymbol}
+                      </SvgText>
+                    )}
+
+                    {/* Notehead */}
+                    <Ellipse
                       cx={x}
                       cy={y}
-                      r={13}
-                      fill="#3B82F6"
-                      opacity={0.18}
-                      stroke="#2563EB"
-                      strokeWidth={1.5}
-                    />
-                  )}
-
-                  {/* Subtle Overlong Sustain-Bleed Tail in Review Mode */}
-                  {durGrade === 'too_long' && (
-                    <Line
-                      x1={x + 8}
-                      y1={y}
-                      x2={Math.min(musicEndX - 4, x + 28)}
-                      y2={y}
-                      stroke="#7C3AED"
-                      strokeWidth={2.6}
-                      strokeDasharray="4,2"
-                      strokeLinecap="round"
-                      opacity={0.78}
-                    />
-                  )}
-
-                  {/* Ledger lines */}
-                  {ledgerYs.map((ly, idx) => (
-                    <Line
-                      key={`led-${idx}`}
-                      x1={x - 11}
-                      y1={ly}
-                      x2={x + 11}
-                      y2={ly}
-                      stroke="#334155"
-                      strokeWidth={1.3}
-                    />
-                  ))}
-
-                  {/* Accidental */}
-                  {accSymbol && (
-                    <SvgText
-                      x={x - 17}
-                      y={y + 5}
-                      fontSize={16}
-                      fontWeight="700"
-                      fill={fill}
-                    >
-                      {accSymbol}
-                    </SvgText>
-                  )}
-
-                  {/* Notehead */}
-                  <Ellipse
-                    cx={x}
-                    cy={y}
-                    rx={6.8}
-                    ry={4.9}
-                    rotation={isWhole ? 0 : -18}
-                    origin={`${x}, ${y}`}
-                    fill={isHollow ? '#FAF8F3' : fill}
-                    stroke={fill}
-                    strokeWidth={isHollow ? 2.1 : 1.2}
-                  />
-
-                  {/* Augmentation Dot */}
-                  {isDotted && <Circle cx={x + 11.5} cy={y - 1.5} r={2.2} fill={fill} />}
-
-                  {/* Stem & Eighth Flag */}
-                  {!isWhole && (
-                    <Line
-                      x1={stemX}
-                      y1={y}
-                      x2={stemX}
-                      y2={stemEndY}
+                      rx={6.8}
+                      ry={4.9}
+                      rotation={isWhole ? 0 : -18}
+                      origin={`${x}, ${y}`}
+                      fill={isHollow ? '#FAF8F3' : fill}
                       stroke={fill}
-                      strokeWidth={1.6}
+                      strokeWidth={isHollow ? 2.1 : 1.2}
                     />
-                  )}
-                  {isEighth && (
-                    <Path
-                      d={
-                        stemUp
-                          ? `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY + 5}, ${stemX + 10} ${stemEndY + 13}, ${stemX + 3} ${stemEndY + 18}`
-                          : `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY - 5}, ${stemX + 10} ${stemEndY - 13}, ${stemX + 3} ${stemEndY - 18}`
-                      }
-                      fill="none"
-                      stroke={fill}
-                      strokeWidth={1.8}
-                    />
-                  )}
 
-                  {/* Optional Beginner Note Label */}
-                  {showNoteLabels && (
-                    <SvgText
-                      x={x}
-                      y={note.hand === 'treble' ? y - 14 : y + 20}
-                      fontSize={9.5}
-                      fontWeight="800"
-                      fill={isTarget ? '#1D4ED8' : '#475569'}
-                      textAnchor="middle"
-                    >
-                      {formatPrettyNoteName(note.name.replace(/\d+$/, ''))}
-                    </SvgText>
-                  )}
+                    {/* Augmentation Dot */}
+                    {isDotted && <Circle cx={x + 11.5} cy={y - 1.5} r={2.2} fill={fill} />}
 
-                  {/* Optional Fingering Number */}
-                  {showFingers && note.finger && (
-                    <SvgText
-                      x={x}
-                      y={note.hand === 'treble' ? trebleTopY - 7 : bassTopY + STAFF_HEIGHT + 16}
-                      fontSize={9}
-                      fontWeight="700"
-                      fill="#94A3B8"
-                      textAnchor="middle"
-                    >
-                      {note.finger}
-                    </SvgText>
-                  )}
+                    {/* Stem & Eighth Flag */}
+                    {!isWhole && (
+                      <Line
+                        x1={stemX}
+                        y1={y}
+                        x2={stemX}
+                        y2={stemEndY}
+                        stroke={fill}
+                        strokeWidth={1.6}
+                      />
+                    )}
+                    {isEighth && (
+                      <Path
+                        d={
+                          stemUp
+                            ? `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY + 5}, ${stemX + 10} ${stemEndY + 13}, ${stemX + 3} ${stemEndY + 18}`
+                            : `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY - 5}, ${stemX + 10} ${stemEndY - 13}, ${stemX + 3} ${stemEndY - 18}`
+                        }
+                        fill="none"
+                        stroke={fill}
+                        strokeWidth={1.8}
+                      />
+                    )}
+
+                    {/* Optional Beginner Note Label */}
+                    {showNoteLabels && (
+                      <SvgText
+                        x={labelX}
+                        y={labelY}
+                        fontSize={9.5}
+                        fontWeight="800"
+                        fill={isTarget ? '#1D4ED8' : '#475569'}
+                        textAnchor={labelAnchor}
+                      >
+                        {formatPrettyNoteName(note.name.replace(/\d+$/, ''))}
+                      </SvgText>
+                    )}
+
+                    {/* Optional Fingering Number */}
+                    {showFingers && note.finger && (
+                      <SvgText
+                        x={x}
+                        y={fingerY}
+                        fontSize={9}
+                        fontWeight="700"
+                        fill="#94A3B8"
+                        textAnchor="middle"
+                      >
+                        {note.finger}
+                      </SvgText>
+                    )}
 
                   {/* Optional Review Mode Duration Badge (SHORT / LONG) */}
                   {showDurBadge && durGrade === 'too_short' && (
@@ -954,7 +999,8 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                   )}
                 </G>
               );
-            })}
+            });
+            })()}
 
           {/* Optional End-of-Run Wrong-Note Review Stamps (crisp rose hollow ring + ✕ + label) */}
           {visibleWrongStamps.map((stamp) => {
