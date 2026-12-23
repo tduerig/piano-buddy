@@ -797,3 +797,160 @@ export function evaluateDetectorOnSong(
 export function songDurationSeconds(song: SheetSong, bpmOverride?: number): number {
   return beatToSeconds(songTotalBeats(song), bpmOverride ?? song.bpm);
 }
+
+export interface DurationNoteResult {
+  midi: number;
+  name: string;
+  expectedDurationMs: number;
+  measuredDurationMs: number | null;
+  onsetLatencyMs: number | null;
+  releaseLatencyMs: number | null;
+  durationErrorMs: number | null;
+  noteOnCount: number;
+  noteOffCount: number;
+}
+
+export interface DurationBenchmarkMetrics {
+  envId: string;
+  envName: string;
+  results: DurationNoteResult[];
+  detectedCount: number;
+  meanOnsetLatencyMs: number;
+  meanReleaseLatencyMs: number;
+  meanAbsDurationErrorMs: number;
+  meanMeasuredDurationMs: number;
+}
+
+/**
+ * Evaluates onset latency, damper-drop release latency, and measured `noteOff.durationMs`
+ * fidelity on a sequence of notes with specified durations inside any acoustic environment.
+ */
+export function evaluateNoteDurationFidelity(
+  notes: Array<{ midi: number; durationSec: number; velocity?: number }>,
+  env: AcousticEnvironmentPreset,
+  options?: {
+    gapSec?: number;
+    leadInSec?: number;
+    tailPadSec?: number;
+    chunkSize?: number;
+    detectorConfig?: Partial<PolyphonicDetectorConfig>;
+    seed?: number;
+  },
+): DurationBenchmarkMetrics {
+  const leadInSec = options?.leadInSec ?? 0.45;
+  const gapSec = options?.gapSec ?? 0.72;
+  const tailPadSec = options?.tailPadSec ?? 0.9;
+  const chunkSize = options?.chunkSize ?? 512;
+
+  const simEvents: SimNoteEvent[] = [];
+  let cursorSec = 0;
+  for (const n of notes) {
+    simEvents.push({
+      midi: n.midi,
+      startSec: cursorSec,
+      durationSec: n.durationSec,
+      velocity: n.velocity ?? 0.80,
+    });
+    cursorSec += n.durationSec + gapSec;
+  }
+
+  const pcm = renderAcousticPianoAudio(simEvents, env, {
+    leadInSec,
+    tailPadSec,
+    seed: options?.seed ?? 2026,
+  });
+
+  const detector = new PolyphonicPianoDetector({
+    sampleRate: env.sampleRate,
+    ...options?.detectorConfig,
+  });
+
+  const allEvents: MidiNoteEvent[] = [];
+  for (let offset = 0; offset < pcm.length; offset += chunkSize) {
+    const slice = pcm.subarray(offset, Math.min(pcm.length, offset + chunkSize));
+    for (const f of detector.processSamples(slice)) {
+      for (const ev of f.events) {
+        allEvents.push(ev);
+      }
+    }
+  }
+
+  const results: DurationNoteResult[] = [];
+  const onsetLatencies: number[] = [];
+  const releaseLatencies: number[] = [];
+  const absDurationErrors: number[] = [];
+  const measuredDurations: number[] = [];
+
+  for (let i = 0; i < simEvents.length; i++) {
+    const ev = simEvents[i];
+    const expOnMs = (leadInSec + ev.startSec) * 1000;
+    const expDurMs = ev.durationSec * 1000;
+    const expOffMs = expOnMs + expDurMs;
+    const windowEndMs =
+      i + 1 < simEvents.length
+        ? (leadInSec + simEvents[i + 1].startSec) * 1000 - 40
+        : (pcm.length / env.sampleRate) * 1000;
+
+    const noteOns = allEvents.filter(
+      (e) =>
+        e.type === 'noteOn' &&
+        e.midi === ev.midi &&
+        e.timeMs >= expOnMs - 40 &&
+        e.timeMs <= Math.min(expOnMs + 180, windowEndMs),
+    );
+    const firstOn = noteOns[0] ?? null;
+
+    const noteOffs = firstOn
+      ? allEvents.filter(
+          (e) =>
+            e.type === 'noteOff' &&
+            e.midi === ev.midi &&
+            e.timeMs >= firstOn.timeMs &&
+            e.timeMs <= windowEndMs,
+        )
+      : [];
+    const firstOff = noteOffs[0] ?? null;
+
+    const onsetLatencyMs = firstOn ? Math.max(0, firstOn.timeMs - expOnMs) : null;
+    const releaseLatencyMs = firstOff ? firstOff.timeMs - expOffMs : null;
+    const measuredDurationMs =
+      firstOff && typeof firstOff.durationMs === 'number'
+        ? firstOff.durationMs
+        : firstOn && firstOff
+          ? Math.max(0, firstOff.timeMs - firstOn.timeMs)
+          : null;
+    const durationErrorMs = measuredDurationMs !== null ? measuredDurationMs - expDurMs : null;
+
+    if (onsetLatencyMs !== null) onsetLatencies.push(onsetLatencyMs);
+    if (releaseLatencyMs !== null) releaseLatencies.push(releaseLatencyMs);
+    if (measuredDurationMs !== null) measuredDurations.push(measuredDurationMs);
+    if (durationErrorMs !== null) absDurationErrors.push(Math.abs(durationErrorMs));
+
+    results.push({
+      midi: ev.midi,
+      name: midiToName(ev.midi),
+      expectedDurationMs: expDurMs,
+      measuredDurationMs,
+      onsetLatencyMs,
+      releaseLatencyMs,
+      durationErrorMs,
+      noteOnCount: noteOns.length,
+      noteOffCount: noteOffs.length,
+    });
+  }
+
+  const avg = (arr: number[]) =>
+    arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+
+  return {
+    envId: env.id,
+    envName: env.name,
+    results,
+    detectedCount: measuredDurations.length,
+    meanOnsetLatencyMs: avg(onsetLatencies),
+    meanReleaseLatencyMs: avg(releaseLatencies),
+    meanAbsDurationErrorMs: avg(absDurationErrors),
+    meanMeasuredDurationMs: avg(measuredDurations),
+  };
+}
+

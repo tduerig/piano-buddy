@@ -16,7 +16,9 @@ import { midiToName } from '../dsp/musicTheory';
 import {
   NoteOutcome,
   PracticeMode,
+  WrongNoteStamp,
   beatsPerMeasure,
+  effectiveMeasuresPerSystem,
   totalSystemsForSong,
 } from '../engine/practiceEngine';
 import { SheetNote, SheetSong, StaffHand } from '../songs/types';
@@ -33,6 +35,14 @@ export interface GrandStaffViewProps {
   liveHeardMidis: number[];
   /** Wrong MIDI note briefly heard while waiting for a target note */
   wrongHeardMidi: number | null;
+  /** Recorded wrong notes for optional end-of-run review overlay */
+  wrongNoteStamps?: WrongNoteStamp[];
+  /** When true, stamps wrong notes and short/long duration badges onto the sheet */
+  showReviewStamps?: boolean;
+  /** Optional dynamic override for measures per system (e.g. 2 on narrow phones) */
+  measuresPerSystemOverride?: number;
+  /** Compact header/padding mode for landscape phones */
+  compact?: boolean;
   showNoteLabels: boolean;
   showFingers: boolean;
   loopMeasureRange: [number, number] | null;
@@ -42,11 +52,12 @@ export interface GrandStaffViewProps {
   height?: number;
 }
 
-const LINE_SPACING = 11; // px between staff lines
-const STEP_PX = LINE_SPACING / 2; // 5.5px per diatonic step
-const TREBLE_TOP_Y = 58; // F5 line
-const BASS_TOP_Y = 176; // A3 line
-const STAFF_HEIGHT = LINE_SPACING * 4; // 44px
+const LINE_SPACING = 11; // logical SVG units between staff lines
+const STEP_PX = LINE_SPACING / 2; // 5.5 units per diatonic step
+const BASE_TREBLE_TOP_Y = 62; // F5 line (room above for measure nums, high notes, badges)
+const BASE_BASS_TOP_Y = 178; // A3 line
+const STAFF_HEIGHT = LINE_SPACING * 4; // 44 units
+const LOGICAL_HEIGHT = 278; // full unclipped vertical span of Grand Staff + badges
 
 const LETTER_TO_DIATONIC: Record<string, number> = {
   C: 0,
@@ -100,10 +111,11 @@ const BASS_FLAT_DIATONIC = [
 ];
 
 function parseNoteSpelling(name: string): { letter: string; accidental: string; octave: number; diatonic: number } {
-  const m = /^([A-G])([#b]?)(-?\d+)$/.exec(name.trim());
+  const m = /^([A-G])([#b♯♭]?)(-?\d+)$/.exec(name.trim());
   if (!m) return { letter: 'C', accidental: '', octave: 4, diatonic: 28 };
   const letter = m[1];
-  const accidental = m[2];
+  const rawAcc = m[2];
+  const accidental = rawAcc === '♯' ? '#' : rawAcc === '♭' ? 'b' : rawAcc;
   const octave = parseInt(m[3], 10);
   return {
     letter,
@@ -113,27 +125,31 @@ function parseNoteSpelling(name: string): { letter: string; accidental: string; 
   };
 }
 
+function formatPrettyNoteName(name: string): string {
+  return name.replace('#', '♯').replace('b', '♭');
+}
+
 /**
  * Returns exact SVG Y coordinate for a diatonic pitch index on Treble or Bass staff.
  * Treble top line = F5 (diatonic 38), Bass top line = A3 (diatonic 26).
  */
-function diatonicToY(diatonic: number, hand: StaffHand): number {
+function diatonicToY(diatonic: number, hand: StaffHand, yOffset = 0): number {
   const topLineDiatonic = hand === 'treble' ? 5 * 7 + 3 : 3 * 7 + 5; // F5=38, A3=26
-  const topY = hand === 'treble' ? TREBLE_TOP_Y : BASS_TOP_Y;
+  const topY = (hand === 'treble' ? BASE_TREBLE_TOP_Y : BASE_BASS_TOP_Y) + yOffset;
   return topY + (topLineDiatonic - diatonic) * STEP_PX;
 }
 
-function getLedgerLineYs(diatonic: number, hand: StaffHand): number[] {
+function getLedgerLineYs(diatonic: number, hand: StaffHand, yOffset = 0): number[] {
   const topD = hand === 'treble' ? 38 : 26; // F5 or A3
   const botD = topD - 8; // E4=30 or G2=18
   const ys: number[] = [];
   if (diatonic < botD) {
     for (let d = botD - 2; d >= diatonic; d -= 2) {
-      ys.push(diatonicToY(d, hand));
+      ys.push(diatonicToY(d, hand, yOffset));
     }
   } else if (diatonic > topD) {
     for (let d = topD + 2; d <= diatonic; d += 2) {
-      ys.push(diatonicToY(d, hand));
+      ys.push(diatonicToY(d, hand, yOffset));
     }
   }
   return ys;
@@ -171,6 +187,18 @@ function accidentalToDisplay(
   return null;
 }
 
+interface GroupedWrongStamp {
+  key: string;
+  beat: number;
+  midi: number;
+  name: string;
+  hand: StaffHand;
+  count: number;
+  diatonic: number;
+  accidental: string;
+  xOffset: number;
+}
+
 export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
   song,
   currentBeat,
@@ -181,21 +209,37 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
   targetNoteIds,
   liveHeardMidis,
   wrongHeardMidi,
+  wrongNoteStamps = [],
+  showReviewStamps = false,
+  measuresPerSystemOverride,
+  compact = false,
   showNoteLabels,
   showFingers,
   loopMeasureRange,
   onSelectMeasure,
   onChangeSystem,
   width,
-  height = 300,
+  height = 280,
 }) => {
-  const [measuredWidth, setMeasuredWidth] = React.useState<number>(0);
-  const svgWidth = Math.max(320, measuredWidth > 100 ? measuredWidth : width);
-  const svgHeight = Math.max(265, height);
+  const [measuredBox, setMeasuredBox] = React.useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  const boxW = Math.max(300, measuredBox.w > 100 ? measuredBox.w : width);
+  const boxH = Math.max(110, measuredBox.h > 80 ? measuredBox.h : height);
+
+  // Uniform scale keeps noteheads perfectly proportioned, fills 100% width, and NEVER clips vertically
+  const scale = Math.min(1.22, boxH / LOGICAL_HEIGHT);
+  const vbW = Math.max(360, boxW / scale);
+  const vbH = Math.max(LOGICAL_HEIGHT, boxH / scale);
+  const yOffset = Math.max(0, (vbH - LOGICAL_HEIGHT) / 2);
+
+  const trebleTopY = BASE_TREBLE_TOP_Y + yOffset;
+  const bassTopY = BASE_BASS_TOP_Y + yOffset;
+
   const bpmMeasure = beatsPerMeasure(song);
-  const measuresCount = song.measuresPerSystem;
-  const totalSystems = totalSystemsForSong(song);
-  const systemStartMeasure = systemIndex * measuresCount;
+  const measuresCount = effectiveMeasuresPerSystem(song, measuresPerSystemOverride);
+  const totalSystems = totalSystemsForSong(song, measuresPerSystemOverride);
+  const safeSystemIndex = Math.max(0, Math.min(totalSystems - 1, systemIndex));
+  const systemStartMeasure = safeSystemIndex * measuresCount;
   const systemStartBeat = systemStartMeasure * bpmMeasure;
   const systemBeats = measuresCount * bpmMeasure;
   const systemEndBeat = systemStartBeat + systemBeats;
@@ -206,19 +250,19 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
   const keySigWidth = keySigCount * 11 + (keySigCount > 0 ? 6 : 0);
   const timeSigWidth = 26;
   const musicStartX = leftMargin + clefWidth + keySigWidth + timeSigWidth + 10;
-  const musicEndX = svgWidth - 22;
-  const musicWidth = Math.max(120, musicEndX - musicStartX);
+  const musicEndX = vbW - 22;
+  const musicWidth = Math.max(140, musicEndX - musicStartX);
   const measureWidth = musicWidth / measuresCount;
 
-  // Map a beat within the active static system to X coordinate (with crisp left/right bar padding)
+  // Map a beat within the active static system to logical SVG X coordinate
   const beatToX = (beat: number): number => {
-    const localBeat = Math.max(0, Math.min(systemBeats, beat - systemStartBeat));
+    const localBeat = Math.max(0, Math.min(systemBeats - 0.001, beat - systemStartBeat));
     const measureIdx = Math.min(measuresCount - 1, Math.floor(localBeat / bpmMeasure));
     const beatInMeasure = localBeat - measureIdx * bpmMeasure;
     const barLeft = musicStartX + measureIdx * measureWidth;
-    const innerPadLeft = 18;
-    const innerPadRight = 14;
-    const usable = Math.max(20, measureWidth - innerPadLeft - innerPadRight);
+    const innerPadLeft = 20;
+    const innerPadRight = 16;
+    const usable = Math.max(24, measureWidth - innerPadLeft - innerPadRight);
     return barLeft + innerPadLeft + (beatInMeasure / bpmMeasure) * usable;
   };
 
@@ -228,6 +272,100 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
     );
   }, [song.notes, systemStartBeat, systemEndBeat]);
 
+  // Deduplicated duration badge anchors per (beat, hand) so chord stacks never collide badges
+  const durationBadgeAnchorIds = useMemo(() => {
+    const anchors = new Set<string>();
+    if (!showReviewStamps || mode === 'freeplay') return anchors;
+
+    const groups = new Map<string, SheetNote[]>();
+    for (const note of systemNotes) {
+      const grade = outcomes[note.id]?.durationGrade;
+      if (grade !== 'too_short' && grade !== 'too_long') continue;
+      const gKey = `${Math.round(note.beat * 16)}:${note.hand}:${grade}`;
+      const arr = groups.get(gKey) ?? [];
+      arr.push(note);
+      groups.set(gKey, arr);
+    }
+
+    for (const arr of groups.values()) {
+      // Topmost note on treble, bottommost note on bass
+      const sorted = [...arr].sort((a, b) =>
+        a.hand === 'treble' ? b.midi - a.midi : a.midi - b.midi,
+      );
+      if (sorted[0]) anchors.add(sorted[0].id);
+    }
+    return anchors;
+  }, [mode, outcomes, showReviewStamps, systemNotes]);
+
+  // Group wrong-note stamps in the active system and stagger colliding pitches
+  const visibleWrongStamps = useMemo<GroupedWrongStamp[]>(() => {
+    if (!showReviewStamps || mode === 'freeplay' || wrongNoteStamps.length === 0) return [];
+    const isLastSystem = safeSystemIndex === totalSystems - 1;
+    const inSystem = wrongNoteStamps.filter(
+      (s) =>
+        s.beat >= systemStartBeat &&
+        (isLastSystem ? s.beat <= systemEndBeat + 0.05 : s.beat < systemEndBeat),
+    );
+    const byKey = new Map<string, GroupedWrongStamp>();
+    for (const s of inSystem) {
+      const qBeat = Math.round(s.beat * 4) / 4;
+      const key = `${qBeat}:${s.midi}:${s.hand}`;
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const parsed = parseNoteSpelling(s.name);
+        byKey.set(key, {
+          key,
+          beat: s.beat,
+          midi: s.midi,
+          name: formatPrettyNoteName(s.name),
+          hand: s.hand,
+          count: 1,
+          diatonic: parsed.diatonic,
+          accidental: parsed.accidental,
+          xOffset: 0,
+        });
+      }
+    }
+
+    const list = [...byKey.values()].sort(
+      (a, b) => a.beat - b.beat || a.diatonic - b.diatonic,
+    );
+    // Slightly stagger neighboring wrong stamps at nearly the same beat & pitch
+    for (let i = 1; i < list.length; i++) {
+      const prev = list[i - 1];
+      const cur = list[i];
+      if (
+        cur.hand === prev.hand &&
+        Math.abs(cur.beat - prev.beat) < 0.25 &&
+        Math.abs(cur.diatonic - prev.diatonic) <= 2
+      ) {
+        cur.xOffset = prev.xOffset === 0 ? 14 : 0;
+      }
+    }
+    return list;
+  }, [
+    mode,
+    safeSystemIndex,
+    showReviewStamps,
+    systemEndBeat,
+    systemStartBeat,
+    totalSystems,
+    wrongNoteStamps,
+  ]);
+
+  // Review summary counts for the subtle sheet-header legend strip
+  const reviewCounts = useMemo(() => {
+    if (!showReviewStamps) return { wrong: 0, short: 0, long: 0 };
+    const values = Object.values(outcomes);
+    return {
+      wrong: wrongNoteStamps.length,
+      short: values.filter((o) => o.durationGrade === 'too_short').length,
+      long: values.filter((o) => o.durationGrade === 'too_long').length,
+    };
+  }, [outcomes, showReviewStamps, wrongNoteStamps.length]);
+
   // Playhead X position sweeping smoothly across the static sheet
   const playheadVisible =
     mode !== 'freeplay' &&
@@ -236,9 +374,6 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
   const playheadX = beatToX(currentBeat);
 
   // Live heard ghost notes plotted at playhead X (or center in freeplay).
-  // In Wait/Flow modes, printed notes already highlight emerald green on hit and live keys light on
-  // the bottom keyboard — plotting every lingering sustain note on top of the sheet clutters reading,
-  // so only plot genuine wrong-note hints on the staff during Wait/Flow while plotting all notes in Free Play.
   const ghostX = mode === 'freeplay' ? musicStartX + musicWidth * 0.5 : playheadX;
   const ghostMidis = useMemo(() => {
     if (mode === 'freeplay') {
@@ -250,62 +385,113 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
   const preferFlats = song.keySignatureFifths < 0;
 
   return (
-    <View style={styles.sheetCard}>
+    <View style={[styles.sheetCard, compact && styles.sheetCardCompact]}>
       {/* Compact Sheet Header Bar */}
-      <View style={styles.sheetHeader}>
+      <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
         <View style={styles.sheetTitleGroup}>
-          <Text style={styles.sheetTitle} numberOfLines={1}>
-            {mode === 'freeplay' ? 'Free-Play Live Staff' : song.title}
-          </Text>
-          <Text style={styles.sheetMeta}>
-            {mode === 'freeplay'
-              ? 'Play anything on your piano — live polyphonic transcription'
-              : `${song.composer}  •  ${song.keyName}  •  ${song.timeSignature[0]}/${song.timeSignature[1]}`}
-          </Text>
+          <View style={styles.sheetTitleLine}>
+            <Text
+              style={[styles.sheetTitle, compact && styles.sheetTitleCompact]}
+              numberOfLines={1}
+            >
+              {mode === 'freeplay' ? 'Free-Play Live Staff' : song.title}
+            </Text>
+            {compact && mode !== 'freeplay' && !showReviewStamps && (
+              <Text style={styles.sheetMetaInline} numberOfLines={1}>
+                • {song.keyName} {song.timeSignature[0]}/{song.timeSignature[1]}
+              </Text>
+            )}
+          </View>
+          {!compact && (
+            <Text style={styles.sheetMeta} numberOfLines={1}>
+              {mode === 'freeplay'
+                ? 'Play anything on your piano — live polyphonic transcription'
+                : `${song.composer}  •  ${song.keyName}  •  ${song.timeSignature[0]}/${song.timeSignature[1]}`}
+            </Text>
+          )}
         </View>
+
+        {/* Subtle Review Mode Legend Strip when active */}
+        {showReviewStamps && mode !== 'freeplay' && (
+          <View style={[styles.reviewLegend, compact && styles.reviewLegendCompact]}>
+            <View style={styles.legendBadgeWrong}>
+              <Text style={styles.legendTextWrong}>
+                ✕ Wrong{reviewCounts.wrong > 0 ? ` (${reviewCounts.wrong})` : ''}
+              </Text>
+            </View>
+            <View style={styles.legendBadgeShort}>
+              <Text style={styles.legendTextShort}>
+                ▲ Short{reviewCounts.short > 0 ? ` (${reviewCounts.short})` : ''}
+              </Text>
+            </View>
+            <View style={styles.legendBadgeLong}>
+              <Text style={styles.legendTextLong}>
+                ━ Long{reviewCounts.long > 0 ? ` (${reviewCounts.long})` : ''}
+              </Text>
+            </View>
+          </View>
+        )}
 
         {mode !== 'freeplay' && totalSystems > 1 && (
           <View style={styles.systemPager}>
             <Pressable
-              onPress={() => onChangeSystem?.(Math.max(0, systemIndex - 1))}
-              disabled={systemIndex === 0}
-              style={[styles.pagerBtn, systemIndex === 0 && styles.pagerBtnDisabled]}
-            >
-              <Text style={styles.pagerBtnText}>‹ Prev</Text>
-            </Pressable>
-            <Text style={styles.pagerLabel}>
-              Page {systemIndex + 1}/{totalSystems}
-            </Text>
-            <Pressable
-              onPress={() => onChangeSystem?.(Math.min(totalSystems - 1, systemIndex + 1))}
-              disabled={systemIndex >= totalSystems - 1}
+              onPress={() => onChangeSystem?.(Math.max(0, safeSystemIndex - 1))}
+              disabled={safeSystemIndex === 0}
               style={[
                 styles.pagerBtn,
-                systemIndex >= totalSystems - 1 && styles.pagerBtnDisabled,
+                compact && styles.pagerBtnCompact,
+                safeSystemIndex === 0 && styles.pagerBtnDisabled,
               ]}
             >
-              <Text style={styles.pagerBtnText}>Next ›</Text>
+              <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
+                {compact ? '‹' : '‹ Prev'}
+              </Text>
+            </Pressable>
+            <Text style={[styles.pagerLabel, compact && styles.pagerLabelCompact]}>
+              {compact
+                ? `${safeSystemIndex + 1}/${totalSystems}`
+                : `Page ${safeSystemIndex + 1}/${totalSystems}`}
+            </Text>
+            <Pressable
+              onPress={() => onChangeSystem?.(Math.min(totalSystems - 1, safeSystemIndex + 1))}
+              disabled={safeSystemIndex >= totalSystems - 1}
+              style={[
+                styles.pagerBtn,
+                compact && styles.pagerBtnCompact,
+                safeSystemIndex >= totalSystems - 1 && styles.pagerBtnDisabled,
+              ]}
+            >
+              <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
+                {compact ? '›' : 'Next ›'}
+              </Text>
             </Pressable>
           </View>
         )}
       </View>
 
-      {/* Static Grand Staff SVG + Moving Playhead */}
+      {/* Static Grand Staff SVG + Moving Playhead (scales cleanly without vertical clipping) */}
       <View
-        style={{ width: '100%', height: svgHeight }}
+        style={styles.svgStage}
         onLayout={(e) => {
           const w = Math.floor(e.nativeEvent.layout.width);
-          if (w > 100 && Math.abs(w - measuredWidth) > 2) {
-            setMeasuredWidth(w);
+          const h = Math.floor(e.nativeEvent.layout.height);
+          if (
+            w > 100 &&
+            h > 80 &&
+            (Math.abs(w - measuredBox.w) > 2 || Math.abs(h - measuredBox.h) > 2)
+          ) {
+            setMeasuredBox({ w, h });
           }
         }}
       >
-        <Svg
-          key={`staff-${svgWidth}`}
-          width={svgWidth}
-          height={svgHeight}
-          viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-        >
+        <View style={StyleSheet.absoluteFill} pointerEvents="none">
+          <Svg
+            key={`staff-${Math.round(boxW)}x${Math.round(boxH)}`}
+            width={boxW}
+            height={boxH}
+            viewBox={`0 0 ${vbW} ${vbH}`}
+            preserveAspectRatio="xMidYMid meet"
+          >
           <Defs>
             <LinearGradient id="playheadGrad" x1="0" y1="0" x2="0" y2="1">
               <Stop offset="0" stopColor={isWaitingForInput ? '#0EA5E9' : '#F59E0B'} stopOpacity="0.1" />
@@ -319,8 +505,8 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
             </LinearGradient>
           </Defs>
 
-          {/* Subtle paper background */}
-          <Rect x={0} y={0} width={svgWidth} height={svgHeight} fill="#FAF8F3" />
+          {/* Warm concert-paper background */}
+          <Rect x={0} y={0} width={vbW} height={vbH} fill="#FAF8F3" />
 
           {/* Highlight looped measure range if active */}
           {loopMeasureRange &&
@@ -332,9 +518,9 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                 <Rect
                   key={`loop-bg-${idx}`}
                   x={x0}
-                  y={TREBLE_TOP_Y - 22}
+                  y={trebleTopY - 22}
                   width={measureWidth}
-                  height={BASS_TOP_Y + STAFF_HEIGHT - TREBLE_TOP_Y + 42}
+                  height={bassTopY + STAFF_HEIGHT - trebleTopY + 42}
                   fill="#FEF3C7"
                   opacity={0.55}
                 />
@@ -344,14 +530,14 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
           {/* Grand Staff Left Brace & Vertical Connector */}
           <Line
             x1={leftMargin}
-            y1={TREBLE_TOP_Y}
+            y1={trebleTopY}
             x2={leftMargin}
-            y2={BASS_TOP_Y + STAFF_HEIGHT}
+            y2={bassTopY + STAFF_HEIGHT}
             stroke="#1E293B"
             strokeWidth={2.5}
           />
           <Path
-            d={`M ${leftMargin - 3} ${TREBLE_TOP_Y} C ${leftMargin - 16} ${TREBLE_TOP_Y + 28}, ${leftMargin - 4} ${TREBLE_TOP_Y + 62}, ${leftMargin - 14} ${(TREBLE_TOP_Y + BASS_TOP_Y + STAFF_HEIGHT) / 2} C ${leftMargin - 4} ${BASS_TOP_Y - 12}, ${leftMargin - 16} ${BASS_TOP_Y + 20}, ${leftMargin - 3} ${BASS_TOP_Y + STAFF_HEIGHT}`}
+            d={`M ${leftMargin - 3} ${trebleTopY} C ${leftMargin - 16} ${trebleTopY + 28}, ${leftMargin - 4} ${trebleTopY + 62}, ${leftMargin - 14} ${(trebleTopY + bassTopY + STAFF_HEIGHT) / 2} C ${leftMargin - 4} ${bassTopY - 12}, ${leftMargin - 16} ${bassTopY + 20}, ${leftMargin - 3} ${bassTopY + STAFF_HEIGHT}`}
             fill="none"
             stroke="#1E293B"
             strokeWidth={2.2}
@@ -362,9 +548,9 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
             <Line
               key={`tr-${i}`}
               x1={leftMargin}
-              y1={TREBLE_TOP_Y + i * LINE_SPACING}
+              y1={trebleTopY + i * LINE_SPACING}
               x2={musicEndX}
-              y2={TREBLE_TOP_Y + i * LINE_SPACING}
+              y2={trebleTopY + i * LINE_SPACING}
               stroke="#475569"
               strokeWidth={1.1}
             />
@@ -375,9 +561,9 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
             <Line
               key={`bs-${i}`}
               x1={leftMargin}
-              y1={BASS_TOP_Y + i * LINE_SPACING}
+              y1={bassTopY + i * LINE_SPACING}
               x2={musicEndX}
-              y2={BASS_TOP_Y + i * LINE_SPACING}
+              y2={bassTopY + i * LINE_SPACING}
               stroke="#475569"
               strokeWidth={1.1}
             />
@@ -386,7 +572,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
           {/* Treble Clef & Bass Clef Glyphs */}
           <SvgText
             x={leftMargin + 8}
-            y={TREBLE_TOP_Y + STAFF_HEIGHT + 3}
+            y={trebleTopY + STAFF_HEIGHT + 3}
             fontSize={58}
             fill="#1E293B"
             fontFamily="serif"
@@ -395,7 +581,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
           </SvgText>
           <SvgText
             x={leftMargin + 8}
-            y={BASS_TOP_Y + 34}
+            y={bassTopY + 34}
             fontSize={42}
             fill="#1E293B"
             fontFamily="serif"
@@ -415,7 +601,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                 <G key={`ks-${idx}`}>
                   <SvgText
                     x={x}
-                    y={diatonicToY(trD, 'treble') + 5}
+                    y={diatonicToY(trD, 'treble', yOffset) + 5}
                     fontSize={16}
                     fontWeight="700"
                     fill="#1E293B"
@@ -424,7 +610,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                   </SvgText>
                   <SvgText
                     x={x}
-                    y={diatonicToY(bsD, 'bass') + 5}
+                    y={diatonicToY(bsD, 'bass', yOffset) + 5}
                     fontSize={16}
                     fontWeight="700"
                     fill="#1E293B"
@@ -438,7 +624,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
           {/* Time Signature */}
           {mode !== 'freeplay' && (
             <G>
-              {[TREBLE_TOP_Y, BASS_TOP_Y].map((topY, idx) => (
+              {[trebleTopY, bassTopY].map((topY, idx) => (
                 <G key={`ts-${idx}`}>
                   <SvgText
                     x={leftMargin + clefWidth + keySigWidth + 6}
@@ -469,23 +655,23 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
           {Array.from({ length: measuresCount + 1 }).map((_, idx) => {
             const x = musicStartX + idx * measureWidth;
             const isFinalBar =
-              idx === measuresCount && systemIndex === totalSystems - 1 && mode !== 'freeplay';
+              idx === measuresCount && safeSystemIndex === totalSystems - 1 && mode !== 'freeplay';
             return (
               <G key={`bar-${idx}`}>
                 <Line
                   x1={x}
-                  y1={TREBLE_TOP_Y}
+                  y1={trebleTopY}
                   x2={x}
-                  y2={BASS_TOP_Y + STAFF_HEIGHT}
+                  y2={bassTopY + STAFF_HEIGHT}
                   stroke="#334155"
                   strokeWidth={isFinalBar ? 3 : idx === 0 ? 1.2 : 1.4}
                 />
                 {isFinalBar && (
                   <Line
                     x1={x - 5}
-                    y1={TREBLE_TOP_Y}
+                    y1={trebleTopY}
                     x2={x - 5}
-                    y2={BASS_TOP_Y + STAFF_HEIGHT}
+                    y2={bassTopY + STAFF_HEIGHT}
                     stroke="#334155"
                     strokeWidth={1.2}
                   />
@@ -493,7 +679,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                 {idx < measuresCount && mode !== 'freeplay' && (
                   <SvgText
                     x={x + 6}
-                    y={TREBLE_TOP_Y - 16}
+                    y={trebleTopY - 18}
                     fontSize={11}
                     fontWeight="700"
                     fill="#64748B"
@@ -515,9 +701,9 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                   <Line
                     key={`tick-${mIdx}-${bIdx}`}
                     x1={x}
-                    y1={TREBLE_TOP_Y}
+                    y1={trebleTopY}
                     x2={x}
-                    y2={BASS_TOP_Y + STAFF_HEIGHT}
+                    y2={bassTopY + STAFF_HEIGHT}
                     stroke="#CBD5E1"
                     strokeWidth={0.75}
                     strokeDasharray="3,4"
@@ -531,36 +717,36 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
             <G>
               <Rect
                 x={playheadX - 18}
-                y={TREBLE_TOP_Y - 26}
+                y={trebleTopY - 26}
                 width={36}
-                height={BASS_TOP_Y + STAFF_HEIGHT - TREBLE_TOP_Y + 52}
+                height={bassTopY + STAFF_HEIGHT - trebleTopY + 52}
                 fill="url(#playheadGlow)"
               />
               <Line
                 x1={playheadX}
-                y1={TREBLE_TOP_Y - 26}
+                y1={trebleTopY - 26}
                 x2={playheadX}
-                y2={BASS_TOP_Y + STAFF_HEIGHT + 26}
+                y2={bassTopY + STAFF_HEIGHT + 26}
                 stroke="url(#playheadGrad)"
                 strokeWidth={isWaitingForInput ? 3.5 : 3}
                 strokeLinecap="round"
               />
               <Circle
                 cx={playheadX}
-                cy={TREBLE_TOP_Y - 26}
+                cy={trebleTopY - 26}
                 r={4.5}
                 fill={isWaitingForInput ? '#0284C7' : '#D97706'}
               />
             </G>
           )}
 
-          {/* Static Sheet Notes (Treble & Bass) */}
+          {/* Static Sheet Notes (Treble & Bass) + Optional Duration Review Badges */}
           {mode !== 'freeplay' &&
             systemNotes.map((note: SheetNote) => {
               const { letter, accidental, diatonic } = parseNoteSpelling(note.name);
               const x = beatToX(note.beat);
-              const y = diatonicToY(diatonic, note.hand);
-              const ledgerYs = getLedgerLineYs(diatonic, note.hand);
+              const y = diatonicToY(diatonic, note.hand, yOffset);
+              const ledgerYs = getLedgerLineYs(diatonic, note.hand, yOffset);
               const outcome = outcomes[note.id];
               const isTarget = targetNoteIds.has(note.id);
               const fill = noteColorForStatus(outcome?.status, isTarget);
@@ -578,6 +764,21 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
               const stemEndY = stemUp ? y - 32 : y + 32;
               const accSymbol = accidentalToDisplay(letter, accidental, song.keySignatureFifths);
 
+              const durGrade = showReviewStamps ? outcome?.durationGrade : undefined;
+              const showDurBadge =
+                (durGrade === 'too_short' || durGrade === 'too_long') &&
+                durationBadgeAnchorIds.has(note.id);
+              const badgeW = 38;
+              const badgeH = 12;
+              const rawBadgeY =
+                note.hand === 'treble'
+                  ? y - (showNoteLabels ? 33 : 22)
+                  : y + (showNoteLabels ? 24 : 14);
+              const badgeY = Math.max(
+                yOffset + 4,
+                Math.min(yOffset + LOGICAL_HEIGHT - badgeH - 4, rawBadgeY),
+              );
+
               return (
                 <G key={note.id}>
                   {/* Target Wait-Mode Halo */}
@@ -590,6 +791,21 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                       opacity={0.18}
                       stroke="#2563EB"
                       strokeWidth={1.5}
+                    />
+                  )}
+
+                  {/* Subtle Overlong Sustain-Bleed Tail in Review Mode */}
+                  {durGrade === 'too_long' && (
+                    <Line
+                      x1={x + 8}
+                      y1={y}
+                      x2={Math.min(musicEndX - 4, x + 28)}
+                      y2={y}
+                      stroke="#7C3AED"
+                      strokeWidth={2.6}
+                      strokeDasharray="4,2"
+                      strokeLinecap="round"
+                      opacity={0.78}
                     />
                   )}
 
@@ -669,7 +885,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                       fill={isTarget ? '#1D4ED8' : '#475569'}
                       textAnchor="middle"
                     >
-                      {note.name.replace(/\d+$/, '')}
+                      {formatPrettyNoteName(note.name.replace(/\d+$/, ''))}
                     </SvgText>
                   )}
 
@@ -677,7 +893,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                   {showFingers && note.finger && (
                     <SvgText
                       x={x}
-                      y={note.hand === 'treble' ? TREBLE_TOP_Y - 6 : BASS_TOP_Y + STAFF_HEIGHT + 16}
+                      y={note.hand === 'treble' ? trebleTopY - 7 : bassTopY + STAFF_HEIGHT + 16}
                       fontSize={9}
                       fontWeight="700"
                       fill="#94A3B8"
@@ -686,17 +902,166 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                       {note.finger}
                     </SvgText>
                   )}
+
+                  {/* Optional Review Mode Duration Badge (SHORT / LONG) */}
+                  {showDurBadge && durGrade === 'too_short' && (
+                    <G>
+                      <Rect
+                        x={x - badgeW / 2}
+                        y={badgeY}
+                        width={badgeW}
+                        height={badgeH}
+                        rx={3.5}
+                        fill="#FEF3C7"
+                        stroke="#D97706"
+                        strokeWidth={1.1}
+                      />
+                      <SvgText
+                        x={x}
+                        y={badgeY + 8.8}
+                        fontSize={7.3}
+                        fontWeight="900"
+                        fill="#92400E"
+                        textAnchor="middle"
+                      >
+                        ▲ SHORT
+                      </SvgText>
+                    </G>
+                  )}
+                  {showDurBadge && durGrade === 'too_long' && (
+                    <G>
+                      <Rect
+                        x={x - badgeW / 2}
+                        y={badgeY}
+                        width={badgeW}
+                        height={badgeH}
+                        rx={3.5}
+                        fill="#EDE9FE"
+                        stroke="#7C3AED"
+                        strokeWidth={1.1}
+                      />
+                      <SvgText
+                        x={x}
+                        y={badgeY + 8.8}
+                        fontSize={7.3}
+                        fontWeight="900"
+                        fill="#5B21B6"
+                        textAnchor="middle"
+                      >
+                        ━ LONG
+                      </SvgText>
+                    </G>
+                  )}
                 </G>
               );
             })}
+
+          {/* Optional End-of-Run Wrong-Note Review Stamps (crisp rose hollow ring + ✕ + label) */}
+          {visibleWrongStamps.map((stamp) => {
+            const x = Math.min(musicEndX - 18, beatToX(stamp.beat) + stamp.xOffset);
+            const rawY = diatonicToY(stamp.diatonic, stamp.hand, yOffset);
+            const y = Math.max(
+              yOffset + 14,
+              Math.min(yOffset + LOGICAL_HEIGHT - 14, rawY),
+            );
+            const ledgerYs = getLedgerLineYs(stamp.diatonic, stamp.hand, yOffset).filter(
+              (ly) => ly >= yOffset + 6 && ly <= yOffset + LOGICAL_HEIGHT - 6,
+            );
+            const labelText = stamp.count > 1 ? `${stamp.name}×${stamp.count}` : stamp.name;
+            const pillW = Math.max(24, labelText.length * 5.6 + 8);
+            const placeLeft = x + 12 + pillW > musicEndX;
+            const pillX = placeLeft
+              ? x - (stamp.accidental !== '' ? 22 : 12) - pillW
+              : x + 10;
+
+            return (
+              <G key={`wrong-stamp-${stamp.key}`}>
+                {ledgerYs.map((ly, idx) => (
+                  <Line
+                    key={`wled-${idx}`}
+                    x1={x - 11}
+                    y1={ly}
+                    x2={x + 11}
+                    y2={ly}
+                    stroke="#E11D48"
+                    strokeWidth={1.3}
+                  />
+                ))}
+                {stamp.accidental !== '' && (
+                  <SvgText
+                    x={x - 17}
+                    y={y + 5}
+                    fontSize={15}
+                    fontWeight="800"
+                    fill="#E11D48"
+                  >
+                    {stamp.accidental === '#' ? '♯' : '♭'}
+                  </SvgText>
+                )}
+                {/* Soft rose halo + hollow red-ring notehead */}
+                <Circle cx={x} cy={y} r={10.5} fill="#FFE4E6" opacity={0.78} />
+                <Ellipse
+                  cx={x}
+                  cy={y}
+                  rx={7}
+                  ry={5.2}
+                  rotation={-15}
+                  origin={`${x}, ${y}`}
+                  fill="#FFF1F2"
+                  stroke="#E11D48"
+                  strokeWidth={2}
+                />
+                {/* Crisp ✕ mark */}
+                <Line
+                  x1={x - 4.2}
+                  y1={y - 4.2}
+                  x2={x + 4.2}
+                  y2={y + 4.2}
+                  stroke="#BE123C"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                />
+                <Line
+                  x1={x + 4.2}
+                  y1={y - 4.2}
+                  x2={x - 4.2}
+                  y2={y + 4.2}
+                  stroke="#BE123C"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                />
+                {/* Compact high-contrast pitch label pill */}
+                <Rect
+                  x={pillX}
+                  y={y - 6.5}
+                  width={pillW}
+                  height={13}
+                  rx={3.5}
+                  fill="#FFF1F2"
+                  stroke="#FB7185"
+                  strokeWidth={1}
+                />
+                <SvgText
+                  x={pillX + pillW / 2}
+                  y={y + 3}
+                  fontSize={8.5}
+                  fontWeight="900"
+                  fill="#BE123C"
+                  textAnchor="middle"
+                >
+                  {labelText}
+                </SvgText>
+              </G>
+            );
+          })}
 
           {/* Live Heard Ghost Notes from Acoustic Piano / MIDI */}
           {ghostMidis.map((midi) => {
             const name = midiToName(midi, preferFlats);
             const { accidental, diatonic } = parseNoteSpelling(name);
             const hand: StaffHand = midi >= 60 ? 'treble' : 'bass';
-            const y = diatonicToY(diatonic, hand);
-            const ledgerYs = getLedgerLineYs(diatonic, hand);
+            const y = diatonicToY(diatonic, hand, yOffset);
+            const ledgerYs = getLedgerLineYs(diatonic, hand, yOffset);
             const isWrong = wrongHeardMidi === midi;
             const ghostColor = isWrong ? '#F43F5E' : '#0EA5E9';
 
@@ -741,24 +1106,26 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
                   fontWeight="800"
                   fill={ghostColor}
                 >
-                  {name}
+                  {formatPrettyNoteName(name)}
                 </SvgText>
               </G>
             );
           })}
-        </Svg>
+          </Svg>
+        </View>
 
         {/* Transparent Tappable Measure Hotspots (jump directly to any bar!) */}
         {mode !== 'freeplay' && onSelectMeasure && (
           <View style={styles.measureHitRow} pointerEvents="box-none">
             {Array.from({ length: measuresCount }).map((_, idx) => {
               const absMeasure = systemStartMeasure + idx;
-              const left = musicStartX + idx * measureWidth;
+              const left = (musicStartX + idx * measureWidth) * scale;
+              const w = measureWidth * scale;
               return (
                 <Pressable
                   key={`m-hit-${idx}`}
                   onPress={() => onSelectMeasure(absMeasure)}
-                  style={[styles.measureHitBtn, { left, width: measureWidth }]}
+                  style={[styles.measureHitBtn, { left, width: w }]}
                   accessibilityLabel={`Jump to measure ${absMeasure + 1}`}
                 />
               );
@@ -772,6 +1139,8 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
 
 const styles = StyleSheet.create({
   sheetCard: {
+    flex: 1,
+    minHeight: 0,
     width: '100%',
     backgroundColor: '#FAF8F3',
     borderRadius: 16,
@@ -784,25 +1153,47 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 4 },
     elevation: 5,
   },
+  sheetCardCompact: {
+    borderRadius: 12,
+  },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
     backgroundColor: '#F3EFE4',
     borderBottomWidth: 1,
     borderBottomColor: '#E5DFCE',
+    gap: 8,
+  },
+  sheetHeaderCompact: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
   },
   sheetTitleGroup: {
     flex: 1,
-    marginRight: 12,
+    minWidth: 0,
+  },
+  sheetTitleLine: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 6,
   },
   sheetTitle: {
     color: '#181C24',
-    fontSize: 16,
+    fontSize: 15.5,
     fontWeight: '800',
     letterSpacing: -0.2,
+    flexShrink: 1,
+  },
+  sheetTitleCompact: {
+    fontSize: 13,
+  },
+  sheetMetaInline: {
+    color: '#64748B',
+    fontSize: 11,
+    fontWeight: '600',
   },
   sheetMeta: {
     color: '#64748B',
@@ -810,16 +1201,68 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginTop: 1,
   },
+  reviewLegend: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  reviewLegendCompact: {
+    gap: 4,
+  },
+  legendBadgeWrong: {
+    backgroundColor: '#FFE4E6',
+    borderWidth: 1,
+    borderColor: '#FB7185',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  legendTextWrong: {
+    color: '#BE123C',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  legendBadgeShort: {
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#F59E0B',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  legendTextShort: {
+    color: '#92400E',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  legendBadgeLong: {
+    backgroundColor: '#EDE9FE',
+    borderWidth: 1,
+    borderColor: '#8B5CF6',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  legendTextLong: {
+    color: '#5B21B6',
+    fontSize: 10,
+    fontWeight: '800',
+  },
   systemPager: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
   },
   pagerBtn: {
     backgroundColor: '#1E293B',
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 8,
+  },
+  pagerBtnCompact: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
   },
   pagerBtnDisabled: {
     opacity: 0.35,
@@ -829,10 +1272,24 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
+  pagerBtnTextCompact: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
   pagerLabel: {
     color: '#334155',
     fontSize: 12,
     fontWeight: '700',
+  },
+  pagerLabelCompact: {
+    fontSize: 11,
+  },
+  svgStage: {
+    flex: 1,
+    width: '100%',
+    minHeight: 110,
+    overflow: 'hidden',
+    backgroundColor: '#FAF8F3',
   },
   measureHitRow: {
     position: 'absolute',

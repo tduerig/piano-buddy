@@ -1,12 +1,21 @@
 import React from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { SessionSummary } from '../engine/practiceEngine';
+import {
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from 'react-native';
+import { SessionGrade, SessionSummary } from '../engine/practiceEngine';
 
 interface SessionSummaryModalProps {
   summary: SessionSummary | null;
   onClose: () => void;
   onReplay: () => void;
   onSwitchWaitMode: () => void;
+  onReviewOnSheet: () => void;
 }
 
 const CATEGORY_COLORS = {
@@ -16,61 +25,170 @@ const CATEGORY_COLORS = {
   technique: { bg: '#172554', border: '#38BDF8', text: '#BAE6FD', badge: 'TIP' },
 };
 
+const GRADE_STYLE: Record<
+  SessionGrade,
+  { bg: string; border: string; text: string; label: string }
+> = {
+  S: { bg: '#78350F', border: '#FBBF24', text: '#FEF08A', label: 'SPOTLESS' },
+  A: { bg: '#064E3B', border: '#10B981', text: '#6EE7B7', label: 'GREAT' },
+  B: { bg: '#1E3A8A', border: '#38BDF8', text: '#BAE6FD', label: 'SOLID' },
+  C: { bg: '#4C1D95', border: '#A78BFA', text: '#DDD6FE', label: 'KEEP GOING' },
+  D: { bg: '#4C0519', border: '#FB7185', text: '#FECDD3', label: 'PRACTICE' },
+};
+
 export const SessionSummaryModal: React.FC<SessionSummaryModalProps> = ({
   summary,
   onClose,
   onReplay,
   onSwitchWaitMode,
+  onReviewOnSheet,
 }) => {
+  const { height: winHeight, width: winWidth } = useWindowDimensions();
   if (!summary) return null;
+
+  const isCompact = winHeight < 470 || winWidth < 760;
+  const gradePal = GRADE_STYLE[summary.grade];
+  const hasDurationIssues = summary.shortNotes > 0 || summary.longNotes > 0;
+  const reviewMarkTotal = summary.wrongNoteCount + summary.shortNotes + summary.longNotes;
+
+  const accColor =
+    summary.accuracyPct >= 90
+      ? '#34D399'
+      : summary.accuracyPct >= 75
+        ? '#FBBF24'
+        : '#FB7185';
 
   return (
     <Modal visible transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <View style={styles.card}>
-          <View style={styles.header}>
-            <View>
-              <Text style={styles.eyebrow}>PIANO BUDDY COACH</Text>
-              <Text style={styles.title}>{summary.songTitle}</Text>
+      <View style={[styles.backdrop, isCompact && styles.backdropCompact]}>
+        <View style={[styles.card, isCompact && styles.cardCompact]}>
+          {/* Header with Hero Grade Badge + Title + XP */}
+          <View style={[styles.header, isCompact && styles.headerCompact]}>
+            <View style={styles.headerLeft}>
+              <View
+                style={[
+                  styles.gradeBox,
+                  isCompact && styles.gradeBoxCompact,
+                  { backgroundColor: gradePal.bg, borderColor: gradePal.border },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.gradeLetter,
+                    isCompact && styles.gradeLetterCompact,
+                    { color: gradePal.text },
+                  ]}
+                >
+                  {summary.grade}
+                </Text>
+              </View>
+              <View style={styles.headerTitles}>
+                <Text style={styles.eyebrow}>
+                  PIANO BUDDY COACH • {gradePal.label}
+                </Text>
+                <Text
+                  style={[styles.title, isCompact && styles.titleCompact]}
+                  numberOfLines={1}
+                >
+                  {summary.songTitle}
+                </Text>
+              </View>
             </View>
+
             <View style={styles.xpPill}>
               <Text style={styles.xpText}>+{summary.xpEarned} XP</Text>
             </View>
           </View>
 
-          <View style={styles.metricsRow}>
-            <View style={styles.metricBox}>
-              <Text style={styles.metricVal}>{summary.accuracyPct}%</Text>
+          {/* Primary Metrics Row: Honest Accuracy, Score, Max Combo / Peak Multiplier, Wrong Notes */}
+          <View style={[styles.metricsRow, isCompact && styles.metricsRowCompact]}>
+            <View style={[styles.metricBox, isCompact && styles.metricBoxCompact]}>
+              <Text style={[styles.metricVal, isCompact && styles.metricValCompact, { color: accColor }]}>
+                {summary.accuracyPct}%
+              </Text>
               <Text style={styles.metricLbl}>Accuracy</Text>
             </View>
-            <View style={styles.metricBox}>
-              <Text style={styles.metricVal}>
+
+            <View style={[styles.metricBox, isCompact && styles.metricBoxCompact]}>
+              <Text style={[styles.metricVal, isCompact && styles.metricValCompact, styles.scoreVal]}>
+                {summary.score.toLocaleString()}
+              </Text>
+              <Text style={styles.metricLbl}>Score</Text>
+            </View>
+
+            <View style={[styles.metricBox, isCompact && styles.metricBoxCompact]}>
+              <Text style={[styles.metricVal, isCompact && styles.metricValCompact, styles.comboVal]}>
+                {summary.maxCombo}
+                <Text style={styles.multSuffix}> • {summary.peakMultiplier}×</Text>
+              </Text>
+              <Text style={styles.metricLbl}>Max Combo</Text>
+            </View>
+
+            <View style={[styles.metricBox, isCompact && styles.metricBoxCompact]}>
+              <Text
+                style={[
+                  styles.metricVal,
+                  isCompact && styles.metricValCompact,
+                  summary.wrongNoteCount > 0 ? styles.wrongVal : styles.cleanVal,
+                ]}
+              >
+                {summary.wrongNoteCount}
+              </Text>
+              <Text style={styles.metricLbl}>Wrong Keys</Text>
+            </View>
+          </View>
+
+          {/* Secondary Detail Strip: Notes Hit, Duration Summary (Short / Long), Avg Timing */}
+          <View style={[styles.detailStrip, isCompact && styles.detailStripCompact]}>
+            <View style={styles.detailPill}>
+              <Text style={styles.detailLabel}>NOTES</Text>
+              <Text style={styles.detailValue}>
                 {summary.hitNotes}/{summary.totalNotes}
               </Text>
-              <Text style={styles.metricLbl}>Notes Hit</Text>
             </View>
-            <View style={styles.metricBox}>
-              <Text style={styles.metricVal}>{summary.bestStreak}</Text>
-              <Text style={styles.metricLbl}>Best Streak</Text>
+
+            <View style={styles.detailPill}>
+              <Text style={styles.detailLabel}>DURATION</Text>
+              {!hasDurationIssues ? (
+                <Text style={styles.durGoodText}>✓ Balanced</Text>
+              ) : (
+                <View style={styles.durBadgesRow}>
+                  {summary.shortNotes > 0 && (
+                    <Text style={styles.durShortText}>▲ {summary.shortNotes} Short</Text>
+                  )}
+                  {summary.longNotes > 0 && (
+                    <Text style={styles.durLongText}>━ {summary.longNotes} Long</Text>
+                  )}
+                </View>
+              )}
             </View>
+
             {summary.mode === 'flow' && (
-              <View style={styles.metricBox}>
-                <Text style={styles.metricVal}>
+              <View style={styles.detailPill}>
+                <Text style={styles.detailLabel}>AVG TIMING</Text>
+                <Text style={styles.detailValue}>
                   {summary.avgTimingOffsetMs >= 0 ? '+' : ''}
                   {summary.avgTimingOffsetMs}ms
                 </Text>
-                <Text style={styles.metricLbl}>Avg Timing</Text>
               </View>
             )}
           </View>
 
-          <ScrollView style={styles.tipsScroll} contentContainerStyle={styles.tipsList}>
+          {/* Coaching Tips */}
+          <ScrollView
+            style={[styles.tipsScroll, isCompact && styles.tipsScrollCompact]}
+            contentContainerStyle={styles.tipsList}
+          >
             {summary.tips.map((tip) => {
               const pal = CATEGORY_COLORS[tip.category];
               return (
                 <View
                   key={tip.id}
-                  style={[styles.tipCard, { backgroundColor: pal.bg, borderColor: pal.border }]}
+                  style={[
+                    styles.tipCard,
+                    isCompact && styles.tipCardCompact,
+                    { backgroundColor: pal.bg, borderColor: pal.border },
+                  ]}
                 >
                   <View style={styles.tipTop}>
                     <Text style={[styles.tipBadge, { color: pal.border }]}>{pal.badge}</Text>
@@ -82,18 +200,41 @@ export const SessionSummaryModal: React.FC<SessionSummaryModalProps> = ({
             })}
           </ScrollView>
 
-          <View style={styles.actions}>
-            {summary.mode === 'flow' && summary.accuracyPct < 92 && (
-              <Pressable onPress={onSwitchWaitMode} style={styles.secondaryBtn}>
-                <Text style={styles.secondaryBtnText}>Drill in Wait Mode</Text>
+          {/* Action Buttons */}
+          <View style={[styles.actions, isCompact && styles.actionsCompact]}>
+            <Pressable
+              onPress={onReviewOnSheet}
+              style={[styles.reviewBtn, isCompact && styles.btnCompact]}
+            >
+              <Text style={styles.reviewBtnText}>
+                Review on Sheet{reviewMarkTotal > 0 ? ` (${reviewMarkTotal})` : ''}
+              </Text>
+            </Pressable>
+
+            <View style={styles.actionsRight}>
+              {summary.mode === 'flow' && summary.accuracyPct < 92 && (
+                <Pressable
+                  onPress={onSwitchWaitMode}
+                  style={[styles.secondaryBtn, isCompact && styles.btnCompact]}
+                >
+                  <Text style={styles.secondaryBtnText}>
+                    {isCompact ? 'Wait Mode' : 'Drill in Wait Mode'}
+                  </Text>
+                </Pressable>
+              )}
+              <Pressable
+                onPress={onReplay}
+                style={[styles.primaryBtn, isCompact && styles.btnCompact]}
+              >
+                <Text style={styles.primaryBtnText}>Play Again</Text>
               </Pressable>
-            )}
-            <Pressable onPress={onReplay} style={styles.primaryBtn}>
-              <Text style={styles.primaryBtnText}>Play Again</Text>
-            </Pressable>
-            <Pressable onPress={onClose} style={styles.ghostBtn}>
-              <Text style={styles.ghostBtnText}>Close</Text>
-            </Pressable>
+              <Pressable
+                onPress={onClose}
+                style={[styles.ghostBtn, isCompact && styles.btnCompact]}
+              >
+                <Text style={styles.ghostBtnText}>Close</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       </View>
@@ -104,93 +245,230 @@ export const SessionSummaryModal: React.FC<SessionSummaryModalProps> = ({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(6, 10, 18, 0.78)',
+    backgroundColor: 'rgba(6, 10, 18, 0.80)',
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 20,
+    padding: 18,
+  },
+  backdropCompact: {
+    padding: 8,
   },
   card: {
     width: '100%',
-    maxWidth: 560,
-    maxHeight: '90%',
+    maxWidth: 640,
+    maxHeight: '92%',
     backgroundColor: '#111827',
     borderRadius: 20,
     borderWidth: 1,
     borderColor: '#334155',
-    padding: 20,
+    padding: 18,
+  },
+  cardCompact: {
+    maxWidth: 720,
+    maxHeight: '96%',
+    borderRadius: 15,
+    padding: 12,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 14,
+    marginBottom: 12,
+    gap: 10,
+  },
+  headerCompact: {
+    marginBottom: 8,
+  },
+  headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flex: 1,
+    minWidth: 0,
+  },
+  gradeBox: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    borderWidth: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gradeBoxCompact: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+  },
+  gradeLetter: {
+    fontSize: 24,
+    fontWeight: '900',
+  },
+  gradeLetterCompact: {
+    fontSize: 19,
+  },
+  headerTitles: {
+    flex: 1,
+    minWidth: 0,
   },
   eyebrow: {
     color: '#F59E0B',
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: '800',
-    letterSpacing: 1.1,
+    letterSpacing: 1,
   },
   title: {
     color: '#F8FAFC',
-    fontSize: 20,
+    fontSize: 19,
     fontWeight: '800',
-    marginTop: 2,
+    marginTop: 1,
+  },
+  titleCompact: {
+    fontSize: 15.5,
   },
   xpPill: {
     backgroundColor: '#78350F',
     borderColor: '#F59E0B',
     borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
     borderRadius: 999,
   },
   xpText: {
     color: '#FDE68A',
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '800',
   },
   metricsRow: {
     flexDirection: 'row',
-    gap: 10,
-    marginBottom: 14,
+    gap: 8,
+    marginBottom: 10,
+  },
+  metricsRowCompact: {
+    gap: 6,
+    marginBottom: 7,
   },
   metricBox: {
     flex: 1,
     backgroundColor: '#1E293B',
     borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 6,
     alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#2B3A52',
+  },
+  metricBoxCompact: {
+    paddingVertical: 6,
+    borderRadius: 9,
   },
   metricVal: {
     color: '#F8FAFC',
     fontSize: 18,
+    fontWeight: '900',
+  },
+  metricValCompact: {
+    fontSize: 15,
+  },
+  scoreVal: {
+    color: '#FDE68A',
+  },
+  comboVal: {
+    color: '#38BDF8',
+  },
+  multSuffix: {
+    fontSize: 13,
     fontWeight: '800',
+    color: '#C084FC',
+  },
+  wrongVal: {
+    color: '#FB7185',
+  },
+  cleanVal: {
+    color: '#34D399',
   },
   metricLbl: {
     color: '#94A3B8',
-    fontSize: 11,
-    fontWeight: '600',
+    fontSize: 10.5,
+    fontWeight: '700',
     marginTop: 2,
   },
+  detailStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 12,
+  },
+  detailStripCompact: {
+    gap: 6,
+    marginBottom: 8,
+  },
+  detailPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#0F172A',
+    borderWidth: 1,
+    borderColor: '#293548',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  detailLabel: {
+    color: '#64748B',
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.6,
+  },
+  detailValue: {
+    color: '#E2E8F0',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  durBadgesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  durGoodText: {
+    color: '#34D399',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  durShortText: {
+    color: '#FBBF24',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  durLongText: {
+    color: '#C084FC',
+    fontSize: 12,
+    fontWeight: '800',
+  },
   tipsScroll: {
-    maxHeight: 220,
-    marginBottom: 14,
+    maxHeight: 200,
+    marginBottom: 12,
+  },
+  tipsScrollCompact: {
+    maxHeight: 96,
+    marginBottom: 8,
   },
   tipsList: {
-    gap: 8,
+    gap: 7,
   },
   tipCard: {
     borderRadius: 12,
     borderWidth: 1,
-    padding: 12,
+    padding: 10,
+  },
+  tipCardCompact: {
+    padding: 8,
+    borderRadius: 9,
   },
   tipTop: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginBottom: 4,
+    marginBottom: 3,
   },
   tipBadge: {
     fontSize: 10,
@@ -198,51 +476,78 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
   },
   tipTitle: {
-    fontSize: 13.5,
+    fontSize: 13,
     fontWeight: '800',
     flex: 1,
   },
   tipDetail: {
     color: '#E2E8F0',
-    fontSize: 12.5,
-    lineHeight: 17,
+    fontSize: 12,
+    lineHeight: 16.5,
   },
   actions: {
     flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 10,
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  actionsCompact: {
+    gap: 6,
+  },
+  actionsRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  btnCompact: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+  },
+  reviewBtn: {
+    backgroundColor: '#4C0519',
+    borderWidth: 1.2,
+    borderColor: '#FB7185',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  reviewBtnText: {
+    color: '#FFE4E6',
+    fontWeight: '800',
+    fontSize: 13,
   },
   primaryBtn: {
     backgroundColor: '#F59E0B',
-    paddingHorizontal: 18,
-    paddingVertical: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
     borderRadius: 10,
   },
   primaryBtnText: {
     color: '#0F172A',
     fontWeight: '800',
-    fontSize: 13.5,
+    fontSize: 13,
   },
   secondaryBtn: {
     backgroundColor: '#1D4ED8',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
     borderRadius: 10,
   },
   secondaryBtnText: {
     color: '#F8FAFC',
     fontWeight: '700',
-    fontSize: 13,
+    fontSize: 12.5,
   },
   ghostBtn: {
     backgroundColor: '#1E293B',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
     borderRadius: 10,
   },
   ghostBtnText: {
     color: '#CBD5E1',
     fontWeight: '700',
-    fontSize: 13,
+    fontSize: 12.5,
   },
 });

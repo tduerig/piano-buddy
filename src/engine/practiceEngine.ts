@@ -3,12 +3,30 @@ import { SheetNote, SheetSong, beatToSeconds, songTotalBeats } from '../songs/ty
 
 export type PracticeMode = 'wait' | 'flow' | 'freeplay';
 export type NoteStatus = 'pending' | 'target' | 'hit' | 'early_late' | 'missed';
+export type DurationGrade = 'good' | 'too_short' | 'too_long';
+export type SessionGrade = 'S' | 'A' | 'B' | 'C' | 'D';
+
+export interface WrongNoteStamp {
+  id: string;
+  beat: number;
+  midi: number;
+  name: string;
+  expectedMidi?: number;
+  hand: 'treble' | 'bass';
+  measureNum: number;
+}
 
 export interface NoteOutcome {
   noteId: string;
   status: NoteStatus;
   timingDiffMs?: number; // negative = early, positive = late
   wrongMidiHeard?: number;
+  wrongAttempts?: number;
+  heldMs?: number;
+  expectedMs?: number;
+  durationGrade?: DurationGrade;
+  comboAtHit?: number;
+  pointsEarned?: number;
 }
 
 export interface PracticeTip {
@@ -29,12 +47,141 @@ export interface SessionSummary {
   totalNotes: number;
   hitNotes: number;
   missedNotes: number;
+  score: number;
+  maxCombo: number;
+  peakMultiplier: number;
+  wrongNoteCount: number;
+  cleanHitNotes: number;
+  shortNotes: number;
+  longNotes: number;
+  grade: SessionGrade;
   tips: PracticeTip[];
+}
+
+export interface SessionSummaryOptions {
+  wrongNoteStamps?: WrongNoteStamp[];
+  score?: number;
+  maxCombo?: number;
 }
 
 export interface ChordGroup {
   beat: number;
   notes: SheetNote[];
+}
+
+/**
+ * Maps a consecutive hit streak (combo) to its score multiplier:
+ * 0-4 => 1x, 5-9 => 2x, 10-19 => 3x, 20+ => 4x.
+ */
+export function comboMultiplierForStreak(combo: number): number {
+  const c = Math.max(0, Math.floor(Number.isFinite(combo) ? combo : 0));
+  if (c >= 20) return 4;
+  if (c >= 10) return 3;
+  if (c >= 5) return 2;
+  return 1;
+}
+
+/**
+ * Returns a short, encouraging tier label once the player builds a combo multiplier.
+ */
+export function comboTierLabel(combo: number): string {
+  const c = Math.max(0, Math.floor(Number.isFinite(combo) ? combo : 0));
+  if (c >= 20) return '4× On Fire!';
+  if (c >= 10) return '3× Groove';
+  if (c >= 5) return '2× Warm-Up';
+  return '';
+}
+
+/**
+ * Calculates points earned for a hit note, rewarding clean hits, active combo multiplier,
+ * and a small bonus when held for a musical ('good') duration.
+ */
+export function scoreForNoteHit(
+  status: 'hit' | 'early_late',
+  combo: number,
+  durationGrade?: DurationGrade,
+): number {
+  const base = status === 'hit' ? 100 : 60;
+  const multiplier = comboMultiplierForStreak(combo);
+  const durationBonus = durationGrade === 'good' ? 20 : 0;
+  return base * multiplier + durationBonus;
+}
+
+/**
+ * Grades how long a key was held relative to its notated duration, using careful
+ * musical tolerances so normal phrasing isn't penalized while clipped or blurred
+ * holds are caught clearly.
+ */
+export function gradeNoteDuration(
+  heldMs: number,
+  expectedMs: number,
+  mode: PracticeMode,
+): DurationGrade {
+  if (
+    mode === 'freeplay' ||
+    !Number.isFinite(heldMs) ||
+    !Number.isFinite(expectedMs) ||
+    heldMs <= 0 ||
+    expectedMs <= 0
+  ) {
+    return 'good';
+  }
+
+  if (mode === 'wait') {
+    if (expectedMs >= 700 && heldMs < 0.35 * expectedMs) {
+      return 'too_short';
+    }
+    if (heldMs > 2.2 * expectedMs + 350) {
+      return 'too_long';
+    }
+    return 'good';
+  }
+
+  // Flow Mode
+  if (expectedMs >= 320 && heldMs < 0.52 * expectedMs) {
+    return 'too_short';
+  }
+  if (heldMs > 1.5 * expectedMs + 140) {
+    return 'too_long';
+  }
+  return 'good';
+}
+
+/**
+ * Computes honest accuracy percentage factoring in both missed notes and wrong notes.
+ * Strictly capped at <= 99% whenever any wrong note or missed note occurred.
+ */
+export function computeHonestAccuracyPct(
+  hitNotes: number,
+  totalNotes: number,
+  wrongNoteCount: number,
+): number {
+  if (totalNotes <= 0) return 0;
+  const safeHits = Math.max(0, Math.min(totalNotes, hitNotes));
+  const safeWrong = Math.max(0, Math.floor(wrongNoteCount));
+  const missedNotes = Math.max(0, totalNotes - safeHits);
+  const raw = Math.round((safeHits / Math.max(1, totalNotes + safeWrong)) * 100);
+  let clamped = Math.max(0, Math.min(100, raw));
+  if ((safeWrong > 0 || missedNotes > 0) && clamped >= 100) {
+    clamped = 99;
+  }
+  return clamped;
+}
+
+/**
+ * Assigns an honest letter grade. S-rank requires >= 95% accuracy with zero wrong notes
+ * and zero missed notes.
+ */
+export function computeSessionGrade(
+  accuracyPct: number,
+  wrongNoteCount: number,
+  missedNotes: number,
+): SessionGrade {
+  if (accuracyPct >= 95 && wrongNoteCount === 0 && missedNotes === 0) return 'S';
+  if (accuracyPct >= 88) return 'A';
+  if (accuracyPct >= 75) return 'B';
+  if (accuracyPct >= 60) return 'C';
+  return 'D';
 }
 
 /**
@@ -58,16 +205,38 @@ export function beatsPerMeasure(song: SheetSong): number {
   return song.timeSignature[0] * (4 / song.timeSignature[1]);
 }
 
-export function totalSystemsForSong(song: SheetSong): number {
+export function measureNumberForBeat(song: SheetSong, beat: number): number {
   const bpmMeasure = beatsPerMeasure(song);
-  const totalMeasures = Math.max(1, Math.ceil(songTotalBeats(song) / bpmMeasure));
-  return Math.max(1, Math.ceil(totalMeasures / song.measuresPerSystem));
+  return Math.max(1, Math.floor(Math.max(0, beat) / bpmMeasure) + 1);
 }
 
-export function beatToSystemIndex(song: SheetSong, beat: number): number {
+export function effectiveMeasuresPerSystem(
+  song: SheetSong,
+  measuresPerSystemOverride?: number,
+): number {
+  const m = measuresPerSystemOverride ?? song.measuresPerSystem;
+  return Math.max(1, Math.floor(m));
+}
+
+export function totalSystemsForSong(
+  song: SheetSong,
+  measuresPerSystemOverride?: number,
+): number {
   const bpmMeasure = beatsPerMeasure(song);
-  const systemBeats = bpmMeasure * song.measuresPerSystem;
-  const maxSys = totalSystemsForSong(song) - 1;
+  const totalMeasures = Math.max(1, Math.ceil(songTotalBeats(song) / bpmMeasure));
+  const mps = effectiveMeasuresPerSystem(song, measuresPerSystemOverride);
+  return Math.max(1, Math.ceil(totalMeasures / mps));
+}
+
+export function beatToSystemIndex(
+  song: SheetSong,
+  beat: number,
+  measuresPerSystemOverride?: number,
+): number {
+  const bpmMeasure = beatsPerMeasure(song);
+  const mps = effectiveMeasuresPerSystem(song, measuresPerSystemOverride);
+  const systemBeats = bpmMeasure * mps;
+  const maxSys = totalSystemsForSong(song, mps) - 1;
   return Math.max(0, Math.min(maxSys, Math.floor(Math.max(0, beat) / systemBeats)));
 }
 
@@ -80,13 +249,41 @@ export function generateSessionTips(
   bestStreak: number,
   mode: PracticeMode,
   wrongNotesByMeasure: Record<number, Array<{ expected: number; heard: number }>>,
+  wrongNoteStamps?: WrongNoteStamp[],
 ): PracticeTip[] {
   const tips: PracticeTip[] = [];
   const total = song.notes.length;
   const values = Object.values(outcomes);
   const hits = values.filter((o) => o.status === 'hit' || o.status === 'early_late');
   const misses = values.filter((o) => o.status === 'missed');
-  const accuracy = total > 0 ? Math.round((hits.length / total) * 100) : 0;
+
+  // Consolidate wrong-note slips by measure from stamps (when provided) or legacy map
+  const slipsByMeasure: Record<number, Array<{ expected?: number; heard: number; name?: string }>> = {};
+  if (wrongNoteStamps !== undefined) {
+    for (const stamp of wrongNoteStamps) {
+      const m = Math.max(1, stamp.measureNum);
+      (slipsByMeasure[m] ??= []).push({
+        expected: stamp.expectedMidi,
+        heard: stamp.midi,
+        name: stamp.name,
+      });
+    }
+  } else {
+    for (const [mStr, entries] of Object.entries(wrongNotesByMeasure)) {
+      const m = Number(mStr);
+      if (entries.length > 0) {
+        slipsByMeasure[m] = entries.map((e) => ({ expected: e.expected, heard: e.heard }));
+      }
+    }
+  }
+
+  const totalWrong =
+    wrongNoteStamps !== undefined
+      ? wrongNoteStamps.length
+      : Object.values(wrongNotesByMeasure).reduce((sum, arr) => sum + arr.length, 0);
+
+  const accuracy = computeHonestAccuracyPct(hits.length, total, totalWrong);
+  const peakMult = comboMultiplierForStreak(bestStreak);
 
   if (accuracy >= 92) {
     tips.push({
@@ -95,14 +292,14 @@ export function generateSessionTips(
       title: `Crisp reading — ${accuracy}% accuracy!`,
       detail:
         bestStreak >= 8
-          ? `You locked in a ${bestStreak}-note streak. Try bumping tempo +10% or switching to Flow Mode.`
+          ? `You locked in a ${bestStreak}-note combo (${peakMult}× multiplier). Try bumping tempo +10% or switching to Flow Mode.`
           : 'Great pitch control across the staff. Keep your wrists relaxed as you speed up.',
     });
   } else if (accuracy >= 75) {
     tips.push({
       id: 'praise-solid',
       category: 'praise',
-      title: `Solid progress (${accuracy}% hit rate)`,
+      title: `Solid progress (${accuracy}% accuracy)`,
       detail: 'Your hands are finding the shapes — loop any red measures in Wait Mode to lock them into muscle memory.',
     });
   }
@@ -138,14 +335,17 @@ export function generateSessionTips(
       title: `Focus spot: Measure ${worstMeasure}`,
       detail: `Missed ${noteNames} in bar ${worstMeasure}. Tap measure ${worstMeasure} on the sheet to jump straight there and drill it slowly.`,
     });
-  } else {
-    // Check wrong-key slips in Wait Mode
-    const slipMeasures = Object.entries(wrongNotesByMeasure).sort(
-      (a, b) => b[1].length - a[1].length,
-    );
-    if (slipMeasures.length > 0 && slipMeasures[0][1].length >= 2) {
-      const [mStr, slips] = slipMeasures[0];
-      const sample = slips[0];
+  }
+
+  // Wrong-note slip coaching (both Wait Mode and Flow Mode)
+  const slipMeasures = Object.entries(slipsByMeasure).sort(
+    (a, b) => b[1].length - a[1].length,
+  );
+  if (slipMeasures.length > 0 && slipMeasures[0][1].length >= 2) {
+    const [mStr, slips] = slipMeasures[0];
+    const sample = slips[0];
+    const heardName = sample.name ?? midiToName(sample.heard);
+    if (typeof sample.expected === 'number') {
       const delta = sample.heard - sample.expected;
       const dir = delta > 0 ? 'higher' : 'lower';
       const steps = Math.abs(delta) === 1 ? 'a half-step' : `${Math.abs(delta)} semitones`;
@@ -153,9 +353,66 @@ export function generateSessionTips(
         id: `slip-m${mStr}`,
         category: 'pitch',
         title: `Watch key signature in Measure ${mStr}`,
-        detail: `Played ${midiToName(sample.heard)} instead of ${midiToName(sample.expected)} (${steps} ${dir}). Check the sharps/flats at the clef!`,
+        detail: `Played ${heardName} instead of ${midiToName(sample.expected)} (${steps} ${dir}). Toggle Review Marks on the sheet to inspect the red ✕ notes.`,
+      });
+    } else {
+      tips.push({
+        id: `slip-m${mStr}`,
+        category: 'pitch',
+        title: `${slips.length} wrong-key slips in Measure ${mStr}`,
+        detail: `Extra keys like ${heardName} showed up in bar ${mStr}. Open Review on Sheet to see the red ✕ marks and clean up that hand shape.`,
       });
     }
+  } else if (totalWrong >= 2) {
+    const barList = slipMeasures
+      .slice(0, 3)
+      .map(([mStr]) => `bar ${mStr}`)
+      .join(', ');
+    tips.push({
+      id: 'slip-general',
+      category: 'pitch',
+      title: `Clean up ${totalWrong} wrong-key slips`,
+      detail: barList
+        ? `A few stray keys landed around ${barList}. Tap Review on Sheet to inspect the red ✕ marks and protect your combo.`
+        : 'A few stray keys broke your combo. Tap Review on Sheet to inspect the red ✕ marks and practice those transitions slowly.',
+    });
+  } else if (totalWrong === 1 && worstMeasure === -1) {
+    const [mStr, slips] = slipMeasures[0] ?? ['1', []];
+    const sample = slips[0];
+    const heardName = sample ? sample.name ?? midiToName(sample.heard) : 'a stray key';
+    tips.push({
+      id: `slip-single-m${mStr}`,
+      category: 'pitch',
+      title: `Almost spotless — 1 slip in Measure ${mStr}`,
+      detail:
+        sample && typeof sample.expected === 'number'
+          ? `Caught ${heardName} instead of ${midiToName(sample.expected)} in bar ${mStr}. One clean pass and you've got S-rank!`
+          : `One stray key (${heardName}) in bar ${mStr} kept you off S-rank — tap Review on Sheet to spot it.`,
+    });
+  }
+
+  // Note duration coaching (staccato/clipped or overlong/blurred)
+  const shortNotes = values.filter((o) => o.durationGrade === 'too_short').length;
+  const longNotes = values.filter((o) => o.durationGrade === 'too_long').length;
+
+  if (shortNotes >= 2) {
+    tips.push({
+      id: 'duration-short',
+      category: 'timing',
+      title: `${shortNotes} notes cut short (too staccato)`,
+      detail:
+        'Hold notes closer to their full beat value before lifting — count steadily through half and whole notes so phrases sing.',
+    });
+  }
+
+  if (longNotes >= 2) {
+    tips.push({
+      id: 'duration-long',
+      category: 'timing',
+      title: `${longNotes} notes held too long`,
+      detail:
+        'Lift keys cleanly before the next beat so sustained tones do not blur or overlap into the following harmony.',
+    });
   }
 
   // Timing drift coaching (Flow Mode)
@@ -211,7 +468,40 @@ export function generateSessionTips(
     });
   }
 
-  return tips.slice(0, 3);
+  return tips.slice(0, 5);
+}
+
+function deriveScoreFromOutcomes(
+  song: SheetSong,
+  outcomes: Record<string, NoteOutcome>,
+): number {
+  let runningCombo = 0;
+  let totalScore = 0;
+  for (const note of song.notes) {
+    const out = outcomes[note.id];
+    if (!out) continue;
+    if (typeof out.pointsEarned === 'number') {
+      totalScore += Math.max(0, Math.round(out.pointsEarned));
+      if (out.status === 'hit' || out.status === 'early_late') {
+        runningCombo = out.comboAtHit ?? runningCombo + 1;
+      } else if (out.status === 'missed') {
+        runningCombo = 0;
+      }
+      continue;
+    }
+    if (out.status === 'hit' || out.status === 'early_late') {
+      if ((out.wrongAttempts ?? 0) > 0) {
+        runningCombo = 1;
+      } else {
+        runningCombo += 1;
+      }
+      const comboForHit = out.comboAtHit ?? runningCombo;
+      totalScore += scoreForNoteHit(out.status, comboForHit, out.durationGrade);
+    } else if (out.status === 'missed') {
+      runningCombo = 0;
+    }
+  }
+  return totalScore;
 }
 
 export function buildSessionSummary(
@@ -220,20 +510,52 @@ export function buildSessionSummary(
   outcomes: Record<string, NoteOutcome>,
   bestStreak: number,
   wrongNotesByMeasure: Record<number, Array<{ expected: number; heard: number }>>,
+  options?: SessionSummaryOptions,
 ): SessionSummary {
   const totalNotes = song.notes.length;
   const list = Object.values(outcomes);
-  const perfectCount = list.filter((o) => o.status === 'hit').length;
+  const cleanHitNotes = list.filter(
+    (o) => o.status === 'hit' && (o.wrongAttempts ?? 0) === 0,
+  ).length;
   const hitNotes = list.filter((o) => o.status === 'hit' || o.status === 'early_late').length;
   const missedNotes = Math.max(0, totalNotes - hitNotes);
-  const accuracyPct = totalNotes > 0 ? Math.round((hitNotes / totalNotes) * 100) : 0;
-  const perfectPct = totalNotes > 0 ? Math.round((perfectCount / totalNotes) * 100) : 0;
+
+  const wrongFromMeasures = Object.values(wrongNotesByMeasure).reduce(
+    (sum, arr) => sum + arr.length,
+    0,
+  );
+  const wrongNoteCount =
+    options?.wrongNoteStamps !== undefined
+      ? options.wrongNoteStamps.length
+      : wrongFromMeasures;
+
+  const accuracyPct = computeHonestAccuracyPct(hitNotes, totalNotes, wrongNoteCount);
+  const perfectPct = totalNotes > 0 ? Math.round((cleanHitNotes / totalNotes) * 100) : 0;
+
   const diffs = list
     .map((o) => o.timingDiffMs)
     .filter((d): d is number => typeof d === 'number');
   const avgTimingOffsetMs =
     diffs.length > 0 ? Math.round(diffs.reduce((a, b) => a + b, 0) / diffs.length) : 0;
-  const xpEarned = hitNotes * 10 + bestStreak * 5 + (accuracyPct >= 90 ? 50 : 0);
+
+  const maxCombo = Math.max(
+    0,
+    Math.floor(options?.maxCombo ?? bestStreak),
+  );
+  const peakMultiplier = comboMultiplierForStreak(maxCombo);
+  const score =
+    typeof options?.score === 'number'
+      ? Math.max(0, Math.round(options.score))
+      : deriveScoreFromOutcomes(song, outcomes);
+
+  const shortNotes = list.filter((o) => o.durationGrade === 'too_short').length;
+  const longNotes = list.filter((o) => o.durationGrade === 'too_long').length;
+  const grade = computeSessionGrade(accuracyPct, wrongNoteCount, missedNotes);
+
+  const xpEarned = Math.max(
+    0,
+    hitNotes * 10 + maxCombo * 5 + Math.round(score / 150) + (accuracyPct >= 90 ? 50 : 0),
+  );
 
   return {
     songTitle: song.title,
@@ -241,12 +563,27 @@ export function buildSessionSummary(
     accuracyPct,
     perfectPct,
     avgTimingOffsetMs,
-    bestStreak,
+    bestStreak: maxCombo,
     xpEarned,
     totalNotes,
     hitNotes,
     missedNotes,
-    tips: generateSessionTips(song, outcomes, bestStreak, mode, wrongNotesByMeasure),
+    score,
+    maxCombo,
+    peakMultiplier,
+    wrongNoteCount,
+    cleanHitNotes,
+    shortNotes,
+    longNotes,
+    grade,
+    tips: generateSessionTips(
+      song,
+      outcomes,
+      maxCombo,
+      mode,
+      wrongNotesByMeasure,
+      options?.wrongNoteStamps,
+    ),
   };
 }
 
