@@ -8,6 +8,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import { AudioTelemetry, TelemetryListener, useAudioTelemetry } from '../audio/useAudioInput';
 import {
   ACOUSTIC_ENVIRONMENTS,
   AcousticEnvironmentPreset,
@@ -25,9 +26,8 @@ interface AcousticLabModalProps {
   onClose: () => void;
   micStatus: string;
   sampleRate: number;
-  rmsDb: number;
-  noiseFloorDb: number;
-  estimatedA4Hz: number;
+  getTelemetry: () => AudioTelemetry;
+  subscribeTelemetry: (listener: TelemetryListener) => () => void;
   midiDeviceName: string | null;
 }
 
@@ -40,11 +40,15 @@ export const AcousticLabModal: React.FC<AcousticLabModalProps> = ({
   onClose,
   micStatus,
   sampleRate,
-  rmsDb,
-  noiseFloorDb,
-  estimatedA4Hz,
+  getTelemetry,
+  subscribeTelemetry,
   midiDeviceName,
 }) => {
+  const { rmsDb, noiseFloorDb, estimatedA4Hz } = useAudioTelemetry(
+    getTelemetry,
+    subscribeTelemetry,
+    visible,
+  );
   const [results, setResults] = useState<BenchmarkMetrics[]>([]);
   const [isRunning, setIsRunning] = useState(false);
 

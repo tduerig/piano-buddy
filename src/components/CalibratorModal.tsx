@@ -10,7 +10,13 @@ import {
 } from 'react-native';
 import { midiToName } from '../dsp/musicTheory';
 import { EchoGuardLevel } from '../dsp/polyphonicDetector';
-import { AudioCalibrationSettings, InputSourceMode } from '../audio/useAudioInput';
+import {
+  AudioCalibrationSettings,
+  AudioTelemetry,
+  InputSourceMode,
+  TelemetryListener,
+  useAudioTelemetry,
+} from '../audio/useAudioInput';
 
 interface CalibratorModalProps {
   visible: boolean;
@@ -19,11 +25,8 @@ interface CalibratorModalProps {
   micStatus: string;
   micError: string | null;
   sampleRate: number;
-  rmsDb: number;
-  rawRmsDb: number;
-  rawPeak: number;
-  chunksReceived: number;
-  estimatedA4Hz: number;
+  getTelemetry: () => AudioTelemetry;
+  subscribeTelemetry: (listener: TelemetryListener) => () => void;
   inputGain: number;
   echoGuard: EchoGuardLevel;
   activeMidis: number[];
@@ -45,11 +48,8 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
   micStatus,
   micError,
   sampleRate,
-  rmsDb,
-  rawRmsDb,
-  rawPeak,
-  chunksReceived,
-  estimatedA4Hz,
+  getTelemetry,
+  subscribeTelemetry,
   inputGain,
   echoGuard,
   activeMidis,
@@ -61,6 +61,10 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
 }) => {
   const { height: winHeight } = useWindowDimensions();
   const isCompact = winHeight < 470;
+
+  // Live 30fps telemetry subscription active ONLY while CalibratorModal is open
+  const telemetry = useAudioTelemetry(getTelemetry, subscribeTelemetry, visible);
+  const { rmsDb, rawRmsDb, rawPeak, chunksReceived, estimatedA4Hz } = telemetry;
 
   const [phase, setPhase] = useState<CalPhase>('idle');
   const [countdownSec, setCountdownSec] = useState<number>(0);
@@ -77,6 +81,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
   chunksRef.current = chunksReceived;
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const didAutoStartRef = useRef<boolean>(false);
 
   const clearWizardTimer = () => {
     if (timerRef.current) {
@@ -85,14 +90,16 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
     }
   };
 
-  // Auto-enable live mic when opening the calibrator so meters respond immediately
+  // Auto-enable live mic ONCE when opening the calibrator so meters respond immediately
   useEffect(() => {
     if (!visible) {
       clearWizardTimer();
       setPhase('idle');
+      didAutoStartRef.current = false;
       return;
     }
-    if (sourceMode !== 'mic') {
+    if (!didAutoStartRef.current && sourceMode !== 'mic') {
+      didAutoStartRef.current = true;
       onStartMic().catch(() => {});
     }
   }, [visible, sourceMode, onStartMic]);
@@ -227,7 +234,8 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
                     ]}
                   />
                   <Text style={styles.telBadgeText}>
-                    {micStatus} • {sampleRate / 1000}kHz • {chunksReceived > 0 ? 'Audio Flowing' : 'Waiting…'}
+                    {micStatus} • {sampleRate / 1000}kHz •{' '}
+                    {chunksReceived > 0 ? `Live (${Math.round(telemetry.dspLoadPct)}% DSP)` : 'Waiting…'}
                   </Text>
                 </View>
 

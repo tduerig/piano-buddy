@@ -13,7 +13,12 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { webPianoSynth } from './audio/pianoSynth';
-import { useAudioInput } from './audio/useAudioInput';
+import {
+  AudioTelemetry,
+  TelemetryListener,
+  useAudioInput,
+  useAudioTelemetry,
+} from './audio/useAudioInput';
 import { AcousticLabModal } from './components/AcousticLabModal';
 import { CalibratorModal } from './components/CalibratorModal';
 import { CompactKeyboard } from './components/CompactKeyboard';
@@ -109,6 +114,20 @@ function comboPillColors(combo: number, multiplier: number): {
   }
   return { bg: '#451A03', border: '#D97706', text: '#FDE68A' }; // Warm Amber 1x
 }
+
+const LiveSignalMeter: React.FC<{
+  getTelemetry: () => AudioTelemetry;
+  subscribeTelemetry: (listener: TelemetryListener) => () => void;
+  compact: boolean;
+}> = React.memo(({ getTelemetry, subscribeTelemetry, compact }) => {
+  const { rmsDb } = useAudioTelemetry(getTelemetry, subscribeTelemetry, true);
+  const signalPct = Math.max(0, Math.min(100, ((rmsDb + 65) / 55) * 100));
+  return (
+    <View style={[styles.meterTrack, compact && styles.meterTrackCompact]}>
+      <View style={[styles.meterFill, { width: `${signalPct}%` }]} />
+    </View>
+  );
+});
 
 export default function PianoBuddyApp() {
   const insets = useSafeAreaInsets();
@@ -1012,7 +1031,7 @@ export default function PianoBuddyApp() {
   const vertPad = isShortHeight ? 5 : 8;
   const sheetWidth = Math.max(300, winWidth - horizPad * 2);
   const keyboardHeight = isShortHeight ? 52 : isPhoneCompact ? 62 : 82;
-  const signalPct = Math.max(0, Math.min(100, ((audio.rmsDb + 65) / 55) * 100));
+  const handleChangeSystem = useCallback((nextSys: number) => setManualSystemIndex(nextSys), []);
 
   return (
     <View
@@ -1215,9 +1234,11 @@ export default function PianoBuddyApp() {
           style={styles.heardGroup}
           accessibilityLabel="Open microphone calibrator"
         >
-          <View style={[styles.meterTrack, isPhoneCompact && styles.meterTrackCompact]}>
-            <View style={[styles.meterFill, { width: `${signalPct}%` }]} />
-          </View>
+          <LiveSignalMeter
+            getTelemetry={audio.getTelemetry}
+            subscribeTelemetry={audio.subscribeTelemetry}
+            compact={isPhoneCompact}
+          />
           <View style={[styles.chordPill, isPhoneCompact && styles.chordPillCompact]}>
             {!isPhoneCompact && <Text style={styles.chordPillLabel}>HEARD</Text>}
             <Text
@@ -1309,7 +1330,7 @@ export default function PianoBuddyApp() {
           showFingers={showFingers}
           loopMeasureRange={loopMeasureRange}
           onSelectMeasure={handleSelectMeasure}
-          onChangeSystem={(nextSys) => setManualSystemIndex(nextSys)}
+          onChangeSystem={handleChangeSystem}
           width={sheetWidth}
           height={isShortHeight ? 210 : 300}
         />
@@ -1525,11 +1546,8 @@ export default function PianoBuddyApp() {
         micStatus={audio.micStatus}
         micError={audio.micError}
         sampleRate={audio.sampleRate}
-        rmsDb={audio.rmsDb}
-        rawRmsDb={audio.rawRmsDb}
-        rawPeak={audio.rawPeak}
-        chunksReceived={audio.chunksReceived}
-        estimatedA4Hz={audio.estimatedA4Hz}
+        getTelemetry={audio.getTelemetry}
+        subscribeTelemetry={audio.subscribeTelemetry}
         inputGain={audio.inputGain}
         echoGuard={audio.echoGuard}
         activeMidis={audio.activeMidis}
@@ -1550,9 +1568,8 @@ export default function PianoBuddyApp() {
         onClose={() => setIsLabOpen(false)}
         micStatus={audio.micStatus}
         sampleRate={audio.sampleRate}
-        rmsDb={audio.rmsDb}
-        noiseFloorDb={audio.noiseFloorDb}
-        estimatedA4Hz={audio.estimatedA4Hz}
+        getTelemetry={audio.getTelemetry}
+        subscribeTelemetry={audio.subscribeTelemetry}
         midiDeviceName={audio.midiDeviceName}
       />
 

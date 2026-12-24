@@ -13,7 +13,7 @@ export interface CompactKeyboardProps {
   height?: number;
 }
 
-export const CompactKeyboard: React.FC<CompactKeyboardProps> = ({
+export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
   startMidi = 41, // F2
   endMidi = 84, // C6
   activeMidis,
@@ -113,7 +113,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = ({
       })}
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   container: {

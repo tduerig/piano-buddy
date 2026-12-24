@@ -199,7 +199,7 @@ interface GroupedWrongStamp {
   xOffset: number;
 }
 
-export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
+export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   song,
   currentBeat,
   systemIndex,
@@ -1181,7 +1181,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = ({
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   sheetCard: {
