@@ -360,7 +360,7 @@ export const SONG_HAPPY_BIRTHDAY: SheetSong = {
 
 export const SONG_RAIN_SKETCH: SheetSong = {
   id: 'rain-grandson-sketch',
-  title: 'Rain (Simplified Sketch)',
+  title: 'Rain (Piano Arrangement)',
   composer: 'grandson (arr. Easy A Minor)',
   difficulty: 'Intermediate',
   bpm: 88,
@@ -369,9 +369,9 @@ export const SONG_RAIN_SKETCH: SheetSong = {
   keyName: 'A Minor',
   measuresPerSystem: 4,
   description:
-    'Simplified A-minor sketch of the iconic descending bass line (Am → Am/G♯ → G → D/F♯ → Dm → E7 → Am).',
+    'Extended 24-bar A-minor arrangement: descending chromatic intro (Am → Am/G♯ → G → D/F♯), verse, driving chorus (F → Dm → E7 → Am), climax, and outro.',
   notes: buildNotes('rain', [
-    // System 1 — Measures 1-4: Signature descending chromatic bass walk
+    // System 1 — Measures 1-4: Intro — Signature descending chromatic bass walk
     // Measure 1: Am
     ['A2', 0, 4, 'bass', 5],
     ['E4', 0, 1, 'treble', 1],
@@ -396,7 +396,7 @@ export const SONG_RAIN_SKETCH: SheetSong = {
     ['A4', 13, 1, 'treble', 3],
     ['D5', 14, 2, 'treble', 5],
 
-    // System 2 — Measures 5-8: Chorus lift & minor cadence
+    // System 2 — Measures 5-8: Verse 1 — Brooding descent & minor cadence
     // Measure 5: Dm
     ['D3', 16, 2, 'bass', 1],
     ['A4', 16, 1, 'treble', 4],
@@ -417,7 +417,7 @@ export const SONG_RAIN_SKETCH: SheetSong = {
     ['G2', 26, 2, 'bass', 4],
     ['A4', 26, 1, 'treble', 3],
     ['G4', 27, 1, 'treble', 2],
-    // Measure 8: F -> E7 -> Am resolution
+    // Measure 8: F -> E7 -> Am
     ['F2', 28, 1, 'bass', 5],
     ['F4', 28, 1, 'treble', 1],
     ['E3', 29, 1, 'bass', 1],
@@ -425,6 +425,145 @@ export const SONG_RAIN_SKETCH: SheetSong = {
     ['A2', 30, 2, 'bass', 4],
     ['A4', 30, 2, 'treble', 3],
     ['C5', 30, 2, 'treble', 5],
+
+    // System 3 — Measures 9-12: Pre-Chorus Build — Open fifths & rising tension
+    // Measure 9: Am (open fifth)
+    ['A2', 32, 2, 'bass', 5],
+    ['E3', 32, 2, 'bass', 1],
+    ['E4', 32, 1, 'treble', 1],
+    ['A4', 33, 1, 'treble', 2],
+    ['A2', 34, 2, 'bass', 5],
+    ['C5', 34, 1, 'treble', 4],
+    ['E5', 35, 1, 'treble', 5],
+    // Measure 10: Am(maj7)/G#
+    ['G#2', 36, 2, 'bass', 4],
+    ['E3', 36, 2, 'bass', 1],
+    ['E5', 36, 1, 'treble', 5],
+    ['D5', 37, 1, 'treble', 4],
+    ['G#2', 38, 2, 'bass', 4],
+    ['C5', 38, 1, 'treble', 3],
+    ['B4', 39, 1, 'treble', 2],
+    // Measure 11: Am7/G
+    ['G2', 40, 2, 'bass', 5],
+    ['D3', 40, 2, 'bass', 2],
+    ['C5', 40, 1, 'treble', 4],
+    ['B4', 41, 1, 'treble', 3],
+    ['G2', 42, 2, 'bass', 5],
+    ['A4', 42, 1, 'treble', 2],
+    ['G4', 43, 1, 'treble', 1],
+    // Measure 12: D/F# climb into Chorus
+    ['F#2', 44, 2, 'bass', 5],
+    ['D3', 44, 2, 'bass', 1],
+    ['F#4', 44, 1, 'treble', 1],
+    ['A4', 45, 1, 'treble', 2],
+    ['F#2', 46, 2, 'bass', 5],
+    ['C5', 46, 1, 'treble', 4],
+    ['D5', 47, 1, 'treble', 5],
+
+    // System 4 — Measures 13-16: Chorus — Driving minor anthem (F -> Dm -> E7 -> Am/G)
+    // Measure 13: F
+    ['F2', 48, 2, 'bass', 5],
+    ['C3', 48, 2, 'bass', 1],
+    ['F4', 48, 1, 'treble', 1],
+    ['A4', 48, 1, 'treble', 2],
+    ['C5', 49, 1, 'treble', 4],
+    ['F2', 50, 2, 'bass', 5],
+    ['A4', 50, 1, 'treble', 2],
+    ['F4', 51, 1, 'treble', 1],
+    // Measure 14: Dm
+    ['D3', 52, 2, 'bass', 5],
+    ['A3', 52, 2, 'bass', 1],
+    ['F4', 52, 1, 'treble', 1],
+    ['A4', 52, 1, 'treble', 2],
+    ['D5', 53, 1, 'treble', 5],
+    ['D3', 54, 2, 'bass', 5],
+    ['C5', 54, 1, 'treble', 4],
+    ['A4', 55, 1, 'treble', 2],
+    // Measure 15: E7
+    ['E2', 56, 2, 'bass', 5],
+    ['B2', 56, 2, 'bass', 2],
+    ['E4', 56, 1, 'treble', 1],
+    ['G#4', 56, 1, 'treble', 2],
+    ['B4', 57, 1, 'treble', 3],
+    ['E3', 58, 2, 'bass', 1],
+    ['D5', 58, 1, 'treble', 5],
+    ['B4', 59, 1, 'treble', 3],
+    // Measure 16: Am -> G turnaround
+    ['A2', 60, 2, 'bass', 5],
+    ['E3', 60, 2, 'bass', 1],
+    ['C5', 60, 1, 'treble', 4],
+    ['A4', 61, 1, 'treble', 2],
+    ['G2', 62, 2, 'bass', 5],
+    ['D3', 62, 2, 'bass', 2],
+    ['B4', 62, 1, 'treble', 3],
+    ['G4', 63, 1, 'treble', 1],
+
+    // System 5 — Measures 17-20: Chorus Climax — High register lift
+    // Measure 17: Fmaj7 lift
+    ['F2', 64, 2, 'bass', 5],
+    ['C3', 64, 2, 'bass', 1],
+    ['A4', 64, 1, 'treble', 2],
+    ['C5', 64, 1, 'treble', 3],
+    ['E5', 65, 1, 'treble', 5],
+    ['F3', 66, 2, 'bass', 1],
+    ['D5', 66, 1, 'treble', 4],
+    ['C5', 67, 1, 'treble', 3],
+    // Measure 18: Dm7 cascade
+    ['D3', 68, 2, 'bass', 2],
+    ['D5', 68, 1, 'treble', 5],
+    ['C5', 69, 1, 'treble', 4],
+    ['A2', 70, 2, 'bass', 5],
+    ['B4', 70, 1, 'treble', 3],
+    ['A4', 71, 1, 'treble', 2],
+    // Measure 19: E7 dramatic peak
+    ['E2', 72, 2, 'bass', 5],
+    ['B2', 72, 2, 'bass', 2],
+    ['G#4', 72, 1, 'treble', 1],
+    ['B4', 72, 1, 'treble', 2],
+    ['E5', 73, 1, 'treble', 5],
+    ['E3', 74, 2, 'bass', 1],
+    ['D5', 74, 1, 'treble', 4],
+    ['B4', 75, 1, 'treble', 2],
+    // Measure 20: Am release
+    ['A2', 76, 2, 'bass', 5],
+    ['E3', 76, 2, 'bass', 1],
+    ['A4', 76, 1, 'treble', 1],
+    ['C5', 76, 1, 'treble', 3],
+    ['E5', 77, 1, 'treble', 5],
+    ['A2', 78, 2, 'bass', 5],
+    ['C5', 78, 1, 'treble', 3],
+    ['A4', 79, 1, 'treble', 1],
+
+    // System 6 — Measures 21-24: Outro — Chromatic bass return & final resolution
+    // Measure 21: Am
+    ['A2', 80, 4, 'bass', 5],
+    ['E4', 80, 1, 'treble', 1],
+    ['A4', 81, 1, 'treble', 2],
+    ['C5', 82, 1, 'treble', 4],
+    ['B4', 83, 1, 'treble', 3],
+    // Measure 22: Am(maj7)/G#
+    ['G#2', 84, 4, 'bass', 4],
+    ['E4', 84, 1, 'treble', 1],
+    ['G#4', 85, 1, 'treble', 2],
+    ['B4', 86, 1, 'treble', 4],
+    ['C5', 87, 1, 'treble', 5],
+    // Measure 23: Am7/G -> D/F#
+    ['G2', 88, 2, 'bass', 3],
+    ['C5', 88, 1, 'treble', 4],
+    ['B4', 89, 1, 'treble', 3],
+    ['F#2', 90, 2, 'bass', 2],
+    ['A4', 90, 1, 'treble', 2],
+    ['F#4', 91, 1, 'treble', 1],
+    // Measure 24: F -> E7 -> Final Am chord
+    ['F2', 92, 1, 'bass', 5],
+    ['F4', 92, 1, 'treble', 1],
+    ['E2', 93, 1, 'bass', 5],
+    ['G#4', 93, 1, 'treble', 2],
+    ['A2', 94, 2, 'bass', 5],
+    ['E3', 94, 2, 'bass', 1],
+    ['A4', 94, 2, 'treble', 1],
+    ['C5', 94, 2, 'treble', 3],
+    ['E5', 94, 2, 'treble', 5],
   ]),
 };
 

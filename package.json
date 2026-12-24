@@ -1,7 +1,7 @@
 {
   "name": "piano-buddy",
   "main": "expo-router/entry",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "scripts": {
     "start": "expo start",
     "android": "expo run:android",
@@ -16,7 +16,9 @@
     "build:android": "EAS_NO_VCS=1 npx --yes eas-cli build --platform android --profile production --no-wait --non-interactive",
     "build:android:apk": "EAS_NO_VCS=1 npx --yes eas-cli build --platform android --profile preview --no-wait --non-interactive",
     "build:ios": "EAS_NO_VCS=1 npx --yes eas-cli build --platform ios --profile production --no-wait --non-interactive",
+    "build:ios:local": "EAS_NO_VCS=1 npx --yes eas-cli build --platform ios --profile production --local --output ./piano-remora.ipa",
     "submit:ios": "EAS_NO_VCS=1 npx --yes eas-cli submit --platform ios --latest --no-wait --non-interactive",
+    "submit:ios:local": "npx --yes eas-cli submit --platform ios --profile production --path ./piano-remora.ipa --non-interactive",
     "submit:android": "EAS_NO_VCS=1 npx --yes eas-cli submit --platform android --latest --no-wait --non-interactive"
   },
   "dependencies": {

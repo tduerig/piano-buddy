@@ -24,5 +24,6 @@ web-dist.tar.gz
 *.keystore
 *.aab
 *.apk
+*.ipa
 signing.properties
 /eval-artifacts

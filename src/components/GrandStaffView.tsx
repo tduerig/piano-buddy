@@ -57,7 +57,9 @@ const STEP_PX = LINE_SPACING / 2; // 5.5 units per diatonic step
 const BASE_TREBLE_TOP_Y = 62; // F5 line (room above for measure nums, high notes, badges)
 const BASE_BASS_TOP_Y = 178; // A3 line
 const STAFF_HEIGHT = LINE_SPACING * 4; // 44 units
-const LOGICAL_HEIGHT = 278; // full unclipped vertical span of Grand Staff + badges
+const LOGICAL_HEIGHT = 278; // full unclipped vertical span of a single Grand Staff system
+const SYSTEM_GAP = 14; // vertical breathing space between stacked systems
+const MIN_SYSTEM_PX = 205; // minimum physical height per line so sheet music stays crisp on tablets
 
 const LETTER_TO_DIATONIC: Record<string, number> = {
   C: 0,
@@ -226,23 +228,35 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const boxW = Math.max(300, measuredBox.w > 100 ? measuredBox.w : width);
   const boxH = Math.max(110, measuredBox.h > 80 ? measuredBox.h : height);
 
-  // Uniform scale keeps noteheads perfectly proportioned, fills 100% width, and NEVER clips vertically
-  const scale = Math.min(1.22, boxH / LOGICAL_HEIGHT);
-  const vbW = Math.max(360, boxW / scale);
-  const vbH = Math.max(LOGICAL_HEIGHT, boxH / scale);
-  const yOffset = Math.max(0, (vbH - LOGICAL_HEIGHT) / 2);
-
-  const trebleTopY = BASE_TREBLE_TOP_Y + yOffset;
-  const bassTopY = BASE_BASS_TOP_Y + yOffset;
-
   const bpmMeasure = beatsPerMeasure(song);
   const measuresCount = effectiveMeasuresPerSystem(song, measuresPerSystemOverride);
   const totalSystems = totalSystemsForSong(song, measuresPerSystemOverride);
   const safeSystemIndex = Math.max(0, Math.min(totalSystems - 1, systemIndex));
-  const systemStartMeasure = safeSystemIndex * measuresCount;
-  const systemStartBeat = systemStartMeasure * bpmMeasure;
-  const systemBeats = measuresCount * bpmMeasure;
-  const systemEndBeat = systemStartBeat + systemBeats;
+
+  // Automatically show 2–3 stacked Grand Staff lines on iPads/tablets when vertical room permits,
+  // while staying at 1 crisp full-height line on compact landscape phones or Free Play mode.
+  const maxLinesFit =
+    mode === 'freeplay'
+      ? 1
+      : Math.min(3, Math.max(1, Math.floor(boxH / MIN_SYSTEM_PX)));
+  const linesPerPage = Math.min(totalSystems, maxLinesFit);
+  const totalPages = Math.max(1, Math.ceil(totalSystems / linesPerPage));
+  const currentPage = Math.min(totalPages - 1, Math.floor(safeSystemIndex / linesPerPage));
+  const pageStartSystem = currentPage * linesPerPage;
+  const visibleSystemsCount = Math.min(linesPerPage, totalSystems - pageStartSystem);
+  const visibleSystemIndices = useMemo(
+    () => Array.from({ length: visibleSystemsCount }, (_, i) => pageStartSystem + i),
+    [pageStartSystem, visibleSystemsCount],
+  );
+
+  // Uniform scale across all lines on the page keeps noteheads proportioned and prevents clipping
+  const slotCountForScale = linesPerPage;
+  const totalLogicalHeight =
+    slotCountForScale * LOGICAL_HEIGHT + Math.max(0, slotCountForScale - 1) * SYSTEM_GAP;
+  const scale = Math.min(1.22, boxH / totalLogicalHeight);
+  const vbW = Math.max(360, boxW / scale);
+  const vbH = Math.max(totalLogicalHeight, boxH / scale);
+  const pageTopPad = Math.max(0, (vbH - totalLogicalHeight) / 2);
 
   const keySigCount = Math.abs(song.keySignatureFifths);
   const leftMargin = 24;
@@ -253,10 +267,11 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const musicEndX = vbW - 22;
   const musicWidth = Math.max(140, musicEndX - musicStartX);
   const measureWidth = musicWidth / measuresCount;
+  const systemBeats = measuresCount * bpmMeasure;
 
-  // Map a beat within the active static system to logical SVG X coordinate
-  const beatToX = (beat: number): number => {
-    const localBeat = Math.max(0, Math.min(systemBeats - 0.001, beat - systemStartBeat));
+  // Map a beat within a given system's start beat to logical SVG X coordinate
+  const beatToXForSystem = (beat: number, sysStartBeat: number): number => {
+    const localBeat = Math.max(0, Math.min(systemBeats - 0.001, beat - sysStartBeat));
     const measureIdx = Math.min(measuresCount - 1, Math.floor(localBeat / bpmMeasure));
     const beatInMeasure = localBeat - measureIdx * bpmMeasure;
     const barLeft = musicStartX + measureIdx * measureWidth;
@@ -266,19 +281,16 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
     return barLeft + innerPadLeft + (beatInMeasure / bpmMeasure) * usable;
   };
 
-  const systemNotes = useMemo(() => {
-    return song.notes.filter(
-      (n) => n.beat >= systemStartBeat - 0.01 && n.beat < systemEndBeat - 0.01,
-    );
-  }, [song.notes, systemStartBeat, systemEndBeat]);
-
-  // Deduplicated duration badge anchors per (beat, hand) so chord stacks never collide badges
+  // Deduplicated duration badge anchors per (beat, hand) across all visible systems
   const durationBadgeAnchorIds = useMemo(() => {
     const anchors = new Set<string>();
     if (!showReviewStamps || mode === 'freeplay') return anchors;
+    const pageStartBeat = pageStartSystem * systemBeats;
+    const pageEndBeat = (pageStartSystem + visibleSystemsCount) * systemBeats;
 
     const groups = new Map<string, SheetNote[]>();
-    for (const note of systemNotes) {
+    for (const note of song.notes) {
+      if (note.beat < pageStartBeat - 0.01 || note.beat >= pageEndBeat - 0.01) continue;
       const grade = outcomes[note.id]?.durationGrade;
       if (grade !== 'too_short' && grade !== 'too_long') continue;
       const gKey = `${Math.round(note.beat * 16)}:${note.hand}:${grade}`;
@@ -288,23 +300,46 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
     }
 
     for (const arr of groups.values()) {
-      // Topmost note on treble, bottommost note on bass
       const sorted = [...arr].sort((a, b) =>
         a.hand === 'treble' ? b.midi - a.midi : a.midi - b.midi,
       );
       if (sorted[0]) anchors.add(sorted[0].id);
     }
     return anchors;
-  }, [mode, outcomes, showReviewStamps, systemNotes]);
+  }, [mode, outcomes, pageStartSystem, showReviewStamps, song.notes, systemBeats, visibleSystemsCount]);
 
-  // Group wrong-note stamps in the active system and stagger colliding pitches
-  const visibleWrongStamps = useMemo<GroupedWrongStamp[]>(() => {
+  // Review summary counts for the subtle sheet-header legend strip
+  const reviewCounts = useMemo(() => {
+    if (!showReviewStamps) return { wrong: 0, short: 0, long: 0 };
+    const values = Object.values(outcomes);
+    return {
+      wrong: wrongNoteStamps.length,
+      short: values.filter((o) => o.durationGrade === 'too_short').length,
+      long: values.filter((o) => o.durationGrade === 'too_long').length,
+    };
+  }, [outcomes, showReviewStamps, wrongNoteStamps.length]);
+
+  const ghostMidis = useMemo(() => {
+    if (mode === 'freeplay') {
+      return [...liveHeardMidis];
+    }
+    return wrongHeardMidi !== null ? [wrongHeardMidi] : [];
+  }, [liveHeardMidis, mode, wrongHeardMidi]);
+
+  const preferFlats = song.keySignatureFifths < 0;
+
+  // Build grouped wrong-note stamps for a specific system index
+  const getWrongStampsForSystem = (
+    sysIdx: number,
+    sysStartBeat: number,
+    sysEndBeat: number,
+  ): GroupedWrongStamp[] => {
     if (!showReviewStamps || mode === 'freeplay' || wrongNoteStamps.length === 0) return [];
-    const isLastSystem = safeSystemIndex === totalSystems - 1;
+    const isLastSystem = sysIdx === totalSystems - 1;
     const inSystem = wrongNoteStamps.filter(
       (s) =>
-        s.beat >= systemStartBeat &&
-        (isLastSystem ? s.beat <= systemEndBeat + 0.05 : s.beat < systemEndBeat),
+        s.beat >= sysStartBeat &&
+        (isLastSystem ? s.beat <= sysEndBeat + 0.05 : s.beat < sysEndBeat),
     );
     const byKey = new Map<string, GroupedWrongStamp>();
     for (const s of inSystem) {
@@ -332,7 +367,6 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
     const list = [...byKey.values()].sort(
       (a, b) => a.beat - b.beat || a.diatonic - b.diatonic,
     );
-    // Slightly stagger neighboring wrong stamps at nearly the same beat & pitch
     for (let i = 1; i < list.length; i++) {
       const prev = list[i - 1];
       const cur = list[i];
@@ -345,44 +379,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
       }
     }
     return list;
-  }, [
-    mode,
-    safeSystemIndex,
-    showReviewStamps,
-    systemEndBeat,
-    systemStartBeat,
-    totalSystems,
-    wrongNoteStamps,
-  ]);
-
-  // Review summary counts for the subtle sheet-header legend strip
-  const reviewCounts = useMemo(() => {
-    if (!showReviewStamps) return { wrong: 0, short: 0, long: 0 };
-    const values = Object.values(outcomes);
-    return {
-      wrong: wrongNoteStamps.length,
-      short: values.filter((o) => o.durationGrade === 'too_short').length,
-      long: values.filter((o) => o.durationGrade === 'too_long').length,
-    };
-  }, [outcomes, showReviewStamps, wrongNoteStamps.length]);
-
-  // Playhead X position sweeping smoothly across the static sheet
-  const playheadVisible =
-    mode !== 'freeplay' &&
-    currentBeat >= systemStartBeat - 0.05 &&
-    currentBeat <= systemEndBeat + 0.05;
-  const playheadX = beatToX(currentBeat);
-
-  // Live heard ghost notes plotted at playhead X (or center in freeplay).
-  const ghostX = mode === 'freeplay' ? musicStartX + musicWidth * 0.5 : playheadX;
-  const ghostMidis = useMemo(() => {
-    if (mode === 'freeplay') {
-      return [...liveHeardMidis];
-    }
-    return wrongHeardMidi !== null ? [wrongHeardMidi] : [];
-  }, [liveHeardMidis, mode, wrongHeardMidi]);
-
-  const preferFlats = song.keySignatureFifths < 0;
+  };
 
   return (
     <View style={[styles.sheetCard, compact && styles.sheetCardCompact]}>
@@ -406,7 +403,9 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
             <Text style={styles.sheetMeta} numberOfLines={1}>
               {mode === 'freeplay'
                 ? 'Play anything on your piano — live polyphonic transcription'
-                : `${song.composer}  •  ${song.keyName}  •  ${song.timeSignature[0]}/${song.timeSignature[1]}`}
+                : `${song.composer}  •  ${song.keyName}  •  ${song.timeSignature[0]}/${song.timeSignature[1]}${
+                    visibleSystemsCount > 1 ? `  •  ${visibleSystemsCount} lines` : ''
+                  }`}
             </Text>
           )}
         </View>
@@ -432,15 +431,15 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
           </View>
         )}
 
-        {mode !== 'freeplay' && totalSystems > 1 && (
+        {mode !== 'freeplay' && totalPages > 1 && (
           <View style={styles.systemPager}>
             <Pressable
-              onPress={() => onChangeSystem?.(Math.max(0, safeSystemIndex - 1))}
-              disabled={safeSystemIndex === 0}
+              onPress={() => onChangeSystem?.(Math.max(0, (currentPage - 1) * linesPerPage))}
+              disabled={currentPage === 0}
               style={[
                 styles.pagerBtn,
                 compact && styles.pagerBtnCompact,
-                safeSystemIndex === 0 && styles.pagerBtnDisabled,
+                currentPage === 0 && styles.pagerBtnDisabled,
               ]}
             >
               <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
@@ -449,16 +448,18 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
             </Pressable>
             <Text style={[styles.pagerLabel, compact && styles.pagerLabelCompact]}>
               {compact
-                ? `${safeSystemIndex + 1}/${totalSystems}`
-                : `Page ${safeSystemIndex + 1}/${totalSystems}`}
+                ? `${currentPage + 1}/${totalPages}`
+                : `Page ${currentPage + 1}/${totalPages}`}
             </Text>
             <Pressable
-              onPress={() => onChangeSystem?.(Math.min(totalSystems - 1, safeSystemIndex + 1))}
-              disabled={safeSystemIndex >= totalSystems - 1}
+              onPress={() =>
+                onChangeSystem?.(Math.min(totalSystems - 1, (currentPage + 1) * linesPerPage))
+              }
+              disabled={currentPage >= totalPages - 1}
               style={[
                 styles.pagerBtn,
                 compact && styles.pagerBtnCompact,
-                safeSystemIndex >= totalSystems - 1 && styles.pagerBtnDisabled,
+                currentPage >= totalPages - 1 && styles.pagerBtnDisabled,
               ]}
             >
               <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
@@ -469,7 +470,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
         )}
       </View>
 
-      {/* Static Grand Staff SVG + Moving Playhead (scales cleanly without vertical clipping) */}
+      {/* Static Grand Staff SVG (1–3 stacked lines) + Moving Playhead */}
       <View
         style={styles.svgStage}
         onLayout={(e) => {
@@ -486,265 +487,83 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
       >
         <View style={StyleSheet.absoluteFill} pointerEvents="none">
           <Svg
-            key={`staff-${Math.round(boxW)}x${Math.round(boxH)}`}
+            key={`staff-${Math.round(boxW)}x${Math.round(boxH)}-${linesPerPage}`}
             width={boxW}
             height={boxH}
             viewBox={`0 0 ${vbW} ${vbH}`}
             preserveAspectRatio="xMidYMid meet"
           >
-          <Defs>
-            <LinearGradient id="playheadGrad" x1="0" y1="0" x2="0" y2="1">
-              <Stop offset="0" stopColor={isWaitingForInput ? '#0EA5E9' : '#F59E0B'} stopOpacity="0.1" />
-              <Stop offset="0.5" stopColor={isWaitingForInput ? '#0284C7' : '#D97706'} stopOpacity="0.92" />
-              <Stop offset="1" stopColor={isWaitingForInput ? '#0EA5E9' : '#F59E0B'} stopOpacity="0.1" />
-            </LinearGradient>
-            <LinearGradient id="playheadGlow" x1="0" y1="0" x2="1" y2="0">
-              <Stop offset="0" stopColor={isWaitingForInput ? '#38BDF8' : '#FBBF24'} stopOpacity="0" />
-              <Stop offset="0.5" stopColor={isWaitingForInput ? '#38BDF8' : '#FBBF24'} stopOpacity="0.22" />
-              <Stop offset="1" stopColor={isWaitingForInput ? '#38BDF8' : '#FBBF24'} stopOpacity="0" />
-            </LinearGradient>
-          </Defs>
-
-          {/* Warm concert-paper background */}
-          <Rect x={0} y={0} width={vbW} height={vbH} fill="#FAF8F3" />
-
-          {/* Highlight looped measure range if active */}
-          {loopMeasureRange &&
-            Array.from({ length: measuresCount }).map((_, idx) => {
-              const absM = systemStartMeasure + idx;
-              if (absM < loopMeasureRange[0] || absM > loopMeasureRange[1]) return null;
-              const x0 = musicStartX + idx * measureWidth;
-              return (
-                <Rect
-                  key={`loop-bg-${idx}`}
-                  x={x0}
-                  y={trebleTopY - 22}
-                  width={measureWidth}
-                  height={bassTopY + STAFF_HEIGHT - trebleTopY + 42}
-                  fill="#FEF3C7"
-                  opacity={0.55}
+            <Defs>
+              <LinearGradient id="playheadGrad" x1="0" y1="0" x2="0" y2="1">
+                <Stop
+                  offset="0"
+                  stopColor={isWaitingForInput ? '#0EA5E9' : '#F59E0B'}
+                  stopOpacity="0.1"
                 />
-              );
-            })}
-
-          {/* Grand Staff Left Brace & Vertical Connector */}
-          <Line
-            x1={leftMargin}
-            y1={trebleTopY}
-            x2={leftMargin}
-            y2={bassTopY + STAFF_HEIGHT}
-            stroke="#1E293B"
-            strokeWidth={2.5}
-          />
-          <Path
-            d={`M ${leftMargin - 3} ${trebleTopY} C ${leftMargin - 16} ${trebleTopY + 28}, ${leftMargin - 4} ${trebleTopY + 62}, ${leftMargin - 14} ${(trebleTopY + bassTopY + STAFF_HEIGHT) / 2} C ${leftMargin - 4} ${bassTopY - 12}, ${leftMargin - 16} ${bassTopY + 20}, ${leftMargin - 3} ${bassTopY + STAFF_HEIGHT}`}
-            fill="none"
-            stroke="#1E293B"
-            strokeWidth={2.2}
-          />
-
-          {/* Treble Staff 5 Lines */}
-          {[0, 1, 2, 3, 4].map((i) => (
-            <Line
-              key={`tr-${i}`}
-              x1={leftMargin}
-              y1={trebleTopY + i * LINE_SPACING}
-              x2={musicEndX}
-              y2={trebleTopY + i * LINE_SPACING}
-              stroke="#475569"
-              strokeWidth={1.1}
-            />
-          ))}
-
-          {/* Bass Staff 5 Lines */}
-          {[0, 1, 2, 3, 4].map((i) => (
-            <Line
-              key={`bs-${i}`}
-              x1={leftMargin}
-              y1={bassTopY + i * LINE_SPACING}
-              x2={musicEndX}
-              y2={bassTopY + i * LINE_SPACING}
-              stroke="#475569"
-              strokeWidth={1.1}
-            />
-          ))}
-
-          {/* Treble Clef & Bass Clef Glyphs */}
-          <SvgText
-            x={leftMargin + 8}
-            y={trebleTopY + STAFF_HEIGHT + 3}
-            fontSize={58}
-            fill="#1E293B"
-            fontFamily="serif"
-          >
-            𝄞
-          </SvgText>
-          <SvgText
-            x={leftMargin + 8}
-            y={bassTopY + 34}
-            fontSize={42}
-            fill="#1E293B"
-            fontFamily="serif"
-          >
-            𝄢
-          </SvgText>
-
-          {/* Key Signature Accidentals */}
-          {song.keySignatureFifths !== 0 &&
-            Array.from({ length: keySigCount }).map((_, idx) => {
-              const isSharp = song.keySignatureFifths > 0;
-              const sym = isSharp ? '♯' : '♭';
-              const trD = isSharp ? TREBLE_SHARP_DIATONIC[idx] : TREBLE_FLAT_DIATONIC[idx];
-              const bsD = isSharp ? BASS_SHARP_DIATONIC[idx] : BASS_FLAT_DIATONIC[idx];
-              const x = leftMargin + clefWidth + idx * 11;
-              return (
-                <G key={`ks-${idx}`}>
-                  <SvgText
-                    x={x}
-                    y={diatonicToY(trD, 'treble', yOffset) + 5}
-                    fontSize={16}
-                    fontWeight="700"
-                    fill="#1E293B"
-                  >
-                    {sym}
-                  </SvgText>
-                  <SvgText
-                    x={x}
-                    y={diatonicToY(bsD, 'bass', yOffset) + 5}
-                    fontSize={16}
-                    fontWeight="700"
-                    fill="#1E293B"
-                  >
-                    {sym}
-                  </SvgText>
-                </G>
-              );
-            })}
-
-          {/* Time Signature */}
-          {mode !== 'freeplay' && (
-            <G>
-              {[trebleTopY, bassTopY].map((topY, idx) => (
-                <G key={`ts-${idx}`}>
-                  <SvgText
-                    x={leftMargin + clefWidth + keySigWidth + 6}
-                    y={topY + 19}
-                    fontSize={20}
-                    fontWeight="800"
-                    fill="#1E293B"
-                    fontFamily="serif"
-                  >
-                    {song.timeSignature[0]}
-                  </SvgText>
-                  <SvgText
-                    x={leftMargin + clefWidth + keySigWidth + 6}
-                    y={topY + 40}
-                    fontSize={20}
-                    fontWeight="800"
-                    fill="#1E293B"
-                    fontFamily="serif"
-                  >
-                    {song.timeSignature[1]}
-                  </SvgText>
-                </G>
-              ))}
-            </G>
-          )}
-
-          {/* Measure Barlines & Measure Numbers */}
-          {Array.from({ length: measuresCount + 1 }).map((_, idx) => {
-            const x = musicStartX + idx * measureWidth;
-            const isFinalBar =
-              idx === measuresCount && safeSystemIndex === totalSystems - 1 && mode !== 'freeplay';
-            return (
-              <G key={`bar-${idx}`}>
-                <Line
-                  x1={x}
-                  y1={trebleTopY}
-                  x2={x}
-                  y2={bassTopY + STAFF_HEIGHT}
-                  stroke="#334155"
-                  strokeWidth={isFinalBar ? 3 : idx === 0 ? 1.2 : 1.4}
+                <Stop
+                  offset="0.5"
+                  stopColor={isWaitingForInput ? '#0284C7' : '#D97706'}
+                  stopOpacity="0.92"
                 />
-                {isFinalBar && (
-                  <Line
-                    x1={x - 5}
-                    y1={trebleTopY}
-                    x2={x - 5}
-                    y2={bassTopY + STAFF_HEIGHT}
-                    stroke="#334155"
-                    strokeWidth={1.2}
-                  />
-                )}
-                {idx < measuresCount && mode !== 'freeplay' && (
-                  <SvgText
-                    x={x + 6}
-                    y={trebleTopY - 18}
-                    fontSize={11}
-                    fontWeight="700"
-                    fill="#64748B"
-                  >
-                    {systemStartMeasure + idx + 1}
-                  </SvgText>
-                )}
-              </G>
-            );
-          })}
+                <Stop
+                  offset="1"
+                  stopColor={isWaitingForInput ? '#0EA5E9' : '#F59E0B'}
+                  stopOpacity="0.1"
+                />
+              </LinearGradient>
+              <LinearGradient id="playheadGlow" x1="0" y1="0" x2="1" y2="0">
+                <Stop
+                  offset="0"
+                  stopColor={isWaitingForInput ? '#38BDF8' : '#FBBF24'}
+                  stopOpacity="0"
+                />
+                <Stop
+                  offset="0.5"
+                  stopColor={isWaitingForInput ? '#38BDF8' : '#FBBF24'}
+                  stopOpacity="0.22"
+                />
+                <Stop
+                  offset="1"
+                  stopColor={isWaitingForInput ? '#38BDF8' : '#FBBF24'}
+                  stopOpacity="0"
+                />
+              </LinearGradient>
+            </Defs>
 
-          {/* Subtle Beat Grid Ticks inside each measure */}
-          {mode !== 'freeplay' &&
-            Array.from({ length: measuresCount }).map((_, mIdx) =>
-              Array.from({ length: song.timeSignature[0] }).map((__, bIdx) => {
-                if (bIdx === 0) return null;
-                const x = beatToX(systemStartBeat + mIdx * bpmMeasure + bIdx);
-                return (
-                  <Line
-                    key={`tick-${mIdx}-${bIdx}`}
-                    x1={x}
-                    y1={trebleTopY}
-                    x2={x}
-                    y2={bassTopY + STAFF_HEIGHT}
-                    stroke="#CBD5E1"
-                    strokeWidth={0.75}
-                    strokeDasharray="3,4"
-                  />
-                );
-              }),
-            )}
+            {/* Warm concert-paper background */}
+            <Rect x={0} y={0} width={vbW} height={vbH} fill="#FAF8F3" />
 
-          {/* Moving Vertical Playhead Bar sweeping through the static sheet */}
-          {playheadVisible && (
-            <G>
-              <Rect
-                x={playheadX - 18}
-                y={trebleTopY - 26}
-                width={36}
-                height={bassTopY + STAFF_HEIGHT - trebleTopY + 52}
-                fill="url(#playheadGlow)"
-              />
-              <Line
-                x1={playheadX}
-                y1={trebleTopY - 26}
-                x2={playheadX}
-                y2={bassTopY + STAFF_HEIGHT + 26}
-                stroke="url(#playheadGrad)"
-                strokeWidth={isWaitingForInput ? 3.5 : 3}
-                strokeLinecap="round"
-              />
-              <Circle
-                cx={playheadX}
-                cy={trebleTopY - 26}
-                r={4.5}
-                fill={isWaitingForInput ? '#0284C7' : '#D97706'}
-              />
-            </G>
-          )}
+            {visibleSystemIndices.map((sysIdx, slotIdx) => {
+              const slotYOffset = pageTopPad + slotIdx * (LOGICAL_HEIGHT + SYSTEM_GAP);
+              const trebleTopY = BASE_TREBLE_TOP_Y + slotYOffset;
+              const bassTopY = BASE_BASS_TOP_Y + slotYOffset;
+              const sysStartMeasure = sysIdx * measuresCount;
+              const sysStartBeat = sysStartMeasure * bpmMeasure;
+              const sysEndBeat = sysStartBeat + systemBeats;
+              const isActiveLine = sysIdx === safeSystemIndex;
 
-          {/* Static Sheet Notes (Treble & Bass) + Optional Duration Review Badges */}
-          {mode !== 'freeplay' &&
-            (() => {
+              const sysNotes =
+                mode === 'freeplay'
+                  ? []
+                  : song.notes.filter(
+                      (n) => n.beat >= sysStartBeat - 0.01 && n.beat < sysEndBeat - 0.01,
+                    );
+
+              const playheadVisible =
+                mode !== 'freeplay' &&
+                isActiveLine &&
+                currentBeat >= sysStartBeat - 0.05 &&
+                currentBeat <= sysEndBeat + 0.05;
+              const playheadX = beatToXForSystem(currentBeat, sysStartBeat);
+              const ghostX = mode === 'freeplay' ? musicStartX + musicWidth * 0.5 : playheadX;
+              const showGhostsHere =
+                ghostMidis.length > 0 && (mode === 'freeplay' || playheadVisible);
+
+              const sysWrongStamps = getWrongStampsForSystem(sysIdx, sysStartBeat, sysEndBeat);
+
+              // Chord grouping for this line (avoids overlapping labels & fingerings on chords)
               const chordGroupsMap = new Map<string, SheetNote[]>();
-              for (const n of systemNotes) {
+              for (const n of sysNotes) {
                 const key = `${n.hand}:${Math.round(n.beat * 100)}`;
                 const arr = chordGroupsMap.get(key) ?? [];
                 arr.push(n);
@@ -754,426 +573,706 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                 arr.sort((a, b) => a.midi - b.midi);
               }
 
-              return systemNotes.map((note: SheetNote) => {
-                const { letter, accidental, diatonic } = parseNoteSpelling(note.name);
-                const x = beatToX(note.beat);
-                const y = diatonicToY(diatonic, note.hand, yOffset);
-                const ledgerYs = getLedgerLineYs(diatonic, note.hand, yOffset);
-                const outcome = outcomes[note.id];
-                const isTarget = targetNoteIds.has(note.id);
-                const fill = noteColorForStatus(outcome?.status, isTarget);
-
-                const chordKey = `${note.hand}:${Math.round(note.beat * 100)}`;
-                const chordArr = chordGroupsMap.get(chordKey) ?? [note];
-                const chordIdx = chordArr.findIndex((n) => n.id === note.id);
-                const chordCount = chordArr.length;
-                const chordYs = chordArr.map((n) =>
-                  diatonicToY(parseNoteSpelling(n.name).diatonic, n.hand, yOffset),
-                );
-                const minChordY = Math.min(...chordYs);
-                const maxChordY = Math.max(...chordYs);
-
-                const isWhole = note.durationBeats >= 3.75;
-                const isHollow = note.durationBeats >= 1.9;
-                const isDotted =
-                  Math.abs(note.durationBeats - 1.5) < 0.05 ||
-                  Math.abs(note.durationBeats - 3.0) < 0.05;
-                const isEighth = note.durationBeats <= 0.6;
-
-                const midStaffDiatonic = note.hand === 'treble' ? 34 : 22; // B4 or D3
-                const stemUp = diatonic < midStaffDiatonic;
-                const stemX = stemUp ? x + 5.8 : x - 5.8;
-                const stemEndY = stemUp ? y - 32 : y + 32;
-                const accSymbol = accidentalToDisplay(letter, accidental, song.keySignatureFifths);
-
-                const durGrade = showReviewStamps ? outcome?.durationGrade : undefined;
-                const showDurBadge =
-                  (durGrade === 'too_short' || durGrade === 'too_long') &&
-                  durationBadgeAnchorIds.has(note.id);
-                const badgeW = 38;
-                const badgeH = 12;
-                const rawBadgeY =
-                  note.hand === 'treble'
-                    ? y - (showNoteLabels ? 33 : 22)
-                    : y + (showNoteLabels ? 24 : 14);
-                const badgeY = Math.max(
-                  yOffset + 4,
-                  Math.min(yOffset + LOGICAL_HEIGHT - badgeH - 4, rawBadgeY),
-                );
-
-                // Avoid collisions between inner chord labels and adjacent noteheads
-                const isSideChordLabel =
-                  chordCount > 1 &&
-                  ((note.hand === 'treble' && chordIdx < chordCount - 1) ||
-                    (note.hand === 'bass' && chordIdx > 0));
-                const labelX = isSideChordLabel ? x + 13 : x;
-                const labelY = isSideChordLabel
-                  ? y + 3.5
-                  : note.hand === 'treble'
-                    ? y - 14
-                    : y + 19;
-                const labelAnchor = isSideChordLabel ? 'start' : 'middle';
-
-                // Dynamic finger positioning: clear low bass note labels & stack chord fingerings vertically
-                const fingerBaseY =
-                  note.hand === 'treble'
-                    ? Math.min(trebleTopY - 8, minChordY - (showNoteLabels ? 24 : 14))
-                    : Math.max(bassTopY + STAFF_HEIGHT + 16, maxChordY + (showNoteLabels ? 31 : 18));
-                const fingerY =
-                  note.hand === 'treble'
-                    ? fingerBaseY - chordIdx * 10
-                    : fingerBaseY + (chordCount - 1 - chordIdx) * 10;
-
-                return (
-                  <G key={note.id}>
-                    {/* Target Wait-Mode Halo */}
-                    {isTarget && (
-                      <Circle
-                        cx={x}
-                        cy={y}
-                        r={13}
-                        fill="#3B82F6"
-                        opacity={0.18}
-                        stroke="#2563EB"
-                        strokeWidth={1.5}
-                      />
-                    )}
-
-                    {/* Subtle Overlong Sustain-Bleed Tail in Review Mode */}
-                    {durGrade === 'too_long' && (
-                      <Line
-                        x1={x + 8}
-                        y1={y}
-                        x2={Math.min(musicEndX - 4, x + 28)}
-                        y2={y}
-                        stroke="#7C3AED"
-                        strokeWidth={2.6}
-                        strokeDasharray="4,2"
-                        strokeLinecap="round"
-                        opacity={0.78}
-                      />
-                    )}
-
-                    {/* Ledger lines */}
-                    {ledgerYs.map((ly, idx) => (
-                      <Line
-                        key={`led-${idx}`}
-                        x1={x - 11}
-                        y1={ly}
-                        x2={x + 11}
-                        y2={ly}
-                        stroke="#334155"
-                        strokeWidth={1.3}
-                      />
-                    ))}
-
-                    {/* Accidental */}
-                    {accSymbol && (
-                      <SvgText
-                        x={x - 17}
-                        y={y + 5}
-                        fontSize={16}
-                        fontWeight="700"
-                        fill={fill}
-                      >
-                        {accSymbol}
-                      </SvgText>
-                    )}
-
-                    {/* Notehead */}
-                    <Ellipse
-                      cx={x}
-                      cy={y}
-                      rx={6.8}
-                      ry={4.9}
-                      rotation={isWhole ? 0 : -18}
-                      origin={`${x}, ${y}`}
-                      fill={isHollow ? '#FAF8F3' : fill}
-                      stroke={fill}
-                      strokeWidth={isHollow ? 2.1 : 1.2}
+              return (
+                <G key={`sys-slot-${sysIdx}`}>
+                  {/* Subtle hairline divider between stacked sheet lines */}
+                  {slotIdx > 0 && (
+                    <Line
+                      x1={leftMargin - 8}
+                      y1={slotYOffset - SYSTEM_GAP / 2}
+                      x2={musicEndX}
+                      y2={slotYOffset - SYSTEM_GAP / 2}
+                      stroke="#E5DFCE"
+                      strokeWidth={1}
                     />
+                  )}
 
-                    {/* Augmentation Dot */}
-                    {isDotted && <Circle cx={x + 11.5} cy={y - 1.5} r={2.2} fill={fill} />}
+                  {/* Subtle active-line indicator strip when showing multiple lines */}
+                  {visibleSystemsCount > 1 && isActiveLine && mode !== 'freeplay' && (
+                    <Rect
+                      x={4}
+                      y={trebleTopY - 12}
+                      width={3.5}
+                      height={bassTopY + STAFF_HEIGHT - trebleTopY + 24}
+                      rx={2}
+                      fill={isWaitingForInput ? '#2563EB' : '#F59E0B'}
+                      opacity={0.75}
+                    />
+                  )}
 
-                    {/* Stem & Eighth Flag */}
-                    {!isWhole && (
+                  {/* Highlight looped measure range if active */}
+                  {loopMeasureRange &&
+                    Array.from({ length: measuresCount }).map((_, idx) => {
+                      const absM = sysStartMeasure + idx;
+                      if (absM < loopMeasureRange[0] || absM > loopMeasureRange[1]) return null;
+                      const x0 = musicStartX + idx * measureWidth;
+                      return (
+                        <Rect
+                          key={`loop-bg-${sysIdx}-${idx}`}
+                          x={x0}
+                          y={trebleTopY - 22}
+                          width={measureWidth}
+                          height={bassTopY + STAFF_HEIGHT - trebleTopY + 42}
+                          fill="#FEF3C7"
+                          opacity={0.55}
+                        />
+                      );
+                    })}
+
+                  {/* Grand Staff Left Brace & Vertical Connector */}
+                  <Line
+                    x1={leftMargin}
+                    y1={trebleTopY}
+                    x2={leftMargin}
+                    y2={bassTopY + STAFF_HEIGHT}
+                    stroke="#1E293B"
+                    strokeWidth={2.5}
+                  />
+                  <Path
+                    d={`M ${leftMargin - 3} ${trebleTopY} C ${leftMargin - 16} ${trebleTopY + 28}, ${leftMargin - 4} ${trebleTopY + 62}, ${leftMargin - 14} ${(trebleTopY + bassTopY + STAFF_HEIGHT) / 2} C ${leftMargin - 4} ${bassTopY - 12}, ${leftMargin - 16} ${bassTopY + 20}, ${leftMargin - 3} ${bassTopY + STAFF_HEIGHT}`}
+                    fill="none"
+                    stroke="#1E293B"
+                    strokeWidth={2.2}
+                  />
+
+                  {/* Treble Staff 5 Lines */}
+                  {[0, 1, 2, 3, 4].map((i) => (
+                    <Line
+                      key={`tr-${sysIdx}-${i}`}
+                      x1={leftMargin}
+                      y1={trebleTopY + i * LINE_SPACING}
+                      x2={musicEndX}
+                      y2={trebleTopY + i * LINE_SPACING}
+                      stroke="#475569"
+                      strokeWidth={1.1}
+                    />
+                  ))}
+
+                  {/* Bass Staff 5 Lines */}
+                  {[0, 1, 2, 3, 4].map((i) => (
+                    <Line
+                      key={`bs-${sysIdx}-${i}`}
+                      x1={leftMargin}
+                      y1={bassTopY + i * LINE_SPACING}
+                      x2={musicEndX}
+                      y2={bassTopY + i * LINE_SPACING}
+                      stroke="#475569"
+                      strokeWidth={1.1}
+                    />
+                  ))}
+
+                  {/* Treble Clef & Bass Clef Glyphs */}
+                  <SvgText
+                    x={leftMargin + 8}
+                    y={trebleTopY + STAFF_HEIGHT + 3}
+                    fontSize={58}
+                    fill="#1E293B"
+                    fontFamily="serif"
+                  >
+                    𝄞
+                  </SvgText>
+                  <SvgText
+                    x={leftMargin + 8}
+                    y={bassTopY + 34}
+                    fontSize={42}
+                    fill="#1E293B"
+                    fontFamily="serif"
+                  >
+                    𝄢
+                  </SvgText>
+
+                  {/* Key Signature Accidentals */}
+                  {song.keySignatureFifths !== 0 &&
+                    Array.from({ length: keySigCount }).map((_, idx) => {
+                      const isSharp = song.keySignatureFifths > 0;
+                      const sym = isSharp ? '♯' : '♭';
+                      const trD = isSharp ? TREBLE_SHARP_DIATONIC[idx] : TREBLE_FLAT_DIATONIC[idx];
+                      const bsD = isSharp ? BASS_SHARP_DIATONIC[idx] : BASS_FLAT_DIATONIC[idx];
+                      const x = leftMargin + clefWidth + idx * 11;
+                      return (
+                        <G key={`ks-${sysIdx}-${idx}`}>
+                          <SvgText
+                            x={x}
+                            y={diatonicToY(trD, 'treble', slotYOffset) + 5}
+                            fontSize={16}
+                            fontWeight="700"
+                            fill="#1E293B"
+                          >
+                            {sym}
+                          </SvgText>
+                          <SvgText
+                            x={x}
+                            y={diatonicToY(bsD, 'bass', slotYOffset) + 5}
+                            fontSize={16}
+                            fontWeight="700"
+                            fill="#1E293B"
+                          >
+                            {sym}
+                          </SvgText>
+                        </G>
+                      );
+                    })}
+
+                  {/* Time Signature (shown on the first line of the piece, or on single-line pages) */}
+                  {mode !== 'freeplay' && (sysIdx === 0 || visibleSystemsCount === 1) && (
+                    <G>
+                      {[trebleTopY, bassTopY].map((topY, idx) => (
+                        <G key={`ts-${sysIdx}-${idx}`}>
+                          <SvgText
+                            x={leftMargin + clefWidth + keySigWidth + 6}
+                            y={topY + 19}
+                            fontSize={20}
+                            fontWeight="800"
+                            fill="#1E293B"
+                            fontFamily="serif"
+                          >
+                            {song.timeSignature[0]}
+                          </SvgText>
+                          <SvgText
+                            x={leftMargin + clefWidth + keySigWidth + 6}
+                            y={topY + 40}
+                            fontSize={20}
+                            fontWeight="800"
+                            fill="#1E293B"
+                            fontFamily="serif"
+                          >
+                            {song.timeSignature[1]}
+                          </SvgText>
+                        </G>
+                      ))}
+                    </G>
+                  )}
+
+                  {/* Measure Barlines & Measure Numbers */}
+                  {Array.from({ length: measuresCount + 1 }).map((_, idx) => {
+                    const x = musicStartX + idx * measureWidth;
+                    const isFinalBar =
+                      idx === measuresCount && sysIdx === totalSystems - 1 && mode !== 'freeplay';
+                    return (
+                      <G key={`bar-${sysIdx}-${idx}`}>
+                        <Line
+                          x1={x}
+                          y1={trebleTopY}
+                          x2={x}
+                          y2={bassTopY + STAFF_HEIGHT}
+                          stroke="#334155"
+                          strokeWidth={isFinalBar ? 3 : idx === 0 ? 1.2 : 1.4}
+                        />
+                        {isFinalBar && (
+                          <Line
+                            x1={x - 5}
+                            y1={trebleTopY}
+                            x2={x - 5}
+                            y2={bassTopY + STAFF_HEIGHT}
+                            stroke="#334155"
+                            strokeWidth={1.2}
+                          />
+                        )}
+                        {idx < measuresCount && mode !== 'freeplay' && (
+                          <SvgText
+                            x={x + 6}
+                            y={trebleTopY - 18}
+                            fontSize={11}
+                            fontWeight="700"
+                            fill="#64748B"
+                          >
+                            {sysStartMeasure + idx + 1}
+                          </SvgText>
+                        )}
+                      </G>
+                    );
+                  })}
+
+                  {/* Subtle Beat Grid Ticks inside each measure */}
+                  {mode !== 'freeplay' &&
+                    Array.from({ length: measuresCount }).map((_, mIdx) =>
+                      Array.from({ length: song.timeSignature[0] }).map((__, bIdx) => {
+                        if (bIdx === 0) return null;
+                        const x = beatToXForSystem(
+                          sysStartBeat + mIdx * bpmMeasure + bIdx,
+                          sysStartBeat,
+                        );
+                        return (
+                          <Line
+                            key={`tick-${sysIdx}-${mIdx}-${bIdx}`}
+                            x1={x}
+                            y1={trebleTopY}
+                            x2={x}
+                            y2={bassTopY + STAFF_HEIGHT}
+                            stroke="#CBD5E1"
+                            strokeWidth={0.75}
+                            strokeDasharray="3,4"
+                          />
+                        );
+                      }),
+                    )}
+
+                  {/* Moving Vertical Playhead Bar sweeping through the active line */}
+                  {playheadVisible && (
+                    <G>
+                      <Rect
+                        x={playheadX - 18}
+                        y={trebleTopY - 26}
+                        width={36}
+                        height={bassTopY + STAFF_HEIGHT - trebleTopY + 52}
+                        fill="url(#playheadGlow)"
+                      />
                       <Line
-                        x1={stemX}
-                        y1={y}
-                        x2={stemX}
-                        y2={stemEndY}
-                        stroke={fill}
-                        strokeWidth={1.6}
+                        x1={playheadX}
+                        y1={trebleTopY - 26}
+                        x2={playheadX}
+                        y2={bassTopY + STAFF_HEIGHT + 26}
+                        stroke="url(#playheadGrad)"
+                        strokeWidth={isWaitingForInput ? 3.5 : 3}
+                        strokeLinecap="round"
                       />
-                    )}
-                    {isEighth && (
-                      <Path
-                        d={
-                          stemUp
-                            ? `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY + 5}, ${stemX + 10} ${stemEndY + 13}, ${stemX + 3} ${stemEndY + 18}`
-                            : `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY - 5}, ${stemX + 10} ${stemEndY - 13}, ${stemX + 3} ${stemEndY - 18}`
-                        }
-                        fill="none"
-                        stroke={fill}
-                        strokeWidth={1.8}
+                      <Circle
+                        cx={playheadX}
+                        cy={trebleTopY - 26}
+                        r={4.5}
+                        fill={isWaitingForInput ? '#0284C7' : '#D97706'}
                       />
-                    )}
-
-                    {/* Optional Beginner Note Label */}
-                    {showNoteLabels && (
-                      <SvgText
-                        x={labelX}
-                        y={labelY}
-                        fontSize={9.5}
-                        fontWeight="800"
-                        fill={isTarget ? '#1D4ED8' : '#475569'}
-                        textAnchor={labelAnchor}
-                      >
-                        {formatPrettyNoteName(note.name.replace(/\d+$/, ''))}
-                      </SvgText>
-                    )}
-
-                    {/* Optional Fingering Number */}
-                    {showFingers && note.finger && (
-                      <SvgText
-                        x={x}
-                        y={fingerY}
-                        fontSize={9}
-                        fontWeight="700"
-                        fill="#94A3B8"
-                        textAnchor="middle"
-                      >
-                        {note.finger}
-                      </SvgText>
-                    )}
-
-                  {/* Optional Review Mode Duration Badge (SHORT / LONG) */}
-                  {showDurBadge && durGrade === 'too_short' && (
-                    <G>
-                      <Rect
-                        x={x - badgeW / 2}
-                        y={badgeY}
-                        width={badgeW}
-                        height={badgeH}
-                        rx={3.5}
-                        fill="#FEF3C7"
-                        stroke="#D97706"
-                        strokeWidth={1.1}
-                      />
-                      <SvgText
-                        x={x}
-                        y={badgeY + 8.8}
-                        fontSize={7.3}
-                        fontWeight="900"
-                        fill="#92400E"
-                        textAnchor="middle"
-                      >
-                        ▲ SHORT
-                      </SvgText>
                     </G>
                   )}
-                  {showDurBadge && durGrade === 'too_long' && (
-                    <G>
-                      <Rect
-                        x={x - badgeW / 2}
-                        y={badgeY}
-                        width={badgeW}
-                        height={badgeH}
-                        rx={3.5}
-                        fill="#EDE9FE"
-                        stroke="#7C3AED"
-                        strokeWidth={1.1}
-                      />
-                      <SvgText
-                        x={x}
-                        y={badgeY + 8.8}
-                        fontSize={7.3}
-                        fontWeight="900"
-                        fill="#5B21B6"
-                        textAnchor="middle"
-                      >
-                        ━ LONG
-                      </SvgText>
-                    </G>
-                  )}
+
+                  {/* Static Sheet Notes (Treble & Bass) + Optional Duration Review Badges */}
+                  {mode !== 'freeplay' &&
+                    sysNotes.map((note: SheetNote) => {
+                      const { letter, accidental, diatonic } = parseNoteSpelling(note.name);
+                      const x = beatToXForSystem(note.beat, sysStartBeat);
+                      const y = diatonicToY(diatonic, note.hand, slotYOffset);
+                      const ledgerYs = getLedgerLineYs(diatonic, note.hand, slotYOffset);
+                      const outcome = outcomes[note.id];
+                      const isTarget = targetNoteIds.has(note.id);
+                      const fill = noteColorForStatus(outcome?.status, isTarget);
+
+                      const chordKey = `${note.hand}:${Math.round(note.beat * 100)}`;
+                      const chordArr = chordGroupsMap.get(chordKey) ?? [note];
+                      const chordIdx = chordArr.findIndex((n) => n.id === note.id);
+                      const chordCount = chordArr.length;
+                      const chordYs = chordArr.map((n) =>
+                        diatonicToY(parseNoteSpelling(n.name).diatonic, n.hand, slotYOffset),
+                      );
+                      const minChordY = Math.min(...chordYs);
+                      const maxChordY = Math.max(...chordYs);
+
+                      const isWhole = note.durationBeats >= 3.75;
+                      const isHollow = note.durationBeats >= 1.9;
+                      const isDotted =
+                        Math.abs(note.durationBeats - 1.5) < 0.05 ||
+                        Math.abs(note.durationBeats - 3.0) < 0.05;
+                      const isEighth = note.durationBeats <= 0.6;
+
+                      const midStaffDiatonic = note.hand === 'treble' ? 34 : 22; // B4 or D3
+                      const stemUp = diatonic < midStaffDiatonic;
+                      const stemX = stemUp ? x + 5.8 : x - 5.8;
+                      const stemEndY = stemUp ? y - 32 : y + 32;
+                      const accSymbol = accidentalToDisplay(
+                        letter,
+                        accidental,
+                        song.keySignatureFifths,
+                      );
+
+                      const durGrade = showReviewStamps ? outcome?.durationGrade : undefined;
+                      const showDurBadge =
+                        (durGrade === 'too_short' || durGrade === 'too_long') &&
+                        durationBadgeAnchorIds.has(note.id);
+                      const badgeW = 38;
+                      const badgeH = 12;
+                      const rawBadgeY =
+                        note.hand === 'treble'
+                          ? y - (showNoteLabels ? 33 : 22)
+                          : y + (showNoteLabels ? 24 : 14);
+                      const badgeY = Math.max(
+                        slotYOffset + 4,
+                        Math.min(slotYOffset + LOGICAL_HEIGHT - badgeH - 4, rawBadgeY),
+                      );
+
+                      // Avoid collisions between inner chord labels and adjacent noteheads
+                      const isSideChordLabel =
+                        chordCount > 1 &&
+                        ((note.hand === 'treble' && chordIdx < chordCount - 1) ||
+                          (note.hand === 'bass' && chordIdx > 0));
+                      const labelX = isSideChordLabel ? x + 13 : x;
+                      const labelY = isSideChordLabel
+                        ? y + 3.5
+                        : note.hand === 'treble'
+                          ? y - 14
+                          : y + 19;
+                      const labelAnchor = isSideChordLabel ? 'start' : 'middle';
+
+                      // Dynamic finger positioning: clear low bass note labels & stack chord fingerings
+                      const fingerBaseY =
+                        note.hand === 'treble'
+                          ? Math.min(trebleTopY - 8, minChordY - (showNoteLabels ? 24 : 14))
+                          : Math.max(
+                              bassTopY + STAFF_HEIGHT + 16,
+                              maxChordY + (showNoteLabels ? 31 : 18),
+                            );
+                      const fingerY =
+                        note.hand === 'treble'
+                          ? fingerBaseY - chordIdx * 10
+                          : fingerBaseY + (chordCount - 1 - chordIdx) * 10;
+
+                      return (
+                        <G key={note.id}>
+                          {isTarget && (
+                            <Circle
+                              cx={x}
+                              cy={y}
+                              r={13}
+                              fill="#3B82F6"
+                              opacity={0.18}
+                              stroke="#2563EB"
+                              strokeWidth={1.5}
+                            />
+                          )}
+
+                          {durGrade === 'too_long' && (
+                            <Line
+                              x1={x + 8}
+                              y1={y}
+                              x2={Math.min(musicEndX - 4, x + 28)}
+                              y2={y}
+                              stroke="#7C3AED"
+                              strokeWidth={2.6}
+                              strokeDasharray="4,2"
+                              strokeLinecap="round"
+                              opacity={0.78}
+                            />
+                          )}
+
+                          {ledgerYs.map((ly, idx) => (
+                            <Line
+                              key={`led-${idx}`}
+                              x1={x - 11}
+                              y1={ly}
+                              x2={x + 11}
+                              y2={ly}
+                              stroke="#334155"
+                              strokeWidth={1.3}
+                            />
+                          ))}
+
+                          {accSymbol && (
+                            <SvgText
+                              x={x - 17}
+                              y={y + 5}
+                              fontSize={16}
+                              fontWeight="700"
+                              fill={fill}
+                            >
+                              {accSymbol}
+                            </SvgText>
+                          )}
+
+                          <Ellipse
+                            cx={x}
+                            cy={y}
+                            rx={6.8}
+                            ry={4.9}
+                            rotation={isWhole ? 0 : -18}
+                            origin={`${x}, ${y}`}
+                            fill={isHollow ? '#FAF8F3' : fill}
+                            stroke={fill}
+                            strokeWidth={isHollow ? 2.1 : 1.2}
+                          />
+
+                          {isDotted && <Circle cx={x + 11.5} cy={y - 1.5} r={2.2} fill={fill} />}
+
+                          {!isWhole && (
+                            <Line
+                              x1={stemX}
+                              y1={y}
+                              x2={stemX}
+                              y2={stemEndY}
+                              stroke={fill}
+                              strokeWidth={1.6}
+                            />
+                          )}
+                          {isEighth && (
+                            <Path
+                              d={
+                                stemUp
+                                  ? `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY + 5}, ${stemX + 10} ${stemEndY + 13}, ${stemX + 3} ${stemEndY + 18}`
+                                  : `M ${stemX} ${stemEndY} C ${stemX + 8} ${stemEndY - 5}, ${stemX + 10} ${stemEndY - 13}, ${stemX + 3} ${stemEndY - 18}`
+                              }
+                              fill="none"
+                              stroke={fill}
+                              strokeWidth={1.8}
+                            />
+                          )}
+
+                          {showNoteLabels && (
+                            <SvgText
+                              x={labelX}
+                              y={labelY}
+                              fontSize={9.5}
+                              fontWeight="800"
+                              fill={isTarget ? '#1D4ED8' : '#475569'}
+                              textAnchor={labelAnchor}
+                            >
+                              {formatPrettyNoteName(note.name.replace(/\d+$/, ''))}
+                            </SvgText>
+                          )}
+
+                          {showFingers && note.finger && (
+                            <SvgText
+                              x={x}
+                              y={fingerY}
+                              fontSize={9}
+                              fontWeight="700"
+                              fill="#94A3B8"
+                              textAnchor="middle"
+                            >
+                              {note.finger}
+                            </SvgText>
+                          )}
+
+                          {showDurBadge && durGrade === 'too_short' && (
+                            <G>
+                              <Rect
+                                x={x - badgeW / 2}
+                                y={badgeY}
+                                width={badgeW}
+                                height={badgeH}
+                                rx={3.5}
+                                fill="#FEF3C7"
+                                stroke="#D97706"
+                                strokeWidth={1.1}
+                              />
+                              <SvgText
+                                x={x}
+                                y={badgeY + 8.8}
+                                fontSize={7.3}
+                                fontWeight="900"
+                                fill="#92400E"
+                                textAnchor="middle"
+                              >
+                                ▲ SHORT
+                              </SvgText>
+                            </G>
+                          )}
+                          {showDurBadge && durGrade === 'too_long' && (
+                            <G>
+                              <Rect
+                                x={x - badgeW / 2}
+                                y={badgeY}
+                                width={badgeW}
+                                height={badgeH}
+                                rx={3.5}
+                                fill="#EDE9FE"
+                                stroke="#7C3AED"
+                                strokeWidth={1.1}
+                              />
+                              <SvgText
+                                x={x}
+                                y={badgeY + 8.8}
+                                fontSize={7.3}
+                                fontWeight="900"
+                                fill="#5B21B6"
+                                textAnchor="middle"
+                              >
+                                ━ LONG
+                              </SvgText>
+                            </G>
+                          )}
+                        </G>
+                      );
+                    })}
+
+                  {/* Optional End-of-Run Wrong-Note Review Stamps */}
+                  {sysWrongStamps.map((stamp) => {
+                    const x = Math.min(
+                      musicEndX - 18,
+                      beatToXForSystem(stamp.beat, sysStartBeat) + stamp.xOffset,
+                    );
+                    const rawY = diatonicToY(stamp.diatonic, stamp.hand, slotYOffset);
+                    const y = Math.max(
+                      slotYOffset + 14,
+                      Math.min(slotYOffset + LOGICAL_HEIGHT - 14, rawY),
+                    );
+                    const ledgerYs = getLedgerLineYs(stamp.diatonic, stamp.hand, slotYOffset).filter(
+                      (ly) => ly >= slotYOffset + 6 && ly <= slotYOffset + LOGICAL_HEIGHT - 6,
+                    );
+                    const labelText =
+                      stamp.count > 1 ? `${stamp.name}×${stamp.count}` : stamp.name;
+                    const pillW = Math.max(24, labelText.length * 5.6 + 8);
+                    const placeLeft = x + 12 + pillW > musicEndX;
+                    const pillX = placeLeft
+                      ? x - (stamp.accidental !== '' ? 22 : 12) - pillW
+                      : x + 10;
+
+                    return (
+                      <G key={`wrong-stamp-${sysIdx}-${stamp.key}`}>
+                        {ledgerYs.map((ly, idx) => (
+                          <Line
+                            key={`wled-${idx}`}
+                            x1={x - 11}
+                            y1={ly}
+                            x2={x + 11}
+                            y2={ly}
+                            stroke="#E11D48"
+                            strokeWidth={1.3}
+                          />
+                        ))}
+                        {stamp.accidental !== '' && (
+                          <SvgText
+                            x={x - 17}
+                            y={y + 5}
+                            fontSize={15}
+                            fontWeight="800"
+                            fill="#E11D48"
+                          >
+                            {stamp.accidental === '#' ? '♯' : '♭'}
+                          </SvgText>
+                        )}
+                        <Circle cx={x} cy={y} r={10.5} fill="#FFE4E6" opacity={0.78} />
+                        <Ellipse
+                          cx={x}
+                          cy={y}
+                          rx={7}
+                          ry={5.2}
+                          rotation={-15}
+                          origin={`${x}, ${y}`}
+                          fill="#FFF1F2"
+                          stroke="#E11D48"
+                          strokeWidth={2}
+                        />
+                        <Line
+                          x1={x - 4.2}
+                          y1={y - 4.2}
+                          x2={x + 4.2}
+                          y2={y + 4.2}
+                          stroke="#BE123C"
+                          strokeWidth={2}
+                          strokeLinecap="round"
+                        />
+                        <Line
+                          x1={x + 4.2}
+                          y1={y - 4.2}
+                          x2={x - 4.2}
+                          y2={y + 4.2}
+                          stroke="#BE123C"
+                          strokeWidth={2}
+                          strokeLinecap="round"
+                        />
+                        <Rect
+                          x={pillX}
+                          y={y - 6.5}
+                          width={pillW}
+                          height={13}
+                          rx={3.5}
+                          fill="#FFF1F2"
+                          stroke="#FB7185"
+                          strokeWidth={1}
+                        />
+                        <SvgText
+                          x={pillX + pillW / 2}
+                          y={y + 3}
+                          fontSize={8.5}
+                          fontWeight="900"
+                          fill="#BE123C"
+                          textAnchor="middle"
+                        >
+                          {labelText}
+                        </SvgText>
+                      </G>
+                    );
+                  })}
+
+                  {/* Live Heard Ghost Notes from Acoustic Piano / MIDI */}
+                  {showGhostsHere &&
+                    ghostMidis.map((midi) => {
+                      const name = midiToName(midi, preferFlats);
+                      const { accidental, diatonic } = parseNoteSpelling(name);
+                      const hand: StaffHand = midi >= 60 ? 'treble' : 'bass';
+                      const y = diatonicToY(diatonic, hand, slotYOffset);
+                      const ledgerYs = getLedgerLineYs(diatonic, hand, slotYOffset);
+                      const isWrong = wrongHeardMidi === midi;
+                      const ghostColor = isWrong ? '#F43F5E' : '#0EA5E9';
+
+                      return (
+                        <G key={`ghost-${sysIdx}-${midi}`} opacity={0.9}>
+                          {ledgerYs.map((ly, idx) => (
+                            <Line
+                              key={`gled-${idx}`}
+                              x1={ghostX - 11}
+                              y1={ly}
+                              x2={ghostX + 11}
+                              y2={ly}
+                              stroke={ghostColor}
+                              strokeWidth={1.3}
+                            />
+                          ))}
+                          {accidental !== '' && (
+                            <SvgText
+                              x={ghostX - 17}
+                              y={y + 5}
+                              fontSize={16}
+                              fontWeight="800"
+                              fill={ghostColor}
+                            >
+                              {accidental === '#' ? '♯' : '♭'}
+                            </SvgText>
+                          )}
+                          <Circle cx={ghostX} cy={y} r={11} fill={ghostColor} opacity={0.22} />
+                          <Ellipse
+                            cx={ghostX}
+                            cy={y}
+                            rx={6.8}
+                            ry={4.8}
+                            rotation={-18}
+                            origin={`${ghostX}, ${y}`}
+                            fill={ghostColor}
+                          />
+                          <SvgText
+                            x={ghostX + 14}
+                            y={y + 4}
+                            fontSize={10.5}
+                            fontWeight="800"
+                            fill={ghostColor}
+                          >
+                            {formatPrettyNoteName(name)}
+                          </SvgText>
+                        </G>
+                      );
+                    })}
                 </G>
               );
-            });
-            })()}
-
-          {/* Optional End-of-Run Wrong-Note Review Stamps (crisp rose hollow ring + ✕ + label) */}
-          {visibleWrongStamps.map((stamp) => {
-            const x = Math.min(musicEndX - 18, beatToX(stamp.beat) + stamp.xOffset);
-            const rawY = diatonicToY(stamp.diatonic, stamp.hand, yOffset);
-            const y = Math.max(
-              yOffset + 14,
-              Math.min(yOffset + LOGICAL_HEIGHT - 14, rawY),
-            );
-            const ledgerYs = getLedgerLineYs(stamp.diatonic, stamp.hand, yOffset).filter(
-              (ly) => ly >= yOffset + 6 && ly <= yOffset + LOGICAL_HEIGHT - 6,
-            );
-            const labelText = stamp.count > 1 ? `${stamp.name}×${stamp.count}` : stamp.name;
-            const pillW = Math.max(24, labelText.length * 5.6 + 8);
-            const placeLeft = x + 12 + pillW > musicEndX;
-            const pillX = placeLeft
-              ? x - (stamp.accidental !== '' ? 22 : 12) - pillW
-              : x + 10;
-
-            return (
-              <G key={`wrong-stamp-${stamp.key}`}>
-                {ledgerYs.map((ly, idx) => (
-                  <Line
-                    key={`wled-${idx}`}
-                    x1={x - 11}
-                    y1={ly}
-                    x2={x + 11}
-                    y2={ly}
-                    stroke="#E11D48"
-                    strokeWidth={1.3}
-                  />
-                ))}
-                {stamp.accidental !== '' && (
-                  <SvgText
-                    x={x - 17}
-                    y={y + 5}
-                    fontSize={15}
-                    fontWeight="800"
-                    fill="#E11D48"
-                  >
-                    {stamp.accidental === '#' ? '♯' : '♭'}
-                  </SvgText>
-                )}
-                {/* Soft rose halo + hollow red-ring notehead */}
-                <Circle cx={x} cy={y} r={10.5} fill="#FFE4E6" opacity={0.78} />
-                <Ellipse
-                  cx={x}
-                  cy={y}
-                  rx={7}
-                  ry={5.2}
-                  rotation={-15}
-                  origin={`${x}, ${y}`}
-                  fill="#FFF1F2"
-                  stroke="#E11D48"
-                  strokeWidth={2}
-                />
-                {/* Crisp ✕ mark */}
-                <Line
-                  x1={x - 4.2}
-                  y1={y - 4.2}
-                  x2={x + 4.2}
-                  y2={y + 4.2}
-                  stroke="#BE123C"
-                  strokeWidth={2}
-                  strokeLinecap="round"
-                />
-                <Line
-                  x1={x + 4.2}
-                  y1={y - 4.2}
-                  x2={x - 4.2}
-                  y2={y + 4.2}
-                  stroke="#BE123C"
-                  strokeWidth={2}
-                  strokeLinecap="round"
-                />
-                {/* Compact high-contrast pitch label pill */}
-                <Rect
-                  x={pillX}
-                  y={y - 6.5}
-                  width={pillW}
-                  height={13}
-                  rx={3.5}
-                  fill="#FFF1F2"
-                  stroke="#FB7185"
-                  strokeWidth={1}
-                />
-                <SvgText
-                  x={pillX + pillW / 2}
-                  y={y + 3}
-                  fontSize={8.5}
-                  fontWeight="900"
-                  fill="#BE123C"
-                  textAnchor="middle"
-                >
-                  {labelText}
-                </SvgText>
-              </G>
-            );
-          })}
-
-          {/* Live Heard Ghost Notes from Acoustic Piano / MIDI */}
-          {ghostMidis.map((midi) => {
-            const name = midiToName(midi, preferFlats);
-            const { accidental, diatonic } = parseNoteSpelling(name);
-            const hand: StaffHand = midi >= 60 ? 'treble' : 'bass';
-            const y = diatonicToY(diatonic, hand, yOffset);
-            const ledgerYs = getLedgerLineYs(diatonic, hand, yOffset);
-            const isWrong = wrongHeardMidi === midi;
-            const ghostColor = isWrong ? '#F43F5E' : '#0EA5E9';
-
-            return (
-              <G key={`ghost-${midi}`} opacity={0.9}>
-                {ledgerYs.map((ly, idx) => (
-                  <Line
-                    key={`gled-${idx}`}
-                    x1={ghostX - 11}
-                    y1={ly}
-                    x2={ghostX + 11}
-                    y2={ly}
-                    stroke={ghostColor}
-                    strokeWidth={1.3}
-                  />
-                ))}
-                {accidental !== '' && (
-                  <SvgText
-                    x={ghostX - 17}
-                    y={y + 5}
-                    fontSize={16}
-                    fontWeight="800"
-                    fill={ghostColor}
-                  >
-                    {accidental === '#' ? '♯' : '♭'}
-                  </SvgText>
-                )}
-                <Circle cx={ghostX} cy={y} r={11} fill={ghostColor} opacity={0.22} />
-                <Ellipse
-                  cx={ghostX}
-                  cy={y}
-                  rx={6.8}
-                  ry={4.8}
-                  rotation={-18}
-                  origin={`${ghostX}, ${y}`}
-                  fill={ghostColor}
-                />
-                <SvgText
-                  x={ghostX + 14}
-                  y={y + 4}
-                  fontSize={10.5}
-                  fontWeight="800"
-                  fill={ghostColor}
-                >
-                  {formatPrettyNoteName(name)}
-                </SvgText>
-              </G>
-            );
-          })}
+            })}
           </Svg>
         </View>
 
-        {/* Transparent Tappable Measure Hotspots (jump directly to any bar!) */}
+        {/* Transparent Tappable Measure Hotspots across ALL visible lines (jump directly to any bar!) */}
         {mode !== 'freeplay' && onSelectMeasure && (
-          <View style={styles.measureHitRow} pointerEvents="box-none">
-            {Array.from({ length: measuresCount }).map((_, idx) => {
-              const absMeasure = systemStartMeasure + idx;
-              const left = (musicStartX + idx * measureWidth) * scale;
-              const w = measureWidth * scale;
+          <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
+            {visibleSystemIndices.map((sysIdx, slotIdx) => {
+              const slotYOffset = pageTopPad + slotIdx * (LOGICAL_HEIGHT + SYSTEM_GAP);
+              const rowTop = Math.max(0, (slotYOffset + BASE_TREBLE_TOP_Y - 30) * scale);
+              const rowHeight = Math.max(36, 48 * scale);
+              const sysStartMeasure = sysIdx * measuresCount;
+
               return (
-                <Pressable
-                  key={`m-hit-${idx}`}
-                  onPress={() => onSelectMeasure(absMeasure)}
-                  style={[styles.measureHitBtn, { left, width: w }]}
-                  accessibilityLabel={`Jump to measure ${absMeasure + 1}`}
-                />
+                <View
+                  key={`m-hit-row-${sysIdx}`}
+                  style={[styles.measureHitRow, { top: rowTop, height: rowHeight }]}
+                  pointerEvents="box-none"
+                >
+                  {Array.from({ length: measuresCount }).map((_, idx) => {
+                    const absMeasure = sysStartMeasure + idx;
+                    const left = (musicStartX + idx * measureWidth) * scale;
+                    const w = measureWidth * scale;
+                    return (
+                      <Pressable
+                        key={`m-hit-${sysIdx}-${idx}`}
+                        onPress={() => onSelectMeasure(absMeasure)}
+                        style={[styles.measureHitBtn, { left, width: w, height: rowHeight }]}
+                        accessibilityLabel={`Jump to measure ${absMeasure + 1}`}
+                      />
+                    );
+                  })}
+                </View>
               );
             })}
           </View>
