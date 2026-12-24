@@ -23,6 +23,12 @@ import {
 } from '../engine/practiceEngine';
 import { SheetNote, SheetSong, StaffHand } from '../songs/types';
 
+export interface TransientWrongGhost {
+  id: string;
+  midi: number;
+  opacity: number;
+}
+
 export interface GrandStaffViewProps {
   song: SheetSong;
   currentBeat: number;
@@ -31,16 +37,22 @@ export interface GrandStaffViewProps {
   isWaitingForInput?: boolean;
   outcomes: Record<string, NoteOutcome>;
   targetNoteIds: Set<string>;
+  /** Target note IDs currently being retried after a wrong key (colored amber/coral) */
+  retryNoteIds?: Set<string>;
   /** Currently heard live MIDI notes from the acoustic piano / mic */
   liveHeardMidis: number[];
   /** Wrong MIDI note briefly heard while waiting for a target note */
   wrongHeardMidi: number | null;
+  /** Transient translucent red ghost noteheads fading over 450 ms at actual pitch height */
+  transientWrongGhosts?: TransientWrongGhost[];
   /** Recorded wrong notes for optional end-of-run review overlay */
   wrongNoteStamps?: WrongNoteStamp[];
   /** When true, stamps wrong notes and short/long duration badges onto the sheet */
   showReviewStamps?: boolean;
-  /** Optional dynamic override for measures per system (e.g. 2 on narrow phones) */
+  /** Optional dynamic override for measures per system (e.g. 2 on narrow phones / portrait iPads) */
   measuresPerSystemOverride?: number;
+  /** Portrait orientation flag for larger stacked engraving scale */
+  isPortrait?: boolean;
   /** Compact header/padding mode for landscape phones */
   compact?: boolean;
   showNoteLabels: boolean;
@@ -59,7 +71,7 @@ const BASE_BASS_TOP_Y = 178; // A3 line
 const STAFF_HEIGHT = LINE_SPACING * 4; // 44 units
 const LOGICAL_HEIGHT = 278; // full unclipped vertical span of a single Grand Staff system
 const SYSTEM_GAP = 14; // vertical breathing space between stacked systems
-const MIN_SYSTEM_PX = 205; // minimum physical height per line so sheet music stays crisp on tablets
+const MIN_SYSTEM_PX = 178; // ensures 2–3 crisp stacked lines on iPad landscape & portrait
 
 const LETTER_TO_DIATONIC: Record<string, number> = {
   C: 0,
@@ -160,10 +172,12 @@ function getLedgerLineYs(diatonic: number, hand: StaffHand, yOffset = 0): number
 function noteColorForStatus(
   status: NoteOutcome['status'] | undefined,
   isTarget: boolean,
+  isRetry = false,
 ): string {
   if (status === 'hit') return '#059669'; // Emerald
   if (status === 'early_late') return '#D97706'; // Amber
   if (status === 'missed') return '#E11D48'; // Rose
+  if (isTarget && isRetry) return '#F97316'; // Amber/Coral on retry
   if (isTarget) return '#2563EB'; // Cobalt active target
   return '#181C24'; // Crisp concert ink
 }
@@ -209,11 +223,14 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   isWaitingForInput = false,
   outcomes,
   targetNoteIds,
+  retryNoteIds,
   liveHeardMidis,
   wrongHeardMidi,
+  transientWrongGhosts = [],
   wrongNoteStamps = [],
   showReviewStamps = false,
   measuresPerSystemOverride,
+  isPortrait = false,
   compact = false,
   showNoteLabels,
   showFingers,
@@ -233,12 +250,14 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const totalSystems = totalSystemsForSong(song, measuresPerSystemOverride);
   const safeSystemIndex = Math.max(0, Math.min(totalSystems - 1, systemIndex));
 
-  // Automatically show 2–3 stacked Grand Staff lines on iPads/tablets when vertical room permits,
-  // while staying at 1 crisp full-height line on compact landscape phones or Free Play mode.
+  // Automatically show 2–3 stacked Grand Staff lines on iPads/tablets in BOTH portrait & landscape
+  // (eliminating blank canvas!), while staying at 1 crisp full-height line on compact landscape phones.
   const maxLinesFit =
     mode === 'freeplay'
       ? 1
-      : Math.min(3, Math.max(1, Math.floor(boxH / MIN_SYSTEM_PX)));
+      : compact && boxH < 320
+        ? 1
+        : Math.min(3, Math.max(1, Math.floor(boxH / MIN_SYSTEM_PX)));
   const linesPerPage = Math.min(totalSystems, maxLinesFit);
   const totalPages = Math.max(1, Math.ceil(totalSystems / linesPerPage));
   const currentPage = Math.min(totalPages - 1, Math.floor(safeSystemIndex / linesPerPage));
@@ -249,11 +268,12 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
     [pageStartSystem, visibleSystemsCount],
   );
 
-  // Uniform scale across all lines on the page keeps noteheads proportioned and prevents clipping
+  // Uniform scale across all lines on the page keeps noteheads large & readable from 2.5 ft away
   const slotCountForScale = linesPerPage;
   const totalLogicalHeight =
     slotCountForScale * LOGICAL_HEIGHT + Math.max(0, slotCountForScale - 1) * SYSTEM_GAP;
-  const scale = Math.min(1.22, boxH / totalLogicalHeight);
+  const maxScale = isPortrait ? 1.55 : 1.35;
+  const scale = Math.min(maxScale, boxH / totalLogicalHeight);
   const vbW = Math.max(360, boxW / scale);
   const vbH = Math.max(totalLogicalHeight, boxH / scale);
   const pageTopPad = Math.max(0, (vbH - totalLogicalHeight) / 2);
@@ -844,7 +864,8 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                       const ledgerYs = getLedgerLineYs(diatonic, note.hand, slotYOffset);
                       const outcome = outcomes[note.id];
                       const isTarget = targetNoteIds.has(note.id);
-                      const fill = noteColorForStatus(outcome?.status, isTarget);
+                      const isRetry = Boolean(retryNoteIds?.has(note.id));
+                      const fill = noteColorForStatus(outcome?.status, isTarget, isRetry);
 
                       const chordKey = `${note.hand}:${Math.round(note.beat * 100)}`;
                       const chordArr = chordGroupsMap.get(chordKey) ?? [note];
@@ -921,10 +942,10 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                               cx={x}
                               cy={y}
                               r={13}
-                              fill="#3B82F6"
-                              opacity={0.18}
-                              stroke="#2563EB"
-                              strokeWidth={1.5}
+                              fill={isRetry ? '#F97316' : '#3B82F6'}
+                              opacity={isRetry ? 0.24 : 0.18}
+                              stroke={isRetry ? '#EA580C' : '#2563EB'}
+                              strokeWidth={1.6}
                             />
                           )}
 
@@ -1181,16 +1202,16 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                     );
                   })}
 
-                  {/* Live Heard Ghost Notes from Acoustic Piano / MIDI */}
-                  {showGhostsHere &&
+                  {/* Live Free-Play Ghost Notes (cyan) */}
+                  {mode === 'freeplay' &&
+                    showGhostsHere &&
                     ghostMidis.map((midi) => {
                       const name = midiToName(midi, preferFlats);
                       const { accidental, diatonic } = parseNoteSpelling(name);
                       const hand: StaffHand = midi >= 60 ? 'treble' : 'bass';
                       const y = diatonicToY(diatonic, hand, slotYOffset);
                       const ledgerYs = getLedgerLineYs(diatonic, hand, slotYOffset);
-                      const isWrong = wrongHeardMidi === midi;
-                      const ghostColor = isWrong ? '#F43F5E' : '#0EA5E9';
+                      const ghostColor = '#0EA5E9';
 
                       return (
                         <G key={`ghost-${sysIdx}-${midi}`} opacity={0.9}>
@@ -1238,19 +1259,80 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                         </G>
                       );
                     })}
+
+                  {/* Transient Translucent Red Ghost Noteheads (wrong notes fade over 450 ms, zero pill clutter!) */}
+                  {mode !== 'freeplay' &&
+                    playheadVisible &&
+                    (transientWrongGhosts.length > 0
+                      ? transientWrongGhosts
+                      : wrongHeardMidi !== null
+                        ? [{ id: `wh-${wrongHeardMidi}`, midi: wrongHeardMidi, opacity: 0.65 }]
+                        : []
+                    ).map((ghost) => {
+                      const name = midiToName(ghost.midi, preferFlats);
+                      const { accidental, diatonic } = parseNoteSpelling(name);
+                      const hand: StaffHand = ghost.midi >= 60 ? 'treble' : 'bass';
+                      const rawY = diatonicToY(diatonic, hand, slotYOffset);
+                      const y = Math.max(
+                        slotYOffset + 10,
+                        Math.min(slotYOffset + LOGICAL_HEIGHT - 10, rawY),
+                      );
+                      const ledgerYs = getLedgerLineYs(diatonic, hand, slotYOffset).filter(
+                        (ly) => ly >= slotYOffset + 6 && ly <= slotYOffset + LOGICAL_HEIGHT - 6,
+                      );
+                      const ghostColor = '#F43F5E';
+
+                      return (
+                        <G key={`wghost-${sysIdx}-${ghost.id}`} opacity={ghost.opacity}>
+                          {ledgerYs.map((ly, idx) => (
+                            <Line
+                              key={`wgled-${idx}`}
+                              x1={playheadX - 11}
+                              y1={ly}
+                              x2={playheadX + 11}
+                              y2={ly}
+                              stroke={ghostColor}
+                              strokeWidth={1.3}
+                            />
+                          ))}
+                          {accidental !== '' && (
+                            <SvgText
+                              x={playheadX - 17}
+                              y={y + 5}
+                              fontSize={16}
+                              fontWeight="800"
+                              fill={ghostColor}
+                            >
+                              {accidental === '#' ? '♯' : '♭'}
+                            </SvgText>
+                          )}
+                          <Circle cx={playheadX} cy={y} r={11.5} fill={ghostColor} opacity={0.22} />
+                          <Ellipse
+                            cx={playheadX}
+                            cy={y}
+                            rx={6.8}
+                            ry={4.9}
+                            rotation={-18}
+                            origin={`${playheadX}, ${y}`}
+                            fill={ghostColor}
+                            opacity={0.85}
+                          />
+                        </G>
+                      );
+                    })}
                 </G>
               );
             })}
           </Svg>
         </View>
 
-        {/* Transparent Tappable Measure Hotspots across ALL visible lines (jump directly to any bar!) */}
+        {/* Full-System Tappable Measure Hotspots across ALL visible lines (tap any measure to jump!) */}
         {mode !== 'freeplay' && onSelectMeasure && (
           <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
             {visibleSystemIndices.map((sysIdx, slotIdx) => {
               const slotYOffset = pageTopPad + slotIdx * (LOGICAL_HEIGHT + SYSTEM_GAP);
-              const rowTop = Math.max(0, (slotYOffset + BASE_TREBLE_TOP_Y - 30) * scale);
-              const rowHeight = Math.max(36, 48 * scale);
+              const rowTop = Math.max(0, slotYOffset * scale);
+              const rowHeight = Math.max(60, LOGICAL_HEIGHT * scale);
               const sysStartMeasure = sysIdx * measuresCount;
 
               return (

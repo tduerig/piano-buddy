@@ -22,7 +22,7 @@ import {
 import { AcousticLabModal } from './components/AcousticLabModal';
 import { CalibratorModal } from './components/CalibratorModal';
 import { CompactKeyboard } from './components/CompactKeyboard';
-import { GrandStaffView } from './components/GrandStaffView';
+import { GrandStaffView, TransientWrongGhost } from './components/GrandStaffView';
 import { SessionSummaryModal } from './components/SessionSummaryModal';
 import { SongBestStats, SongPickerModal } from './components/SongPickerModal';
 import { midiToName } from './dsp/musicTheory';
@@ -158,9 +158,10 @@ export default function PianoBuddyApp() {
   const winWidth = Platform.OS === 'web' && !hasMounted ? 1024 : rawDims.width;
   const winHeight = Platform.OS === 'web' && !hasMounted ? 768 : rawDims.height;
 
-  // Responsive breakpoints for Android landscape phones (e.g. 800x360) vs tablets (1280x800)
-  const isPhoneCompact = winHeight < 470 || winWidth < 860;
-  const isShortHeight = winHeight < 470;
+  // Responsive breakpoints supporting BOTH portrait & landscape iPads plus landscape phones
+  const isPortrait = winHeight > winWidth;
+  const isPhoneCompact = isPortrait ? winWidth < 600 : winHeight < 470 || winWidth < 860;
+  const isShortHeight = !isPortrait && winHeight < 470;
 
   // --- Song & Practice Mode State ---
   const [selectedSongId, setSelectedSongId] = useState<string>(SONG_LIBRARY[0].id);
@@ -200,6 +201,9 @@ export default function PianoBuddyApp() {
   const [score, setScore] = useState<number>(0);
   const [wrongNoteStamps, setWrongNoteStamps] = useState<WrongNoteStamp[]>([]);
   const [wrongHeardMidi, setWrongHeardMidi] = useState<number | null>(null);
+  const [transientWrongGhosts, setTransientWrongGhosts] = useState<TransientWrongGhost[]>([]);
+  const [retryNoteIds, setRetryNoteIds] = useState<Set<string>>(() => new Set());
+  const [showWarmupToast, setShowWarmupToast] = useState<boolean>(false);
   const [coachBanner, setCoachBanner] = useState<string>(
     'Set your device on the piano, tap Start, and play the highlighted notes.',
   );
@@ -213,10 +217,13 @@ export default function PianoBuddyApp() {
   const totalBeats = useMemo(() => songTotalBeats(song), [song]);
   const chordGroups = useMemo(() => groupSongByBeat(song), [song]);
 
-  // Dynamically reduce measuresPerSystem on narrow/phone viewports so sheet stays crisp & legible
+  // Wrap measures into 2/system in portrait (and narrow phones) and 3-4/system on landscape tablets
   const effectiveMeasures = useMemo(
-    () => (winWidth < 860 ? Math.min(song.measuresPerSystem, 2) : song.measuresPerSystem),
-    [song.measuresPerSystem, winWidth],
+    () =>
+      isPortrait || winWidth < 860
+        ? Math.min(song.measuresPerSystem, 2)
+        : song.measuresPerSystem,
+    [isPortrait, song.measuresPerSystem, winWidth],
   );
 
   // Refs for real-time note matching without stale closures
@@ -234,11 +241,16 @@ export default function PianoBuddyApp() {
   const songRef = useRef(song);
   const chordGroupsRef = useRef(chordGroups);
   const waitSatisfiedNoteIdsRef = useRef<Set<string>>(new Set());
+  const waitChordStartedAtRef = useRef<number>(0);
+  const recentChordOnsetsRef = useRef<Array<{ midi: number; ts: number }>>([]);
   const recentHitNotesRef = useRef<Array<{ midi: number; ts: number }>>([]);
   const wrongNotesByMeasureRef = useRef<Record<number, Array<{ expected: number; heard: number }>>>({});
   const wrongAttemptsByNoteIdRef = useRef<Record<string, number>>({});
+  const consecutiveWrongRef = useRef<number>(0);
   const activeHitNotesRef = useRef<Map<number, ActiveHitTracker[]>>(new Map());
   const wrongTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const transientGhostsRef = useRef<Array<{ id: string; midi: number; createdAt: number }>>([]);
+  const ghostFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastMetronomeBeatRef = useRef<number>(-1);
   const loopRangeRef = useRef(loopMeasureRange);
 
@@ -329,37 +341,101 @@ export default function PianoBuddyApp() {
     [persistStats],
   );
 
-  const resetPracticeState = useCallback((targetSong: SheetSong, startBeat = 0) => {
-    const groups = groupSongByBeat(targetSong);
-    const startGroup = Math.max(
-      0,
-      groups.findIndex((g) => g.beat >= startBeat - 0.01),
-    );
-    setCurrentBeat(startBeat);
-    currentBeatRef.current = startBeat;
-    setWaitGroupIdx(startGroup === -1 ? 0 : startGroup);
-    waitGroupIdxRef.current = startGroup === -1 ? 0 : startGroup;
-    setOutcomes({});
-    outcomesRef.current = {};
-    setCombo(0);
-    comboRef.current = 0;
-    setMaxCombo(0);
-    maxComboRef.current = 0;
-    setScore(0);
-    scoreRef.current = 0;
-    setWrongNoteStamps([]);
-    wrongNoteStampsRef.current = [];
-    setWrongHeardMidi(null);
-    setManualSystemIndex(null);
-    setShowReviewStamps(false);
-    setLastCompletedSummary(null);
-    waitSatisfiedNoteIdsRef.current.clear();
-    recentHitNotesRef.current = [];
-    wrongNotesByMeasureRef.current = {};
-    wrongAttemptsByNoteIdRef.current = {};
-    activeHitNotesRef.current.clear();
-    lastMetronomeBeatRef.current = -1;
+  const clearTransientGhosts = useCallback(() => {
+    transientGhostsRef.current = [];
+    setTransientWrongGhosts([]);
+    if (ghostFadeTimerRef.current) {
+      clearInterval(ghostFadeTimerRef.current);
+      ghostFadeTimerRef.current = null;
+    }
   }, []);
+
+  const pushTransientWrongGhost = useCallback((midi: number) => {
+    const now = Date.now();
+    const id = `tg-${now}-${wrongStampSeqRef.current++}`;
+    transientGhostsRef.current = [
+      ...transientGhostsRef.current.filter((g) => now - g.createdAt < 450).slice(-3),
+      { id, midi, createdAt: now },
+    ];
+    const renderStep = () => {
+      const t = Date.now();
+      const alive = transientGhostsRef.current.filter((g) => t - g.createdAt < 450);
+      transientGhostsRef.current = alive;
+      if (alive.length === 0) {
+        setTransientWrongGhosts([]);
+        if (ghostFadeTimerRef.current) {
+          clearInterval(ghostFadeTimerRef.current);
+          ghostFadeTimerRef.current = null;
+        }
+        return;
+      }
+      setTransientWrongGhosts(
+        alive.map((g) => ({
+          id: g.id,
+          midi: g.midi,
+          opacity: Math.max(0.08, 0.78 * (1 - (t - g.createdAt) / 450)),
+        })),
+      );
+    };
+    renderStep();
+    if (!ghostFadeTimerRef.current) {
+      ghostFadeTimerRef.current = setInterval(renderStep, 45);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (ghostFadeTimerRef.current) {
+        clearInterval(ghostFadeTimerRef.current);
+        ghostFadeTimerRef.current = null;
+      }
+      if (wrongTimerRef.current) {
+        clearTimeout(wrongTimerRef.current);
+        wrongTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const resetPracticeState = useCallback(
+    (targetSong: SheetSong, startBeat = 0) => {
+      const groups = groupSongByBeat(targetSong);
+      const startGroup = Math.max(
+        0,
+        groups.findIndex((g) => g.beat >= startBeat - 0.01),
+      );
+      setCurrentBeat(startBeat);
+      currentBeatRef.current = startBeat;
+      setWaitGroupIdx(startGroup === -1 ? 0 : startGroup);
+      waitGroupIdxRef.current = startGroup === -1 ? 0 : startGroup;
+      setOutcomes({});
+      outcomesRef.current = {};
+      setCombo(0);
+      comboRef.current = 0;
+      setMaxCombo(0);
+      maxComboRef.current = 0;
+      setScore(0);
+      scoreRef.current = 0;
+      setWrongNoteStamps([]);
+      wrongNoteStampsRef.current = [];
+      setWrongHeardMidi(null);
+      clearTransientGhosts();
+      setRetryNoteIds(new Set());
+      setShowWarmupToast(false);
+      consecutiveWrongRef.current = 0;
+      setManualSystemIndex(null);
+      setShowReviewStamps(false);
+      setLastCompletedSummary(null);
+      waitSatisfiedNoteIdsRef.current.clear();
+      waitChordStartedAtRef.current = 0;
+      recentChordOnsetsRef.current = [];
+      recentHitNotesRef.current = [];
+      wrongNotesByMeasureRef.current = {};
+      wrongAttemptsByNoteIdRef.current = {};
+      activeHitNotesRef.current.clear();
+      lastMetronomeBeatRef.current = -1;
+    },
+    [clearTransientGhosts],
+  );
 
   // Finalize duration grading for an active hit tracker (on noteOff or same-MIDI reattack)
   const finalizeActiveHitDuration = useCallback(
@@ -393,13 +469,19 @@ export default function PianoBuddyApp() {
     [],
   );
 
-  // Record a genuine wrong key press (resets combo, logs review stamp & measure slip)
+  // Record a genuine wrong key press (resets combo, pushes 450ms fading ghost, triggers warm-up toast at >=5)
   const recordWrongKey = useCallback(
     (curSong: SheetSong, beat: number, heardMidi: number, expectedMidi?: number) => {
       const hadCombo = comboRef.current > 0;
       if (hadCombo) {
         comboRef.current = 0;
         setCombo(0);
+      }
+
+      consecutiveWrongRef.current += 1;
+      const isWarmingUp = consecutiveWrongRef.current >= 5;
+      if (isWarmingUp) {
+        setShowWarmupToast(true);
       }
 
       const preferFlats = curSong.keySignatureFifths < 0;
@@ -413,23 +495,28 @@ export default function PianoBuddyApp() {
         hand: heardMidi >= 60 ? 'treble' : 'bass',
         measureNum,
       };
-      const nextStamps = [...wrongNoteStampsRef.current, stamp];
-      wrongNoteStampsRef.current = nextStamps;
-      setWrongNoteStamps(nextStamps);
 
-      if (typeof expectedMidi === 'number') {
-        const list = wrongNotesByMeasureRef.current[measureNum] ?? [];
-        list.push({ expected: expectedMidi, heard: heardMidi });
-        wrongNotesByMeasureRef.current[measureNum] = list;
+      // Avoid littering the score if the user is warming up with >=5 off-score notes
+      if (!isWarmingUp) {
+        const nextStamps = [...wrongNoteStampsRef.current, stamp];
+        wrongNoteStampsRef.current = nextStamps;
+        setWrongNoteStamps(nextStamps);
+
+        if (typeof expectedMidi === 'number') {
+          const list = wrongNotesByMeasureRef.current[measureNum] ?? [];
+          list.push({ expected: expectedMidi, heard: heardMidi });
+          wrongNotesByMeasureRef.current[measureNum] = list;
+        }
       }
 
+      pushTransientWrongGhost(heardMidi);
       setWrongHeardMidi(heardMidi);
       if (wrongTimerRef.current) clearTimeout(wrongTimerRef.current);
-      wrongTimerRef.current = setTimeout(() => setWrongHeardMidi(null), 750);
+      wrongTimerRef.current = setTimeout(() => setWrongHeardMidi(null), 450);
 
-      return { stamp, hadCombo };
+      return { stamp, hadCombo, isWarmingUp };
     },
-    [],
+    [pushTransientWrongGhost],
   );
 
   // --- Core Real-Time Note-On Matching Handler (Acoustic Mic / MIDI / Sim / Touch) ---
@@ -454,6 +541,13 @@ export default function PianoBuddyApp() {
       const bpm = effectiveBpmRef.current;
       const bpmMeasure = beatsPerMeasure(curSong);
       const nowMs = Date.now();
+      const CHORD_SLOP_MS = 185;
+
+      // Track recent raw onsets for 185ms staggered-chord forgiveness in Practice: Both
+      recentChordOnsetsRef.current = [
+        ...recentChordOnsetsRef.current.filter((o) => nowMs - o.ts <= CHORD_SLOP_MS),
+        { midi: ev.midi, ts: nowMs },
+      ];
 
       // If this MIDI already had an unclosed active hit (repeated note reattack before noteOff),
       // close out the previous note's duration cleanly before matching the new onset!
@@ -478,6 +572,12 @@ export default function PianoBuddyApp() {
         );
 
         if (match) {
+          consecutiveWrongRef.current = 0;
+          setShowWarmupToast(false);
+          if (waitSatisfiedNoteIdsRef.current.size === 0) {
+            waitChordStartedAtRef.current = nowMs;
+          }
+
           recentHitNotesRef.current = [
             ...recentHitNotesRef.current.filter((h) => nowMs - h.ts < 850),
             { midi: match.midi, ts: nowMs },
@@ -514,6 +614,12 @@ export default function PianoBuddyApp() {
           outcomesRef.current = nextOutcomes;
           setOutcomes(nextOutcomes);
           setWrongHeardMidi(null);
+          setRetryNoteIds((prev) => {
+            if (!prev.has(match.id)) return prev;
+            const next = new Set(prev);
+            next.delete(match.id);
+            return next;
+          });
 
           // Register active hit so noteOff grades its held duration
           const q = activeHitNotesRef.current.get(match.midi) ?? [];
@@ -530,10 +636,32 @@ export default function PianoBuddyApp() {
           });
           activeHitNotesRef.current.set(match.midi, q);
 
+          // Check chord-slop window: also credit any sibling note in this chord struck within the last 185ms
+          for (const sibling of group.notes) {
+            if (waitSatisfiedNoteIdsRef.current.has(sibling.id)) continue;
+            const recentSibling = recentChordOnsetsRef.current.find(
+              (o) => o.midi === sibling.midi && nowMs - o.ts <= CHORD_SLOP_MS,
+            );
+            if (recentSibling) {
+              waitSatisfiedNoteIdsRef.current.add(sibling.id);
+              nextOutcomes[sibling.id] = {
+                noteId: sibling.id,
+                status: 'hit',
+                timingDiffMs: 0,
+                expectedMs: Math.round(songBeatToMs(sibling.durationBeats, bpm)),
+                comboAtHit: nextCombo,
+                pointsEarned: basePoints,
+              };
+            }
+          }
+          outcomesRef.current = nextOutcomes;
+          setOutcomes({ ...nextOutcomes });
+
           // Check if ALL simultaneous notes in this chord step are satisfied
           const allHit = group.notes.every((n) => waitSatisfiedNoteIdsRef.current.has(n.id));
           if (allHit) {
             waitSatisfiedNoteIdsRef.current.clear();
+            waitChordStartedAtRef.current = 0;
             const nextIdx = gIdx + 1;
 
             // Check measure loop boundary
@@ -593,18 +721,36 @@ export default function PianoBuddyApp() {
             return;
           }
 
+          // Chord-slop grace: during staggered two-hand chord entry (~185ms), don't penalize transient slips
+          if (
+            group.notes.length > 1 &&
+            waitSatisfiedNoteIdsRef.current.size > 0 &&
+            nowMs - waitChordStartedAtRef.current <= CHORD_SLOP_MS
+          ) {
+            return;
+          }
+
           const nearestTarget = pendingNotes.reduce((best, n) =>
             Math.abs(n.midi - ev.midi) < Math.abs(best.midi - ev.midi) ? n : best,
           );
           wrongAttemptsByNoteIdRef.current[nearestTarget.id] =
             (wrongAttemptsByNoteIdRef.current[nearestTarget.id] ?? 0) + 1;
 
-          const { stamp, hadCombo } = recordWrongKey(
+          const { stamp, hadCombo, isWarmingUp } = recordWrongKey(
             curSong,
             group.beat,
             ev.midi,
             nearestTarget.midi,
           );
+
+          if (!isWarmingUp) {
+            setRetryNoteIds((prev) => {
+              if (prev.has(nearestTarget.id)) return prev;
+              const next = new Set(prev);
+              next.add(nearestTarget.id);
+              return next;
+            });
+          }
 
           const semitoneDiff = ev.midi - nearestTarget.midi;
           const dir = semitoneDiff > 0 ? 'lower' : 'higher';
@@ -613,9 +759,11 @@ export default function PianoBuddyApp() {
               ? '1 half-step'
               : `${Math.abs(semitoneDiff)} semitones`;
           setCoachBanner(
-            `Wrong key ${stamp.name} — target ${nearestTarget.name} (${dist} ${dir})${
-              hadCombo ? ' • Combo reset' : ''
-            }`,
+            isWarmingUp
+              ? 'Warming up? Switch to Free Play or tap Reset anytime.'
+              : `Heard ${stamp.name} — try ${nearestTarget.name} (${dist} ${dir})${
+                  hadCombo ? ' • Combo reset' : ''
+                }`,
           );
         }
         return;
@@ -638,6 +786,8 @@ export default function PianoBuddyApp() {
       }
 
       if (bestNote) {
+        consecutiveWrongRef.current = 0;
+        setShowWarmupToast(false);
         recentHitNotesRef.current = [
           ...recentHitNotesRef.current.filter((h) => nowMs - h.ts < 850),
           { midi: bestNote.midi, ts: nowMs },
@@ -986,6 +1136,25 @@ export default function PianoBuddyApp() {
 
   const activeMidiSet = useMemo(() => new Set(audio.activeMidis), [audio.activeMidis]);
 
+  // Guide DSP harmonic sieve with currently expected score notes so legitimate RH melody notes
+  // sitting on a bass harmonic (e.g. C3 + E4 or C3 + G4) are never swallowed!
+  const setExpectedMidis = audio.setExpectedMidis;
+  useEffect(() => {
+    if (mode !== 'freeplay' && isPlaying) {
+      setExpectedMidis(targetMidis);
+    } else {
+      setExpectedMidis([]);
+    }
+  }, [isPlaying, mode, setExpectedMidis, targetMidis]);
+
+  const expectedLabel = useMemo(() => {
+    if (mode === 'freeplay') return 'Any';
+    const sorted = [...targetMidis].sort((a, b) => a - b);
+    if (sorted.length === 0) return '—';
+    const preferFlats = song.keySignatureFifths < 0;
+    return sorted.map((m) => midiToName(m, preferFlats)).join(' ');
+  }, [mode, song.keySignatureFifths, targetMidis]);
+
   const hitCount = useMemo(
     () =>
       Object.values(outcomes).filter((o) => o.status === 'hit' || o.status === 'early_late')
@@ -1161,13 +1330,14 @@ export default function PianoBuddyApp() {
             </Pressable>
           )}
 
-          {/* Mic Live Toggle */}
+          {/* Input Source Badge: 🎹 MIDI auto-fast-path vs 🎤 Mic */}
           <Pressable
             onPress={() => (audio.sourceMode === 'mic' ? audio.stopAll() : audio.startMic())}
             style={[
               styles.micBtn,
               isPhoneCompact && styles.micBtnCompact,
               audio.sourceMode === 'mic' && styles.micBtnLive,
+              audio.sourceMode === 'midi' && styles.micBtnMidi,
               audio.sourceMode === 'sim' && styles.micBtnSim,
             ]}
           >
@@ -1175,23 +1345,26 @@ export default function PianoBuddyApp() {
               style={[
                 styles.micDot,
                 audio.sourceMode === 'mic' && styles.micDotLive,
+                audio.sourceMode === 'midi' && styles.micDotMidi,
                 audio.sourceMode === 'sim' && styles.micDotSim,
               ]}
             />
             <Text style={[styles.micBtnText, isPhoneCompact && styles.micBtnTextCompact]}>
-              {audio.sourceMode === 'mic'
-                ? isPhoneCompact
-                  ? 'Live'
-                  : 'Mic Live'
-                : audio.sourceMode === 'sim'
+              {audio.sourceMode === 'midi'
+                ? '🎹 MIDI'
+                : audio.sourceMode === 'mic'
                   ? isPhoneCompact
-                    ? 'Sim'
-                    : 'Sim Live'
-                  : audio.midiDeviceName
-                    ? 'MIDI'
-                    : isPhoneCompact
-                      ? 'Mic'
-                      : 'Mic Off'}
+                    ? '🎤 Live'
+                    : '🎤 Mic'
+                  : audio.sourceMode === 'sim'
+                    ? isPhoneCompact
+                      ? 'Sim'
+                      : 'Sim Live'
+                    : audio.midiDeviceName
+                      ? '🎹 MIDI'
+                      : isPhoneCompact
+                        ? '🎤'
+                        : '🎤 Mic Off'}
             </Text>
           </Pressable>
 
@@ -1227,20 +1400,35 @@ export default function PianoBuddyApp() {
         </Pressable>
       )}
 
-      {/* LIVE BUDDY HUD: HEARD + COACH + COMBO/MULTIPLIER + SCORE + HONEST ACCURACY */}
+      {/* LIVE BUDDY HUD: EXPECTED vs HEARD + COACH + COMBO/MULTIPLIER + SCORE + HONEST ACCURACY */}
       <View style={[styles.hudStrip, isPhoneCompact && styles.hudStripCompact]}>
-        <Pressable
-          onPress={() => setIsCalibratorOpen(true)}
-          style={styles.heardGroup}
-          accessibilityLabel="Open microphone calibrator"
-        >
-          <LiveSignalMeter
-            getTelemetry={audio.getTelemetry}
-            subscribeTelemetry={audio.subscribeTelemetry}
-            compact={isPhoneCompact}
-          />
+        <View style={styles.heardGroup}>
+          <Pressable
+            onPress={() => setIsCalibratorOpen(true)}
+            style={styles.heardGroup}
+            accessibilityLabel="Open microphone calibrator"
+          >
+            <LiveSignalMeter
+              getTelemetry={audio.getTelemetry}
+              subscribeTelemetry={audio.subscribeTelemetry}
+              compact={isPhoneCompact}
+            />
+          </Pressable>
+
+          {mode !== 'freeplay' && (
+            <View style={[styles.expectedPill, isPhoneCompact && styles.chordPillCompact]}>
+              <Text style={styles.expectedPillLabel}>{isPhoneCompact ? 'EXP' : 'EXPECTED'}</Text>
+              <Text
+                style={[styles.expectedPillVal, isPhoneCompact && styles.chordPillValCompact]}
+                numberOfLines={1}
+              >
+                {expectedLabel}
+              </Text>
+            </View>
+          )}
+
           <View style={[styles.chordPill, isPhoneCompact && styles.chordPillCompact]}>
-            {!isPhoneCompact && <Text style={styles.chordPillLabel}>HEARD</Text>}
+            <Text style={styles.chordPillLabel}>{isPhoneCompact ? 'HRD' : 'HEARD'}</Text>
             <Text
               style={[styles.chordPillVal, isPhoneCompact && styles.chordPillValCompact]}
               numberOfLines={1}
@@ -1252,7 +1440,7 @@ export default function PianoBuddyApp() {
                   : '—'}
             </Text>
           </View>
-        </Pressable>
+        </View>
 
         <View style={styles.coachBox}>
           <Text
@@ -1302,7 +1490,7 @@ export default function PianoBuddyApp() {
             </Text>
           </View>
 
-          {!isPhoneCompact && (
+          {!isPhoneCompact && !isPortrait && (
             <View style={styles.statChip}>
               <Text style={styles.statXp}>{stats.totalXp} XP</Text>
             </View>
@@ -1310,7 +1498,7 @@ export default function PianoBuddyApp() {
         </View>
       </View>
 
-      {/* CENTERPIECE: STATIC GRAND STAFF WITH MOVING PLAYHEAD & OPTIONAL REVIEW STAMPS */}
+      {/* CENTERPIECE: RESPONSIVE MULTI-SYSTEM GRAND STAFF + NON-BLOCKING WARM-UP TOAST */}
       <View style={styles.stageArea}>
         <GrandStaffView
           song={song}
@@ -1320,11 +1508,14 @@ export default function PianoBuddyApp() {
           isWaitingForInput={mode === 'wait' && isPlaying}
           outcomes={outcomes}
           targetNoteIds={targetNoteIds}
+          retryNoteIds={retryNoteIds}
           liveHeardMidis={audio.activeMidis}
           wrongHeardMidi={wrongHeardMidi}
+          transientWrongGhosts={transientWrongGhosts}
           wrongNoteStamps={wrongNoteStamps}
           showReviewStamps={showReviewStamps}
           measuresPerSystemOverride={effectiveMeasures}
+          isPortrait={isPortrait}
           compact={isPhoneCompact}
           showNoteLabels={showNoteLabels}
           showFingers={showFingers}
@@ -1332,8 +1523,46 @@ export default function PianoBuddyApp() {
           onSelectMeasure={handleSelectMeasure}
           onChangeSystem={handleChangeSystem}
           width={sheetWidth}
-          height={isShortHeight ? 210 : 300}
+          height={isShortHeight ? 210 : isPortrait ? 680 : 480}
         />
+
+        {showWarmupToast && mode !== 'freeplay' && (
+          <View style={styles.warmupToast} pointerEvents="box-none">
+            <View style={styles.warmupToastCard}>
+              <Text style={styles.warmupToastText}>
+                Warming up? Switch to Free Play or tap Reset
+              </Text>
+              <View style={styles.warmupToastActions}>
+                <Pressable
+                  onPress={() => {
+                    setShowWarmupToast(false);
+                    consecutiveWrongRef.current = 0;
+                    setMode('freeplay');
+                    setIsPlaying(false);
+                    resetPracticeState(song, 0);
+                    setCoachBanner('Free Play: play anything — live polyphonic transcription!');
+                  }}
+                  style={styles.warmupToastPrimaryBtn}
+                >
+                  <Text style={styles.warmupToastPrimaryText}>Free Play</Text>
+                </Pressable>
+                <Pressable onPress={handleReset} style={styles.warmupToastBtn}>
+                  <Text style={styles.warmupToastBtnText}>Reset</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setShowWarmupToast(false);
+                    consecutiveWrongRef.current = 0;
+                  }}
+                  style={styles.warmupToastCloseBtn}
+                  accessibilityLabel="Dismiss warm-up tip"
+                >
+                  <Text style={styles.warmupToastCloseText}>✕</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        )}
       </View>
 
       {/* SLIM HORIZONTAL SCROLLABLE CHIP BAR + OPTIONAL KEYBOARD STRIP */}
@@ -1799,6 +2028,10 @@ const styles = StyleSheet.create({
     backgroundColor: '#064E3B',
     borderColor: '#10B981',
   },
+  micBtnMidi: {
+    backgroundColor: '#1E1B4B',
+    borderColor: '#A855F7',
+  },
   micBtnSim: {
     backgroundColor: '#312E81',
     borderColor: '#818CF8',
@@ -1811,6 +2044,9 @@ const styles = StyleSheet.create({
   },
   micDotLive: {
     backgroundColor: '#34D399',
+  },
+  micDotMidi: {
+    backgroundColor: '#C084FC',
   },
   micDotSim: {
     backgroundColor: '#A5B4FC',
@@ -1901,6 +2137,29 @@ const styles = StyleSheet.create({
     backgroundColor: '#10B981',
     borderRadius: 4,
   },
+  expectedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#172554',
+    borderWidth: 1,
+    borderColor: '#2563EB',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+    maxWidth: 145,
+  },
+  expectedPillLabel: {
+    color: '#93C5FD',
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.6,
+  },
+  expectedPillVal: {
+    color: '#F8FAFC',
+    fontSize: 12,
+    fontWeight: '900',
+  },
   chordPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1909,7 +2168,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 3,
     borderRadius: 8,
-    minWidth: 96,
+    minWidth: 84,
     maxWidth: 140,
   },
   chordPillCompact: {
@@ -2002,6 +2261,74 @@ const styles = StyleSheet.create({
     width: '100%',
     justifyContent: 'center',
     alignItems: 'stretch',
+    position: 'relative',
+  },
+  warmupToast: {
+    position: 'absolute',
+    bottom: 12,
+    left: 12,
+    right: 12,
+    alignItems: 'center',
+  },
+  warmupToastCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+    borderWidth: 1,
+    borderColor: '#F59E0B',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    shadowColor: '#000',
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
+  },
+  warmupToastText: {
+    color: '#FEF3C7',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  warmupToastActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  warmupToastPrimaryBtn: {
+    backgroundColor: '#2563EB',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 7,
+  },
+  warmupToastPrimaryText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  warmupToastBtn: {
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#475569',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 7,
+  },
+  warmupToastBtnText: {
+    color: '#E2E8F0',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  warmupToastCloseBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+  },
+  warmupToastCloseText: {
+    color: '#94A3B8',
+    fontSize: 13,
+    fontWeight: '800',
   },
   bottomDock: {
     gap: 6,

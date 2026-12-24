@@ -20,8 +20,8 @@ import { webPianoSynth } from './pianoSynth';
 
 export type InputSourceMode = 'idle' | 'mic' | 'sim' | 'midi';
 
-const STORAGE_KEY_AUDIO_CAL = 'piano_remora_audio_cal_v1';
-const DEFAULT_GAIN_BY_PLATFORM = Platform.OS === 'ios' ? 2.5 : 1.0;
+const STORAGE_KEY_AUDIO_CAL = 'piano_remora_audio_cal_v2';
+const DEFAULT_GAIN_BY_PLATFORM = Platform.OS === 'ios' ? 4.0 : 1.0;
 
 /**
  * Platform-calibrated DSP hop size:
@@ -86,6 +86,7 @@ export interface AudioInputState {
   stopAll: () => Promise<void>;
   setInputGain: (gain: number) => void;
   setEchoGuard: (level: EchoGuardLevel) => void;
+  setExpectedMidis: (midis: Iterable<number>) => void;
   applyCalibration: (settings: Partial<AudioCalibrationSettings>) => void;
   resetCalibration: () => void;
   startLiveSim: (
@@ -289,11 +290,14 @@ export function useAudioInput({
   const echoGuardRef = useRef<EchoGuardLevel>(echoGuard);
   const calibratedA4Ref = useRef<number>(440);
   const midiDeviceNameRef = useRef<string | null>(midiDeviceName);
+  const sourceModeRef = useRef<InputSourceMode>(sourceMode);
+  const expectedMidisRef = useRef<number[]>([]);
   useEffect(() => {
     onNoteOnRef.current = onNoteOn;
     onNoteOffRef.current = onNoteOff;
     onFrameRef.current = onFrame;
     midiDeviceNameRef.current = midiDeviceName;
+    sourceModeRef.current = sourceMode;
   });
 
   const detectorRef = useRef<PolyphonicPianoDetector | null>(null);
@@ -367,12 +371,22 @@ export function useAudioInput({
   }, [emitTelemetry]);
 
   const createDetector = useCallback((sr: number, useCalibratedEchoGuard = true) => {
-    return new PolyphonicPianoDetector({
+    const det = new PolyphonicPianoDetector({
       sampleRate: sr,
       hopSize: useCalibratedEchoGuard ? LIVE_HOP_SIZE : 512,
       echoGuard: useCalibratedEchoGuard ? echoGuardRef.current : 'standard',
       a4Hz: useCalibratedEchoGuard ? calibratedA4Ref.current : 440,
     });
+    if (expectedMidisRef.current.length > 0) {
+      det.setExpectedMidis(expectedMidisRef.current);
+    }
+    return det;
+  }, []);
+
+  const setExpectedMidis = useCallback((midis: Iterable<number>) => {
+    const list = Array.from(midis);
+    expectedMidisRef.current = list;
+    detectorRef.current?.setExpectedMidis(list);
   }, []);
 
   const setInputGain = useCallback(
@@ -419,12 +433,16 @@ export function useAudioInput({
       telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
       emitTelemetry(true);
       if (detectorRef.current) {
-        detectorRef.current = new PolyphonicPianoDetector({
+        const det = new PolyphonicPianoDetector({
           sampleRate: detectorRef.current.sampleRate,
           hopSize: LIVE_HOP_SIZE,
           echoGuard: eg,
           a4Hz: a4,
         });
+        if (expectedMidisRef.current.length > 0) {
+          det.setExpectedMidis(expectedMidisRef.current);
+        }
+        detectorRef.current = det;
       }
       persistCalibration({ inputGain: g, echoGuard: eg, a4Hz: a4 });
     },
@@ -747,9 +765,10 @@ export function useAudioInput({
           ios: {
             audioSession: {
               category: 'PlayAndRecord',
-              // Default mode preserves full iPad MEMS mic preamp sensitivity (Measurement mode drops gain ~20 dB!)
-              mode: 'Default',
-              categoryOptions: ['DefaultToSpeaker', 'MixWithOthers'],
+              // Measurement mode disables OS-level speech noise suppression / AGC so upper-register
+              // percussive piano transients (D5–C6) pass raw and unattenuated (paired with 4.0× clean software gain).
+              mode: 'Measurement',
+              categoryOptions: ['DefaultToSpeaker', 'AllowBluetoothA2DP', 'MixWithOthers'],
             },
           },
           android: {
@@ -869,6 +888,11 @@ export function useAudioInput({
               const cmd = status & 0xf0;
               const nowMs = performance.now();
               if (cmd === 0x90 && data2 > 0) {
+                if (sourceModeRef.current !== 'midi') {
+                  sourceModeRef.current = 'midi';
+                  setSourceMode('midi');
+                  setMicStatus(`MIDI (${input.name ?? 'Piano'})`);
+                }
                 midiMidisRef.current.add(data1);
                 syncCombinedActive();
                 onNoteOnRef.current({
@@ -896,6 +920,11 @@ export function useAudioInput({
             };
           });
           setMidiDeviceName(firstName);
+          if (firstName && sourceModeRef.current === 'idle') {
+            sourceModeRef.current = 'midi';
+            setSourceMode('midi');
+            setMicStatus(`MIDI (${firstName})`);
+          }
         };
         bindInputs();
         access.onstatechange = bindInputs;
@@ -974,6 +1003,7 @@ export function useAudioInput({
     stopAll,
     setInputGain,
     setEchoGuard,
+    setExpectedMidis,
     applyCalibration,
     resetCalibration,
     startLiveSim,
