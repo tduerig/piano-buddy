@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-ios-local:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -19,6 +19,18 @@ jobs:
         with:
           node-version: 22
           cache: npm
+
+      - name: Verify Xcode 26+ and iOS 26+ SDK
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK version: $SDK_VER"
+          SDK_MAJOR=${SDK_VER%%.*}
+          if [ "$SDK_MAJOR" -lt 26 ]; then
+            echo "::error::iOS SDK $SDK_VER is below Apple's mandatory iOS 26 SDK (ITMS-90725)."
+            exit 1
+          fi
 
       - name: Verify EXPO_TOKEN secret is configured
         env:
@@ -37,7 +49,7 @@ jobs:
           command -v fastlane >/dev/null 2>&1 || brew install fastlane
           npm install -g eas-cli
 
-      - name: Build signed iOS .ipa locally on macOS runner (0 EAS build credits)
+      - name: Build signed iOS .ipa locally on macOS 26 runner (0 EAS build credits)
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           EXPO_NO_TELEMETRY: "1"
@@ -51,4 +63,4 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           EXPO_NO_TELEMETRY: "1"
         run: |
-          eas submit --platform ios --profile production --path ./piano-remora.ipa --non-interactive --no-wait
+          eas submit --platform ios --profile production --path ./piano-remora.ipa --non-interactive
