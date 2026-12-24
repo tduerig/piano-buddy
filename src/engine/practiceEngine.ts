@@ -27,6 +27,21 @@ export interface NoteOutcome {
   durationGrade?: DurationGrade;
   comboAtHit?: number;
   pointsEarned?: number;
+  confidence?: number; // 0..1 acoustic detection confidence
+}
+
+export interface NoteBreakdownItem {
+  noteId: string;
+  name: string;
+  measureNum: number;
+  beat: number;
+  hand: 'treble' | 'bass';
+  status: NoteStatus;
+  isRepeat: boolean;
+  timingDiffMs?: number;
+  confidencePct?: number;
+  wrongAttempts: number;
+  durationGrade?: DurationGrade;
 }
 
 export interface PracticeTip {
@@ -47,6 +62,8 @@ export interface SessionSummary {
   totalNotes: number;
   hitNotes: number;
   missedNotes: number;
+  missedRepeats: number;
+  avgMicConfidencePct: number;
   score: number;
   maxCombo: number;
   peakMultiplier: number;
@@ -56,6 +73,7 @@ export interface SessionSummary {
   longNotes: number;
   grade: SessionGrade;
   tips: PracticeTip[];
+  noteBreakdown: NoteBreakdownItem[];
 }
 
 export interface SessionSummaryOptions {
@@ -557,6 +575,46 @@ export function buildSessionSummary(
     hitNotes * 10 + maxCombo * 5 + Math.round(score / 150) + (accuracyPct >= 90 ? 50 : 0),
   );
 
+  // Build chronological per-note breakdown and detect missed consecutive repeated notes (e.g. C4-C4)
+  const sortedNotes = [...song.notes].sort((a, b) => a.beat - b.beat || a.midi - b.midi);
+  const lastMidiByHand: Partial<Record<'treble' | 'bass', number>> = {};
+  let missedRepeats = 0;
+  let confSum = 0;
+  let confCount = 0;
+  const noteBreakdown: NoteBreakdownItem[] = sortedNotes.map((note) => {
+    const out = outcomes[note.id];
+    const status: NoteStatus = out?.status ?? 'missed';
+    const isRepeat = lastMidiByHand[note.hand] === note.midi;
+    lastMidiByHand[note.hand] = note.midi;
+    if (isRepeat && status === 'missed') {
+      missedRepeats++;
+    }
+    let confidencePct: number | undefined;
+    if (typeof out?.confidence === 'number' && Number.isFinite(out.confidence)) {
+      const pct = Math.round(Math.max(0, Math.min(1, out.confidence)) * 100);
+      confidencePct = pct;
+      confSum += pct;
+      confCount++;
+    }
+    return {
+      noteId: note.id,
+      name: note.name,
+      measureNum: measureNumberForBeat(song, note.beat),
+      beat: note.beat,
+      hand: note.hand,
+      status,
+      isRepeat,
+      timingDiffMs:
+        typeof out?.timingDiffMs === 'number' ? Math.round(out.timingDiffMs) : undefined,
+      confidencePct,
+      wrongAttempts: out?.wrongAttempts ?? 0,
+      durationGrade: out?.durationGrade,
+    };
+  });
+
+  const avgMicConfidencePct =
+    confCount > 0 ? Math.round(confSum / confCount) : hitNotes > 0 ? 96 : 0;
+
   return {
     songTitle: song.title,
     mode,
@@ -568,6 +626,8 @@ export function buildSessionSummary(
     totalNotes,
     hitNotes,
     missedNotes,
+    missedRepeats,
+    avgMicConfidencePct,
     score,
     maxCombo,
     peakMultiplier,
@@ -584,7 +644,263 @@ export function buildSessionSummary(
       wrongNotesByMeasure,
       options?.wrongNoteStamps,
     ),
+    noteBreakdown,
   };
+}
+
+/**
+ * Returns true if `heardMidi` is an acoustic overtone (2f0, 3f0, 4f0, 5f0, 6f0), sympathetic
+ * sub-octave (-12, -24), unison rebound (0), or ±1-semitone spectral-skirt transient of `refMidi`.
+ */
+export function isTransientAcousticGhost(
+  heardMidi: number,
+  refMidi: number,
+  allowAdjacentSkirt = true,
+): boolean {
+  const diff = heardMidi - refMidi;
+  if (
+    diff === 0 ||
+    diff === 12 ||
+    diff === -12 ||
+    diff === 19 ||
+    diff === 24 ||
+    diff === -24 ||
+    diff === 28 ||
+    diff === 31
+  ) {
+    return true;
+  }
+  return allowAdjacentSkirt && (diff === 1 || diff === -1);
+}
+
+export interface ScoreEvalEvent {
+  type: 'noteOn' | 'noteOff';
+  midi: number;
+  timeMs: number;
+  confidence?: number;
+}
+
+/**
+ * Score-aware acoustic grading evaluator for deterministic verification and real-time parity.
+ *
+ * Anti-double-penalty rules:
+ * 1. Brief (<120ms) harmonic overtones (2f0..6f0) or ±1-semitone spectral-skirt transients
+ *    co-occurring with a correct target strike are NEVER counted as wrong notes.
+ * 2. Unexpected non-harmonic pitches are ONLY penalized if they sustain >= 100ms as the
+ *    dominant new onset when no expected target note was struck in that window.
+ */
+export function evaluateScorePerformance(
+  song: SheetSong,
+  events: ScoreEvalEvent[],
+  options?: {
+    mode?: 'wait' | 'flow';
+    bpm?: number;
+    leadInMs?: number;
+    minWrongSustainMs?: number;
+    ghostGraceMs?: number;
+  },
+): SessionSummary {
+  const mode = options?.mode ?? 'wait';
+  const bpm = options?.bpm ?? song.bpm;
+  const leadInMs = options?.leadInMs ?? 0;
+  const minWrongSustainMs = options?.minWrongSustainMs ?? 100;
+  const ghostGraceMs = options?.ghostGraceMs ?? 120;
+
+  const groups = groupSongByBeat(song);
+  const outcomes: Record<string, NoteOutcome> = {};
+  const wrongStamps: WrongNoteStamp[] = [];
+  const wrongByMeasure: Record<number, Array<{ expected: number; heard: number }>> = {};
+  const preferFlats = song.keySignatureFifths < 0;
+
+  let groupIdx = 0;
+  const satisfiedInGroup = new Set<string>();
+  const recentHits: Array<{ midi: number; timeMs: number }> = [];
+  const pendingWrongs = new Map<
+    number,
+    { midi: number; onsetMs: number; beat: number; expectedMidi?: number; targetNoteId?: string }
+  >();
+
+  let combo = 0;
+  let maxCombo = 0;
+  let score = 0;
+  let stampSeq = 0;
+
+  const flushConfirmedWrongs = (nowMs: number, force = false) => {
+    for (const [midi, pw] of [...pendingWrongs.entries()]) {
+      if (!force && nowMs - pw.onsetMs < minWrongSustainMs) continue;
+      pendingWrongs.delete(midi);
+      // If a matching hit or harmonic/skirt parent occurred within ghostGraceMs, forgive!
+      const forgiven = recentHits.some(
+        (h) =>
+          Math.abs(h.timeMs - pw.onsetMs) <= ghostGraceMs &&
+          isTransientAcousticGhost(midi, h.midi, true),
+      );
+      if (forgiven) continue;
+
+      combo = 0;
+      const measureNum = measureNumberForBeat(song, pw.beat);
+      wrongStamps.push({
+        id: `eval-w-${stampSeq++}`,
+        beat: pw.beat,
+        midi,
+        name: midiToName(midi, preferFlats),
+        expectedMidi: pw.expectedMidi,
+        hand: midi >= 60 ? 'treble' : 'bass',
+        measureNum,
+      });
+      if (typeof pw.expectedMidi === 'number') {
+        (wrongByMeasure[measureNum] ??= []).push({ expected: pw.expectedMidi, heard: midi });
+      }
+      if (pw.targetNoteId && outcomes[pw.targetNoteId]) {
+        outcomes[pw.targetNoteId].wrongAttempts = (outcomes[pw.targetNoteId].wrongAttempts ?? 0) + 1;
+      }
+    }
+  };
+
+  for (const ev of events) {
+    flushConfirmedWrongs(ev.timeMs, false);
+
+    if (ev.type === 'noteOff') {
+      // Brief (<100ms) transient ended before sustain threshold -> forgive!
+      const pw = pendingWrongs.get(ev.midi);
+      if (pw && ev.timeMs - pw.onsetMs < minWrongSustainMs) {
+        pendingWrongs.delete(ev.midi);
+      }
+      continue;
+    }
+
+    if (mode === 'wait') {
+      const group = groups[groupIdx];
+      if (!group) continue;
+      const match = group.notes.find(
+        (n) => n.midi === ev.midi && !satisfiedInGroup.has(n.id),
+      );
+      if (match) {
+        satisfiedInGroup.add(match.id);
+        recentHits.push({ midi: match.midi, timeMs: ev.timeMs });
+        // Immediately drop any pending transient harmonic/skirt ghost co-occurring with this hit
+        for (const [wMidi, pw] of [...pendingWrongs.entries()]) {
+          if (
+            Math.abs(ev.timeMs - pw.onsetMs) <= ghostGraceMs &&
+            isTransientAcousticGhost(wMidi, match.midi, true)
+          ) {
+            pendingWrongs.delete(wMidi);
+          }
+        }
+        combo += 1;
+        if (combo > maxCombo) maxCombo = combo;
+        const pts = scoreForNoteHit('hit', combo);
+        score += pts;
+        outcomes[match.id] = {
+          noteId: match.id,
+          status: 'hit',
+          timingDiffMs: 0,
+          expectedMs: Math.round(songBeatToMs(match.durationBeats, bpm)),
+          comboAtHit: combo,
+          pointsEarned: pts,
+          confidence: ev.confidence ?? 1,
+        };
+        if (group.notes.every((n) => satisfiedInGroup.has(n.id))) {
+          satisfiedInGroup.clear();
+          groupIdx++;
+        }
+      } else {
+        const isImmediateGhost =
+          recentHits.some(
+            (h) =>
+              ev.timeMs - h.timeMs <= 750 &&
+              isTransientAcousticGhost(ev.midi, h.midi, ev.timeMs - h.timeMs <= ghostGraceMs),
+          ) ||
+          group.notes.some(
+            (n) => satisfiedInGroup.has(n.id) && isTransientAcousticGhost(ev.midi, n.midi, true),
+          );
+        if (!isImmediateGhost) {
+          const pending = group.notes.filter((n) => !satisfiedInGroup.has(n.id));
+          const nearest = pending.length
+            ? pending.reduce((b, n) =>
+                Math.abs(n.midi - ev.midi) < Math.abs(b.midi - ev.midi) ? n : b,
+              )
+            : undefined;
+          pendingWrongs.set(ev.midi, {
+            midi: ev.midi,
+            onsetMs: ev.timeMs,
+            beat: group.beat,
+            expectedMidi: nearest?.midi,
+            targetNoteId: nearest?.id,
+          });
+        }
+      }
+    } else {
+      // Flow mode evaluation against scheduled beat times
+      const playBeat = ((ev.timeMs - leadInMs) / 60000) * bpm;
+      const windowBeats = (0.34 * bpm) / 60;
+      let bestNote: SheetNote | null = null;
+      let bestDist = Infinity;
+      for (const note of song.notes) {
+        if (note.midi !== ev.midi || outcomes[note.id]) continue;
+        const d = Math.abs(note.beat - playBeat);
+        if (d <= windowBeats && d < bestDist) {
+          bestDist = d;
+          bestNote = note;
+        }
+      }
+      if (bestNote) {
+        recentHits.push({ midi: bestNote.midi, timeMs: ev.timeMs });
+        for (const [wMidi, pw] of [...pendingWrongs.entries()]) {
+          if (
+            Math.abs(ev.timeMs - pw.onsetMs) <= ghostGraceMs &&
+            isTransientAcousticGhost(wMidi, bestNote.midi, true)
+          ) {
+            pendingWrongs.delete(wMidi);
+          }
+        }
+        const diffMs = ((playBeat - bestNote.beat) * 60000) / bpm;
+        const status: 'hit' | 'early_late' = Math.abs(diffMs) <= 135 ? 'hit' : 'early_late';
+        combo += 1;
+        if (combo > maxCombo) maxCombo = combo;
+        const pts = scoreForNoteHit(status, combo);
+        score += pts;
+        outcomes[bestNote.id] = {
+          noteId: bestNote.id,
+          status,
+          timingDiffMs: diffMs,
+          expectedMs: Math.round(songBeatToMs(bestNote.durationBeats, bpm)),
+          comboAtHit: combo,
+          pointsEarned: pts,
+          confidence: ev.confidence ?? 1,
+        };
+      } else if (playBeat >= -0.25 && playBeat <= songTotalBeats(song) + 0.35) {
+        const isImmediateGhost = recentHits.some(
+          (h) =>
+            ev.timeMs - h.timeMs <= 750 &&
+            isTransientAcousticGhost(ev.midi, h.midi, ev.timeMs - h.timeMs <= ghostGraceMs),
+        );
+        if (!isImmediateGhost) {
+          pendingWrongs.set(ev.midi, {
+            midi: ev.midi,
+            onsetMs: ev.timeMs,
+            beat: Math.max(0, playBeat),
+          });
+        }
+      }
+    }
+  }
+
+  // Finalize any sustained wrong notes still open at end of stream
+  const lastTimeMs = events.length > 0 ? events[events.length - 1].timeMs + minWrongSustainMs : 0;
+  flushConfirmedWrongs(lastTimeMs, false);
+
+  for (const note of song.notes) {
+    if (!outcomes[note.id]) {
+      outcomes[note.id] = { noteId: note.id, status: 'missed' };
+    }
+  }
+
+  return buildSessionSummary(song, mode, outcomes, maxCombo, wrongByMeasure, {
+    wrongNoteStamps: wrongStamps,
+    score,
+    maxCombo,
+  });
 }
 
 export function songBpmAtScale(song: SheetSong, tempoScale: number): number {

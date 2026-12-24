@@ -2,7 +2,7 @@
   "expo": {
     "name": "Piano Remora",
     "slug": "piano-buddy",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": "pianobuddy",
@@ -19,7 +19,7 @@
     },
     "android": {
       "package": "com.busybeaverdev.pianobuddy",
-      "versionCode": 9,
+      "versionCode": 10,
       "permissions": [
         "android.permission.RECORD_AUDIO"
       ],

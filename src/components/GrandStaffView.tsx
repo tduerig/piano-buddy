@@ -268,11 +268,19 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
     [pageStartSystem, visibleSystemsCount],
   );
 
-  // Uniform scale across all lines on the page keeps noteheads large & readable from 2.5 ft away
+  // Uniform scale across all lines on the page keeps noteheads large & readable from 2.5 ft away;
+  // in Free Play, double the grand-staff scale so live notes fill the parchment cleanly!
   const slotCountForScale = linesPerPage;
   const totalLogicalHeight =
     slotCountForScale * LOGICAL_HEIGHT + Math.max(0, slotCountForScale - 1) * SYSTEM_GAP;
-  const maxScale = isPortrait ? 1.55 : 1.35;
+  const maxScale =
+    mode === 'freeplay'
+      ? isPortrait
+        ? 2.65
+        : 2.35
+      : isPortrait
+        ? 1.8
+        : 1.55;
   const scale = Math.min(maxScale, boxH / totalLogicalHeight);
   const vbW = Math.max(360, boxW / scale);
   const vbH = Math.max(totalLogicalHeight, boxH / scale);

@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["ExpoCoreMidiModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.coremidi.ExpoCoreMidiModule"]
+  }
+}

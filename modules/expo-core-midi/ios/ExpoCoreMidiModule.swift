@@ -1,0 +1,251 @@
+import CoreMIDI
+import ExpoModulesCore
+import Foundation
+
+public final class ExpoCoreMidiModule: Module {
+  private let stateLock = NSLock()
+  private var midiClient: MIDIClientRef = 0
+  private var inputPort: MIDIPortRef = 0
+  private var connectedSources: [MIDIEndpointRef: String] = [:]
+  private var isListening = false
+
+  public func definition() -> ModuleDefinition {
+    Name("ExpoCoreMidi")
+
+    Events("onMidiMessage", "onDevicesChanged")
+
+    AsyncFunction("startListening") { () -> [String] in
+      return self.startCoreMidi()
+    }
+
+    AsyncFunction("stopListening") { () -> Void in
+      self.stopCoreMidi()
+    }
+
+    AsyncFunction("getConnectedDevices") { () -> [String] in
+      return self.currentDeviceNames()
+    }
+
+    OnDestroy {
+      self.stopCoreMidi()
+    }
+  }
+
+  private func startCoreMidi() -> [String] {
+    stateLock.lock()
+    if isListening {
+      let names = Array(Set(connectedSources.values)).sorted()
+      stateLock.unlock()
+      return names
+    }
+    stateLock.unlock()
+
+    var client: MIDIClientRef = 0
+    let clientStatus = MIDIClientCreateWithBlock("PianoRemoraCoreMIDI" as CFString, &client) { [weak self] notificationPtr in
+      let msgId = notificationPtr.pointee.messageID
+      if msgId == .msgSetupChanged || msgId == .msgObjectAdded || msgId == .msgObjectRemoved {
+        self?.refreshSources(emitChange: true)
+      }
+    }
+    guard clientStatus == noErr else {
+      return []
+    }
+
+    var port: MIDIPortRef = 0
+    let portStatus = MIDIInputPortCreateWithProtocol(
+      client,
+      "PianoRemoraInput" as CFString,
+      ._1_0,
+      &port
+    ) { [weak self] eventListPtr, srcConnRefCon in
+      self?.handleEventList(eventListPtr, srcConnRefCon: srcConnRefCon)
+    }
+    guard portStatus == noErr else {
+      MIDIClientDispose(client)
+      return []
+    }
+
+    stateLock.lock()
+    self.midiClient = client
+    self.inputPort = port
+    self.isListening = true
+    stateLock.unlock()
+
+    return refreshSources(emitChange: true)
+  }
+
+  private func stopCoreMidi() {
+    stateLock.lock()
+    let client = self.midiClient
+    let port = self.inputPort
+    let sources = Array(self.connectedSources.keys)
+    self.connectedSources.removeAll()
+    self.midiClient = 0
+    self.inputPort = 0
+    self.isListening = false
+    stateLock.unlock()
+
+    if port != 0 {
+      for src in sources {
+        MIDIPortDisconnectSource(port, src)
+      }
+      MIDIPortDispose(port)
+    }
+    if client != 0 {
+      MIDIClientDispose(client)
+    }
+  }
+
+  @discardableResult
+  private func refreshSources(emitChange: Bool) -> [String] {
+    stateLock.lock()
+    let port = self.inputPort
+    let listening = self.isListening
+    let prevSources = self.connectedSources
+    stateLock.unlock()
+
+    guard listening, port != 0 else {
+      return []
+    }
+
+    let sourceCount = MIDIGetNumberOfSources()
+    var activeSources: [MIDIEndpointRef: String] = [:]
+
+    for idx in 0..<sourceCount {
+      let endpoint = MIDIGetSource(idx)
+      guard endpoint != 0, !Self.isEndpointOffline(endpoint) else { continue }
+      let name = Self.endpointName(endpoint)
+      activeSources[endpoint] = name
+      if prevSources[endpoint] == nil {
+        let refCon = UnsafeMutableRawPointer(bitPattern: UInt(endpoint))
+        MIDIPortConnectSource(port, endpoint, refCon)
+      }
+    }
+
+    for prevEndpoint in prevSources.keys where activeSources[prevEndpoint] == nil {
+      MIDIPortDisconnectSource(port, prevEndpoint)
+    }
+
+    stateLock.lock()
+    self.connectedSources = activeSources
+    let names = Array(Set(activeSources.values)).sorted()
+    stateLock.unlock()
+
+    if emitChange {
+      DispatchQueue.main.async { [weak self] in
+        self?.sendEvent("onDevicesChanged", ["devices": names])
+      }
+    }
+    return names
+  }
+
+  private func currentDeviceNames() -> [String] {
+    stateLock.lock()
+    let listening = self.isListening
+    let cached = Array(Set(self.connectedSources.values)).sorted()
+    stateLock.unlock()
+
+    if listening {
+      return cached
+    }
+    let count = MIDIGetNumberOfSources()
+    var names: Set<String> = []
+    for idx in 0..<count {
+      let ep = MIDIGetSource(idx)
+      if ep != 0 && !Self.isEndpointOffline(ep) {
+        names.insert(Self.endpointName(ep))
+      }
+    }
+    return Array(names).sorted()
+  }
+
+  private func handleEventList(
+    _ eventListPtr: UnsafePointer<MIDIEventList>,
+    srcConnRefCon: UnsafeMutableRawPointer?
+  ) {
+    let endpoint = srcConnRefCon.map { MIDIEndpointRef(truncatingIfNeeded: UInt(bitPattern: $0)) } ?? 0
+    stateLock.lock()
+    let deviceName = connectedSources[endpoint] ?? "MIDI Piano"
+    stateLock.unlock()
+
+    for packet in eventListPtr.unsafeSequence() {
+      let wordCount = min(Int(packet.pointee.wordCount), 64)
+      guard wordCount >= 1 else { continue }
+      var wordsCopy = packet.pointee.words
+      withUnsafeBytes(of: &wordsCopy) { rawBuf in
+        var idx = 0
+        while idx < wordCount {
+          let word = rawBuf.load(fromByteOffset: idx * 4, as: UInt32.self)
+          let msgType = (word >> 28) & 0xF
+          // UMP Message Type 0x2 = MIDI 1.0 Channel Voice (32-bit, 1 word)
+          if msgType == 0x2 {
+            let status = Int((word >> 16) & 0xFF)
+            let cmd = status & 0xF0
+            if cmd == 0x90 || cmd == 0x80 {
+              let data1 = Int((word >> 8) & 0xFF)
+              let data2 = Int(word & 0xFF)
+              DispatchQueue.main.async { [weak self] in
+                self?.sendEvent("onMidiMessage", [
+                  "status": status,
+                  "data1": data1,
+                  "data2": data2,
+                  "deviceName": deviceName
+                ])
+              }
+            }
+            idx += 1
+          } else if msgType == 0x4 && idx + 1 < wordCount {
+            // UMP Message Type 0x4 = MIDI 2.0 Channel Voice (64-bit, 2 words)
+            let word2 = rawBuf.load(fromByteOffset: (idx + 1) * 4, as: UInt32.self)
+            let status = Int((word >> 16) & 0xFF)
+            let cmd = status & 0xF0
+            if cmd == 0x90 || cmd == 0x80 {
+              let data1 = Int((word >> 8) & 0xFF)
+              let vel16 = Int((word2 >> 16) & 0xFFFF)
+              let data2 = vel16 > 0 ? max(1, vel16 >> 9) : 0
+              DispatchQueue.main.async { [weak self] in
+                self?.sendEvent("onMidiMessage", [
+                  "status": status,
+                  "data1": data1,
+                  "data2": data2,
+                  "deviceName": deviceName
+                ])
+              }
+            }
+            idx += 2
+          } else if msgType == 0x3 {
+            idx += 2
+          } else if msgType == 0x5 {
+            idx += 4
+          } else {
+            idx += 1
+          }
+        }
+      }
+    }
+  }
+
+  private static func isEndpointOffline(_ endpoint: MIDIEndpointRef) -> Bool {
+    var offline: Int32 = 0
+    if MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyOffline, &offline) == noErr {
+      return offline != 0
+    }
+    return false
+  }
+
+  private static func endpointName(_ endpoint: MIDIEndpointRef) -> String {
+    var cfName: Unmanaged<CFString>?
+    if MIDIObjectGetStringProperty(endpoint, kMIDIPropertyDisplayName, &cfName) == noErr,
+       let name = cfName?.takeRetainedValue() as String?,
+       !name.isEmpty {
+      return name
+    }
+    var fallback: Unmanaged<CFString>?
+    if MIDIObjectGetStringProperty(endpoint, kMIDIPropertyName, &fallback) == noErr,
+       let name = fallback?.takeRetainedValue() as String?,
+       !name.isEmpty {
+      return name
+    }
+    return "USB MIDI Piano"
+  }
+}

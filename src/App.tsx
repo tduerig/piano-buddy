@@ -41,6 +41,7 @@ import {
   computeHonestAccuracyPct,
   gradeNoteDuration,
   groupSongByBeat,
+  isTransientAcousticGhost,
   measureNumberForBeat,
   scoreForNoteHit,
   songBeatToMs,
@@ -89,11 +90,8 @@ interface ActiveHitTracker {
 }
 
 const TEMPO_SCALES = [0.7, 0.85, 1.0, 1.15] as const;
-
-function isHarmonicEchoOf(heardMidi: number, refMidi: number): boolean {
-  const diff = heardMidi - refMidi;
-  return diff === 0 || Math.abs(diff) === 12 || Math.abs(diff) === 24 || diff === 19;
-}
+const WRONG_SUSTAIN_GRACE_MS = 100;
+const COOCCURRING_GHOST_GRACE_MS = 120;
 
 function comboPillColors(combo: number, multiplier: number): {
   bg: string;
@@ -248,6 +246,9 @@ export default function PianoBuddyApp() {
   const wrongAttemptsByNoteIdRef = useRef<Record<string, number>>({});
   const consecutiveWrongRef = useRef<number>(0);
   const activeHitNotesRef = useRef<Map<number, ActiveHitTracker[]>>(new Map());
+  const pendingWrongOnsetsRef = useRef<
+    Map<number, { timer: ReturnType<typeof setTimeout>; onsetMs: number }>
+  >(new Map());
   const wrongTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transientGhostsRef = useRef<Array<{ id: string; midi: number; createdAt: number }>>([]);
   const ghostFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -383,8 +384,16 @@ export default function PianoBuddyApp() {
     }
   }, []);
 
+  const clearPendingWrongOnsets = useCallback(() => {
+    for (const entry of pendingWrongOnsetsRef.current.values()) {
+      clearTimeout(entry.timer);
+    }
+    pendingWrongOnsetsRef.current.clear();
+  }, []);
+
   useEffect(() => {
     return () => {
+      clearPendingWrongOnsets();
       if (ghostFadeTimerRef.current) {
         clearInterval(ghostFadeTimerRef.current);
         ghostFadeTimerRef.current = null;
@@ -394,10 +403,11 @@ export default function PianoBuddyApp() {
         wrongTimerRef.current = null;
       }
     };
-  }, []);
+  }, [clearPendingWrongOnsets]);
 
   const resetPracticeState = useCallback(
     (targetSong: SheetSong, startBeat = 0) => {
+      clearPendingWrongOnsets();
       const groups = groupSongByBeat(targetSong);
       const startGroup = Math.max(
         0,
@@ -434,7 +444,7 @@ export default function PianoBuddyApp() {
       activeHitNotesRef.current.clear();
       lastMetronomeBeatRef.current = -1;
     },
-    [clearTransientGhosts],
+    [clearPendingWrongOnsets, clearTransientGhosts],
   );
 
   // Finalize duration grading for an active hit tracker (on noteOff or same-MIDI reattack)
@@ -582,6 +592,16 @@ export default function PianoBuddyApp() {
             ...recentHitNotesRef.current.filter((h) => nowMs - h.ts < 850),
             { midi: match.midi, ts: nowMs },
           ];
+          // Forgive any pending (<120ms) co-occurring harmonic or ±1-semitone skirt ghost
+          for (const [wMidi, pending] of [...pendingWrongOnsetsRef.current.entries()]) {
+            if (
+              nowMs - pending.onsetMs <= COOCCURRING_GHOST_GRACE_MS &&
+              isTransientAcousticGhost(wMidi, match.midi, true)
+            ) {
+              clearTimeout(pending.timer);
+              pendingWrongOnsetsRef.current.delete(wMidi);
+            }
+          }
           waitSatisfiedNoteIdsRef.current.add(match.id);
 
           const nextCombo = comboRef.current + 1;
@@ -609,6 +629,7 @@ export default function PianoBuddyApp() {
               expectedMs: Math.round(expectedMs),
               comboAtHit: nextCombo,
               pointsEarned: basePoints,
+              confidence: ev.confidence,
             },
           };
           outcomesRef.current = nextOutcomes;
@@ -651,6 +672,7 @@ export default function PianoBuddyApp() {
                 expectedMs: Math.round(songBeatToMs(sibling.durationBeats, bpm)),
                 comboAtHit: nextCombo,
                 pointsEarned: basePoints,
+                confidence: ev.confidence,
               };
             }
           }
@@ -709,14 +731,23 @@ export default function PianoBuddyApp() {
           );
           if (pendingNotes.length === 0) return;
 
-          // Ignore exact rebound OR acoustic octave/12th harmonic echoes (±12, ±24, +19)
+          // Ignore exact rebound, harmonic overtones (2f0..6f0, sub-octave), or brief (<120ms)
+          // ±1-semitone spectral-skirt transients co-occurring with a just-played correct note!
           const recentHits = recentHitNotesRef.current.filter((h) => nowMs - h.ts < 750);
           recentHitNotesRef.current = recentHits;
           if (
             group.notes.some(
-              (n) => waitSatisfiedNoteIdsRef.current.has(n.id) && isHarmonicEchoOf(ev.midi, n.midi),
+              (n) =>
+                waitSatisfiedNoteIdsRef.current.has(n.id) &&
+                isTransientAcousticGhost(ev.midi, n.midi, true),
             ) ||
-            recentHits.some((h) => isHarmonicEchoOf(ev.midi, h.midi))
+            recentHits.some((h) =>
+              isTransientAcousticGhost(
+                ev.midi,
+                h.midi,
+                nowMs - h.ts <= COOCCURRING_GHOST_GRACE_MS,
+              ),
+            )
           ) {
             return;
           }
@@ -733,38 +764,58 @@ export default function PianoBuddyApp() {
           const nearestTarget = pendingNotes.reduce((best, n) =>
             Math.abs(n.midi - ev.midi) < Math.abs(best.midi - ev.midi) ? n : best,
           );
-          wrongAttemptsByNoteIdRef.current[nearestTarget.id] =
-            (wrongAttemptsByNoteIdRef.current[nearestTarget.id] ?? 0) + 1;
+          const heardMidi = ev.midi;
+          const targetBeat = group.beat;
+          const prevPending = pendingWrongOnsetsRef.current.get(heardMidi);
+          if (prevPending) clearTimeout(prevPending.timer);
+          const onsetSnapshotMs = nowMs;
 
-          const { stamp, hadCombo, isWarmingUp } = recordWrongKey(
-            curSong,
-            group.beat,
-            ev.midi,
-            nearestTarget.midi,
-          );
+          // Only penalize an unexpected non-harmonic pitch if it sustains >= 100ms without a target hit!
+          const timer = setTimeout(() => {
+            pendingWrongOnsetsRef.current.delete(heardMidi);
+            if (!isPlayingRef.current || modeRef.current !== 'wait') return;
+            const hitCoOccurred = recentHitNotesRef.current.some(
+              (h) =>
+                Math.abs(h.ts - onsetSnapshotMs) <= COOCCURRING_GHOST_GRACE_MS &&
+                isTransientAcousticGhost(heardMidi, h.midi, true),
+            );
+            if (hitCoOccurred) return;
 
-          if (!isWarmingUp) {
-            setRetryNoteIds((prev) => {
-              if (prev.has(nearestTarget.id)) return prev;
-              const next = new Set(prev);
-              next.add(nearestTarget.id);
-              return next;
-            });
-          }
+            wrongAttemptsByNoteIdRef.current[nearestTarget.id] =
+              (wrongAttemptsByNoteIdRef.current[nearestTarget.id] ?? 0) + 1;
 
-          const semitoneDiff = ev.midi - nearestTarget.midi;
-          const dir = semitoneDiff > 0 ? 'lower' : 'higher';
-          const dist =
-            Math.abs(semitoneDiff) === 1
-              ? '1 half-step'
-              : `${Math.abs(semitoneDiff)} semitones`;
-          setCoachBanner(
-            isWarmingUp
-              ? 'Warming up? Switch to Free Play or tap Reset anytime.'
-              : `Heard ${stamp.name} — try ${nearestTarget.name} (${dist} ${dir})${
-                  hadCombo ? ' • Combo reset' : ''
-                }`,
-          );
+            const { stamp, hadCombo, isWarmingUp } = recordWrongKey(
+              curSong,
+              targetBeat,
+              heardMidi,
+              nearestTarget.midi,
+            );
+
+            if (!isWarmingUp) {
+              setRetryNoteIds((prev) => {
+                if (prev.has(nearestTarget.id)) return prev;
+                const next = new Set(prev);
+                next.add(nearestTarget.id);
+                return next;
+              });
+            }
+
+            const semitoneDiff = heardMidi - nearestTarget.midi;
+            const dir = semitoneDiff > 0 ? 'lower' : 'higher';
+            const dist =
+              Math.abs(semitoneDiff) === 1
+                ? '1 half-step'
+                : `${Math.abs(semitoneDiff)} semitones`;
+            setCoachBanner(
+              isWarmingUp
+                ? 'Warming up? Switch to Free Play or tap Reset anytime.'
+                : `Heard ${stamp.name} — try ${nearestTarget.name} (${dist} ${dir})${
+                    hadCombo ? ' • Combo reset' : ''
+                  }`,
+            );
+          }, WRONG_SUSTAIN_GRACE_MS);
+
+          pendingWrongOnsetsRef.current.set(heardMidi, { timer, onsetMs: onsetSnapshotMs });
         }
         return;
       }
@@ -792,6 +843,16 @@ export default function PianoBuddyApp() {
           ...recentHitNotesRef.current.filter((h) => nowMs - h.ts < 850),
           { midi: bestNote.midi, ts: nowMs },
         ];
+        // Forgive any pending (<120ms) co-occurring harmonic or ±1-semitone skirt ghost
+        for (const [wMidi, pending] of [...pendingWrongOnsetsRef.current.entries()]) {
+          if (
+            nowMs - pending.onsetMs <= COOCCURRING_GHOST_GRACE_MS &&
+            isTransientAcousticGhost(wMidi, bestNote.midi, true)
+          ) {
+            clearTimeout(pending.timer);
+            pendingWrongOnsetsRef.current.delete(wMidi);
+          }
+        }
 
         const diffMs = ((playBeat - bestNote.beat) * 60000) / bpm;
         const status: 'hit' | 'early_late' = Math.abs(diffMs) <= 125 ? 'hit' : 'early_late';
@@ -818,6 +879,7 @@ export default function PianoBuddyApp() {
             expectedMs: Math.round(expectedMs),
             comboAtHit: nextCombo,
             pointsEarned: basePoints,
+            confidence: ev.confidence,
           },
         };
         outcomesRef.current = nextOutcomes;
@@ -852,7 +914,7 @@ export default function PianoBuddyApp() {
           );
         }
       } else if (playBeat >= -0.25 && playBeat <= songTotalBeats(curSong) + 0.35) {
-        // Flow Mode wrong-note check: ignore harmonic echoes of recently hit notes or active chord targets
+        // Flow Mode wrong-note check: ignore harmonic echoes & co-occurring ±1-semitone skirts
         const recentHits = recentHitNotesRef.current.filter((h) => nowMs - h.ts < 750);
         recentHitNotesRef.current = recentHits;
         const nearbyOrSustaining = curSong.notes.filter(
@@ -862,11 +924,17 @@ export default function PianoBuddyApp() {
         );
 
         const isEcho =
-          recentHits.some((h) => isHarmonicEchoOf(ev.midi, h.midi)) ||
-          nearbyOrSustaining.some((n) => isHarmonicEchoOf(ev.midi, n.midi));
+          recentHits.some((h) =>
+            isTransientAcousticGhost(
+              ev.midi,
+              h.midi,
+              nowMs - h.ts <= COOCCURRING_GHOST_GRACE_MS,
+            ),
+          ) ||
+          nearbyOrSustaining.some((n) => isTransientAcousticGhost(ev.midi, n.midi, false));
         if (isEcho) return;
 
-        // Genuine wrong key in Flow Mode!
+        // Defer Flow wrong-note penalty by 100ms sustain grace so transient spikes never double-penalize!
         const nearest = curSong.notes.reduce(
           (best, n) => {
             const d = Math.abs(n.beat - playBeat);
@@ -876,19 +944,42 @@ export default function PianoBuddyApp() {
         );
         const expectedMidi =
           nearest.note && nearest.dist <= 1.25 ? nearest.note.midi : undefined;
+        const heardMidi = ev.midi;
+        const prevPending = pendingWrongOnsetsRef.current.get(heardMidi);
+        if (prevPending) clearTimeout(prevPending.timer);
+        const onsetSnapshotMs = nowMs;
 
-        const { stamp, hadCombo } = recordWrongKey(curSong, playBeat, ev.midi, expectedMidi);
-        setCoachBanner(
-          `Wrong key ${stamp.name}${hadCombo ? ' — combo reset!' : ''}`,
-        );
+        const timer = setTimeout(() => {
+          pendingWrongOnsetsRef.current.delete(heardMidi);
+          if (!isPlayingRef.current || modeRef.current !== 'flow') return;
+          const hitCoOccurred = recentHitNotesRef.current.some(
+            (h) =>
+              Math.abs(h.ts - onsetSnapshotMs) <= COOCCURRING_GHOST_GRACE_MS &&
+              isTransientAcousticGhost(heardMidi, h.midi, true),
+          );
+          if (hitCoOccurred) return;
+
+          const { stamp, hadCombo } = recordWrongKey(curSong, playBeat, heardMidi, expectedMidi);
+          setCoachBanner(
+            `Wrong key ${stamp.name}${hadCombo ? ' — combo reset!' : ''}`,
+          );
+        }, WRONG_SUSTAIN_GRACE_MS);
+
+        pendingWrongOnsetsRef.current.set(heardMidi, { timer, onsetMs: onsetSnapshotMs });
       }
     },
     [finalizeActiveHitDuration, finishRun, recordWrongKey, resetPracticeState],
   );
 
-  // Match noteOff back to active hit note to grade staccato / balanced / overlong duration
+  // Match noteOff back to active hit note (for duration) AND forgive <100ms transient wrong spikes!
   const handleDetectedNoteOff = useCallback(
     (ev: MidiNoteEvent) => {
+      const pendingWrong = pendingWrongOnsetsRef.current.get(ev.midi);
+      if (pendingWrong) {
+        clearTimeout(pendingWrong.timer);
+        pendingWrongOnsetsRef.current.delete(ev.midi);
+      }
+
       const queue = activeHitNotesRef.current.get(ev.midi);
       if (!queue || queue.length === 0) return;
       const tracker = queue.shift()!;
@@ -1195,11 +1286,17 @@ export default function PianoBuddyApp() {
     return map;
   }, [stats]);
 
-  // Responsive dimensions for landscape phone (800x360) and tablet (1280x800)
+  // Responsive dimensions for landscape phone (800x360) and tablet/iPad (1024x768..1280x800)
   const horizPad = Math.max(isPhoneCompact ? 8 : 14, insets.left, insets.right);
   const vertPad = isShortHeight ? 5 : 8;
   const sheetWidth = Math.max(300, winWidth - horizPad * 2);
-  const keyboardHeight = isShortHeight ? 52 : isPhoneCompact ? 62 : 82;
+  const keyboardHeight = isShortHeight
+    ? 54
+    : isPhoneCompact
+      ? 66
+      : mode === 'freeplay'
+        ? 128
+        : 116;
   const handleChangeSystem = useCallback((nextSys: number) => setManualSystemIndex(nextSys), []);
 
   return (

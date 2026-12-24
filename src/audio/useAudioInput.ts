@@ -17,6 +17,13 @@ import {
 } from '../sim/acousticPianoSim';
 import { SheetSong } from '../songs/types';
 import { webPianoSynth } from './pianoSynth';
+import {
+  addNativeMidiDevicesListener,
+  addNativeMidiMessageListener,
+  isNativeCoreMidiAvailable,
+  startNativeMidiListening,
+  stopNativeMidiListening,
+} from '../../modules/expo-core-midi';
 
 export type InputSourceMode = 'idle' | 'mic' | 'sim' | 'midi';
 
@@ -935,6 +942,91 @@ export function useAudioInput({
 
     return () => {
       cancelled = true;
+    };
+  }, [syncCombinedActive]);
+
+  // Automatic Native CoreMIDI (iOS/iPadOS USB-C & BLE MIDI) + Android USB-MIDI (MidiManager)
+  useEffect(() => {
+    if (Platform.OS === 'web' || !isNativeCoreMidiAvailable()) return;
+
+    let cancelled = false;
+    const msgSub = addNativeMidiMessageListener((msg) => {
+      if (cancelled) return;
+      const cmd = msg.status & 0xf0;
+      const note = msg.data1;
+      const vel = msg.data2;
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+      if (cmd === 0x90 && vel > 0) {
+        if (sourceModeRef.current !== 'midi') {
+          sourceModeRef.current = 'midi';
+          setSourceMode('midi');
+          setMicStatus(`MIDI (${msg.deviceName || 'Piano'})`);
+        }
+        setMidiDeviceName(msg.deviceName || 'USB MIDI Piano');
+        midiMidisRef.current.add(note);
+        syncCombinedActive();
+        onNoteOnRef.current({
+          type: 'noteOn',
+          midi: note,
+          name: midiToName(note),
+          timeMs: nowMs,
+          velocity: vel / 127,
+          confidence: 1,
+          centsOffset: 0,
+        });
+      } else if (cmd === 0x80 || (cmd === 0x90 && vel === 0)) {
+        midiMidisRef.current.delete(note);
+        syncCombinedActive();
+        onNoteOffRef.current({
+          type: 'noteOff',
+          midi: note,
+          name: midiToName(note),
+          timeMs: nowMs,
+          velocity: 0,
+          confidence: 1,
+          centsOffset: 0,
+        });
+      }
+    });
+
+    const devSub = addNativeMidiDevicesListener(({ devices }) => {
+      if (cancelled) return;
+      const first = devices.length > 0 ? devices[0] : null;
+      setMidiDeviceName(first);
+      if (first && sourceModeRef.current === 'idle') {
+        sourceModeRef.current = 'midi';
+        setSourceMode('midi');
+        setMicStatus(`MIDI (${first})`);
+      } else if (!first && sourceModeRef.current === 'midi') {
+        midiMidisRef.current.clear();
+        syncCombinedActive();
+        sourceModeRef.current = isNativeRecordingRef.current ? 'mic' : 'idle';
+        setSourceMode(sourceModeRef.current);
+        setMicStatus(
+          isNativeRecordingRef.current
+            ? `Native Mic (${activeNativeSrRef.current / 1000} kHz)`
+            : 'MIDI Disconnected',
+        );
+      }
+    });
+
+    startNativeMidiListening().then((devices) => {
+      if (cancelled) return;
+      const first = devices.length > 0 ? devices[0] : null;
+      setMidiDeviceName(first);
+      if (first && sourceModeRef.current === 'idle') {
+        sourceModeRef.current = 'midi';
+        setSourceMode('midi');
+        setMicStatus(`MIDI (${first})`);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      msgSub?.remove();
+      devSub?.remove();
+      stopNativeMidiListening();
     };
   }, [syncCombinedActive]);
 

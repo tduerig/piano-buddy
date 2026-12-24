@@ -44,6 +44,14 @@ export const SessionSummaryModal: React.FC<SessionSummaryModalProps> = ({
   onReviewOnSheet,
 }) => {
   const { height: winHeight, width: winWidth } = useWindowDimensions();
+  const [activeTab, setActiveTab] = React.useState<'tips' | 'breakdown'>('tips');
+
+  React.useEffect(() => {
+    if (!summary) return;
+    // Automatically open Note Breakdown whenever grade is below A so the user sees exact causes immediately
+    setActiveTab(summary.grade === 'S' || summary.grade === 'A' ? 'tips' : 'breakdown');
+  }, [summary]);
+
   if (!summary) return null;
 
   const isCompact = winHeight < 470 || winWidth < 760;
@@ -55,6 +63,12 @@ export const SessionSummaryModal: React.FC<SessionSummaryModalProps> = ({
     summary.accuracyPct >= 90
       ? '#34D399'
       : summary.accuracyPct >= 75
+        ? '#FBBF24'
+        : '#FB7185';
+  const confColor =
+    summary.avgMicConfidencePct >= 75
+      ? '#34D399'
+      : summary.avgMicConfidencePct >= 50
         ? '#FBBF24'
         : '#FB7185';
 
@@ -134,16 +148,35 @@ export const SessionSummaryModal: React.FC<SessionSummaryModalProps> = ({
               >
                 {summary.wrongNoteCount}
               </Text>
-              <Text style={styles.metricLbl}>Wrong Keys</Text>
+              <Text style={styles.metricLbl}>Wrong Notes</Text>
             </View>
           </View>
 
-          {/* Secondary Detail Strip: Notes Hit, Duration Summary (Short / Long), Avg Timing */}
+          {/* Diagnostics Strip: Hits, Missed Repeats, Mic Confidence, Duration, Avg Timing */}
           <View style={[styles.detailStrip, isCompact && styles.detailStripCompact]}>
             <View style={styles.detailPill}>
-              <Text style={styles.detailLabel}>NOTES</Text>
+              <Text style={styles.detailLabel}>HITS</Text>
               <Text style={styles.detailValue}>
                 {summary.hitNotes}/{summary.totalNotes}
+              </Text>
+            </View>
+
+            <View style={styles.detailPill}>
+              <Text style={styles.detailLabel}>MISSED REPEATS</Text>
+              <Text
+                style={[
+                  styles.detailValue,
+                  summary.missedRepeats > 0 ? styles.wrongVal : styles.cleanVal,
+                ]}
+              >
+                {summary.missedRepeats}
+              </Text>
+            </View>
+
+            <View style={styles.detailPill}>
+              <Text style={styles.detailLabel}>MIC CONFIDENCE</Text>
+              <Text style={[styles.detailValue, { color: confColor }]}>
+                {summary.avgMicConfidencePct}%
               </Text>
             </View>
 
@@ -174,31 +207,85 @@ export const SessionSummaryModal: React.FC<SessionSummaryModalProps> = ({
             )}
           </View>
 
-          {/* Coaching Tips */}
-          <ScrollView
-            style={[styles.tipsScroll, isCompact && styles.tipsScrollCompact]}
-            contentContainerStyle={styles.tipsList}
-          >
-            {summary.tips.map((tip) => {
-              const pal = CATEGORY_COLORS[tip.category];
-              return (
-                <View
-                  key={tip.id}
-                  style={[
-                    styles.tipCard,
-                    isCompact && styles.tipCardCompact,
-                    { backgroundColor: pal.bg, borderColor: pal.border },
-                  ]}
-                >
-                  <View style={styles.tipTop}>
-                    <Text style={[styles.tipBadge, { color: pal.border }]}>{pal.badge}</Text>
-                    <Text style={[styles.tipTitle, { color: pal.text }]}>{tip.title}</Text>
+          {/* Segmented Tabs: Coach Tips vs Per-Note Breakdown */}
+          <View style={styles.tabRow}>
+            <Pressable
+              onPress={() => setActiveTab('tips')}
+              style={[styles.tabBtn, activeTab === 'tips' && styles.tabBtnActive]}
+            >
+              <Text style={[styles.tabText, activeTab === 'tips' && styles.tabTextActive]}>
+                Coach Tips ({summary.tips.length})
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setActiveTab('breakdown')}
+              style={[styles.tabBtn, activeTab === 'breakdown' && styles.tabBtnActive]}
+            >
+              <Text style={[styles.tabText, activeTab === 'breakdown' && styles.tabTextActive]}>
+                Note Breakdown ({summary.noteBreakdown.length})
+              </Text>
+            </Pressable>
+          </View>
+
+          {/* Scrollable Tab Content */}
+          {activeTab === 'tips' ? (
+            <ScrollView
+              style={[styles.tipsScroll, isCompact && styles.tipsScrollCompact]}
+              contentContainerStyle={styles.tipsList}
+            >
+              {summary.tips.map((tip) => {
+                const pal = CATEGORY_COLORS[tip.category];
+                return (
+                  <View
+                    key={tip.id}
+                    style={[
+                      styles.tipCard,
+                      isCompact && styles.tipCardCompact,
+                      { backgroundColor: pal.bg, borderColor: pal.border },
+                    ]}
+                  >
+                    <View style={styles.tipTop}>
+                      <Text style={[styles.tipBadge, { color: pal.border }]}>{pal.badge}</Text>
+                      <Text style={[styles.tipTitle, { color: pal.text }]}>{tip.title}</Text>
+                    </View>
+                    <Text style={styles.tipDetail}>{tip.detail}</Text>
                   </View>
-                  <Text style={styles.tipDetail}>{tip.detail}</Text>
-                </View>
-              );
-            })}
-          </ScrollView>
+                );
+              })}
+            </ScrollView>
+          ) : (
+            <ScrollView
+              style={[styles.tipsScroll, isCompact && styles.tipsScrollCompact]}
+              contentContainerStyle={styles.breakdownList}
+            >
+              {summary.noteBreakdown.map((item) => {
+                const isHit = item.status === 'hit';
+                const isEarlyLate = item.status === 'early_late';
+                const statusColor = isHit ? '#34D399' : isEarlyLate ? '#FBBF24' : '#FB7185';
+                const statusLabel = isHit
+                  ? '✓ Hit'
+                  : isEarlyLate
+                    ? `± ${item.timingDiffMs ?? 0}ms`
+                    : item.isRepeat
+                      ? '✕ Missed Repeat'
+                      : '✕ Missed';
+                return (
+                  <View key={item.noteId} style={styles.breakdownRow}>
+                    <Text style={styles.bdBar}>M{item.measureNum}</Text>
+                    <Text style={styles.bdNote}>
+                      {item.name}
+                      {item.isRepeat ? ' ↻' : ''}
+                    </Text>
+                    <Text style={[styles.bdStatus, { color: statusColor }]}>{statusLabel}</Text>
+                    <Text style={styles.bdMeta}>
+                      {item.confidencePct !== undefined ? `${item.confidencePct}% mic` : '—'}
+                      {item.wrongAttempts > 0 ? ` • ${item.wrongAttempts} retry` : ''}
+                    </Text>
+                  </View>
+                );
+              })}
+            </ScrollView>
+          )}
 
           {/* Action Buttons */}
           <View style={[styles.actions, isCompact && styles.actionsCompact]}>
@@ -538,6 +625,68 @@ const styles = StyleSheet.create({
     color: '#F8FAFC',
     fontWeight: '700',
     fontSize: 12.5,
+  },
+  tabRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 8,
+  },
+  tabBtn: {
+    flex: 1,
+    paddingVertical: 6,
+    borderRadius: 9,
+    backgroundColor: '#0F172A',
+    borderWidth: 1,
+    borderColor: '#293548',
+    alignItems: 'center',
+  },
+  tabBtnActive: {
+    backgroundColor: '#1E3A8A',
+    borderColor: '#38BDF8',
+  },
+  tabText: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  tabTextActive: {
+    color: '#F8FAFC',
+  },
+  breakdownList: {
+    gap: 5,
+  },
+  breakdownRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#0F172A',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#1E293B',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    gap: 8,
+  },
+  bdBar: {
+    color: '#64748B',
+    fontSize: 11,
+    fontWeight: '800',
+    width: 28,
+  },
+  bdNote: {
+    color: '#F8FAFC',
+    fontSize: 13,
+    fontWeight: '900',
+    width: 52,
+  },
+  bdStatus: {
+    fontSize: 12,
+    fontWeight: '800',
+    flex: 1,
+  },
+  bdMeta: {
+    color: '#94A3B8',
+    fontSize: 11,
+    fontWeight: '700',
   },
   ghostBtn: {
     backgroundColor: '#1E293B',

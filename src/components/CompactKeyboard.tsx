@@ -47,6 +47,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
 
   const whiteCount = whiteKeys.length;
   const whitePct = 100 / Math.max(1, whiteCount);
+  const isTall = height >= 100;
 
   return (
     <View style={[styles.container, { height }]}>
@@ -56,6 +57,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
           const isTarget = targetMidis.has(k.midi);
           const isWrong = wrongMidi === k.midi;
           const isMiddleC = k.midi === 60;
+          const showLabel = isActive || isWrong || isTarget || isMiddleC || k.name.startsWith('C');
 
           let bg = '#F8FAFC';
           if (isWrong) bg = '#FDA4AF';
@@ -68,11 +70,20 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
               key={k.midi}
               onPressIn={() => onPressKey(k.midi)}
               onPressOut={() => onReleaseKey?.(k.midi)}
-              style={[styles.whiteKey, { backgroundColor: bg }]}
+              style={[styles.whiteKey, { backgroundColor: bg, paddingBottom: isTall ? 8 : 4 }]}
             >
-              {isTarget && <View style={styles.targetDot} />}
-              {(isMiddleC || k.name.startsWith('C')) && (
-                <Text style={[styles.keyLabel, isMiddleC && styles.middleCLabel]}>
+              {isTarget && <View style={[styles.targetDot, isTall && styles.targetDotTall]} />}
+              {showLabel && (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.keyLabel,
+                    isTall && styles.keyLabelTall,
+                    isMiddleC && styles.middleCLabel,
+                    isTarget && !isActive && styles.targetKeyLabel,
+                    (isActive || isWrong) && styles.activeWhiteKeyLabel,
+                  ]}
+                >
                   {k.name}
                 </Text>
               )}
@@ -81,11 +92,13 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
         })}
       </View>
 
-      {/* Black keys positioned accurately on boundaries */}
+      {/* Black keys positioned accurately on boundaries with crisp active/target pitch labels */}
       {blackKeys.map((k) => {
         const isActive = activeMidis.has(k.midi);
         const isTarget = targetMidis.has(k.midi);
         const isWrong = wrongMidi === k.midi;
+        const showBlackLabel = isActive || isWrong || isTarget;
+        const prettyBlackName = k.name.replace('#', '♯');
 
         let bg = '#1E293B';
         if (isWrong) bg = '#E11D48';
@@ -108,7 +121,16 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
                 backgroundColor: bg,
               },
             ]}
-          />
+          >
+            {showBlackLabel && (
+              <Text
+                numberOfLines={1}
+                style={[styles.blackKeyLabel, isTall && styles.blackKeyLabelTall]}
+              >
+                {prettyBlackName}
+              </Text>
+            )}
+          </Pressable>
         );
       })}
     </View>
@@ -146,6 +168,9 @@ const styles = StyleSheet.create({
     borderBottomRightRadius: 5,
     borderWidth: 1,
     borderColor: '#0F172A',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    paddingBottom: 5,
   },
   targetDot: {
     width: 7,
@@ -154,13 +179,38 @@ const styles = StyleSheet.create({
     backgroundColor: '#2563EB',
     marginBottom: 4,
   },
+  targetDotTall: {
+    width: 9,
+    height: 9,
+    borderRadius: 5,
+    marginBottom: 6,
+  },
   keyLabel: {
     fontSize: 9,
     fontWeight: '700',
     color: '#64748B',
   },
+  keyLabelTall: {
+    fontSize: 11,
+  },
   middleCLabel: {
     color: '#D97706',
     fontWeight: '900',
+  },
+  targetKeyLabel: {
+    color: '#1E3A8A',
+    fontWeight: '900',
+  },
+  activeWhiteKeyLabel: {
+    color: '#0F172A',
+    fontWeight: '900',
+  },
+  blackKeyLabel: {
+    fontSize: 8,
+    fontWeight: '900',
+    color: '#F8FAFC',
+  },
+  blackKeyLabelTall: {
+    fontSize: 9.5,
   },
 });
