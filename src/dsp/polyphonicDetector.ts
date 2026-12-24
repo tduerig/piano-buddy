@@ -48,6 +48,8 @@ export interface DspFrameSnapshot {
   tonalityScore: number;
 }
 
+export type EchoGuardLevel = 'standard' | 'strong';
+
 export interface PolyphonicDetectorConfig {
   sampleRate: number;
   fftSize?: number; // window size default 3072 zero-padded to 8192 (~32ms window center, 5.86 Hz/bin)
@@ -64,6 +66,7 @@ export interface PolyphonicDetectorConfig {
   reattackEnergyRatio?: number;
   detuneToleranceCents?: number;
   a4Hz?: number;
+  echoGuard?: EchoGuardLevel;
 }
 
 const ENERGY_HIST_LEN = 8;
@@ -163,6 +166,7 @@ export class PolyphonicPianoDetector {
   private readonly minReattackMs: number;
   private readonly reattackEnergyRatio: number;
   private readonly detuneToleranceCents: number;
+  public readonly echoGuard: EchoGuardLevel;
   private readonly hopSec: number;
   private readonly hopMs: number;
   private readonly hopScale: number;
@@ -213,9 +217,11 @@ export class PolyphonicPianoDetector {
     this.maxMidi = config.maxMidi ?? DEFAULT_ANALYSIS_MAX_MIDI;
     this.numNotes = this.maxMidi - this.minMidi + 1;
     this.maxPolyphony = config.maxPolyphony ?? 6;
-    this.minSalience = config.minSalience ?? 0.013;
-    this.minSnrRatio = config.minSnrRatio ?? 3.6;
-    this.polyphonyRelativeFloor = config.polyphonyRelativeFloor ?? 0.21;
+    this.echoGuard = config.echoGuard ?? 'standard';
+    const isStrongEcho = this.echoGuard === 'strong';
+    this.minSalience = config.minSalience ?? (isStrongEcho ? 0.017 : 0.013);
+    this.minSnrRatio = config.minSnrRatio ?? (isStrongEcho ? 4.1 : 3.6);
+    this.polyphonyRelativeFloor = config.polyphonyRelativeFloor ?? (isStrongEcho ? 0.25 : 0.21);
     this.onsetConfirmFrames = config.onsetConfirmFrames ?? 2;
     this.releaseHoldFrames = config.releaseHoldFrames ?? 4;
     this.minReattackMs = config.minReattackMs ?? 190;
@@ -526,7 +532,7 @@ export class PolyphonicPianoDetector {
     const pickedMidiSet = new Set<number>();
     const frameAttackBoost = this.prevFrameRms > 1e-5 ? rms / this.prevFrameRms : 1.0;
 
-    if (rms > 0.0025) {
+    if (rms > 0.0012) {
       let strongestSalience = 0;
       const requiredSalience = Math.max(this.minSalience, avgNoiseBin * this.minSnrRatio);
 
@@ -903,15 +909,22 @@ export class PolyphonicPianoDetector {
             tonalityScore < 0.42 &&
             detected.meanProminence < 3.6;
 
-          // Guard against weak honky-tonk beating / held-bass tail rebound right after a noteOff:
-          // in noisy bars, slow bass beating cycles (C3 ~1.8s period) can dip and rebound weak tails
-          // 550-850ms later while another hand spikes global fluxRatio — genuine fresh re-strikes
-          // always exceed 48% of previous peak energy!
+          // Guard against weak honky-tonk beating / resonant-room echo rebounds right after a noteOff:
+          // - In all rooms, a weak decaying echo (<42% of peak, or <56% with Extra Echo Guard) within
+          //   750ms of noteOff without a crisp hammer strike is a room/soundboard echo, not a fresh key!
+          // - In noisy bars, slow bass beating cycles (C3 ~1.8s period) can dip and rebound weak tails
+          //   550-900ms later while another hand spikes global fluxRatio.
           const sinceOff = timeMs - st.lastNoteOffMs;
+          const isStrongEcho = this.echoGuard === 'strong';
+          const roomEchoRatio = isStrongEcho ? 0.56 : 0.42;
           const isWeakBeatingRebound =
             (sinceOff < 550 &&
-              detected.salience < st.lastPeakEnergy * 0.65 &&
+              detected.salience < st.lastPeakEnergy * (isStrongEcho ? 0.72 : 0.65) &&
               fluxRatio < 1.25 + noisyBarFactor * 0.12) ||
+            (sinceOff < 750 &&
+              detected.salience < st.lastPeakEnergy * roomEchoRatio &&
+              fluxRatio < (isStrongEcho ? 1.45 : 1.32) &&
+              frameAttackBoost < 1.22) ||
             (noisyBarFactor >= 0.35 &&
               sinceOff < 900 &&
               detected.salience < st.lastPeakEnergy * 0.48);

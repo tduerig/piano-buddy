@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
   Platform,
   Pressable,
   ScrollView,
@@ -9,10 +10,12 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { webPianoSynth } from './audio/pianoSynth';
 import { useAudioInput } from './audio/useAudioInput';
 import { AcousticLabModal } from './components/AcousticLabModal';
+import { CalibratorModal } from './components/CalibratorModal';
 import { CompactKeyboard } from './components/CompactKeyboard';
 import { GrandStaffView } from './components/GrandStaffView';
 import { SessionSummaryModal } from './components/SessionSummaryModal';
@@ -116,6 +119,22 @@ export default function PianoBuddyApp() {
     setHasMounted(true);
   }, []);
 
+  // Keep the screen awake on Android & iPadOS while sitting on the piano music stand
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const tag = 'piano-remora-music-stand';
+    activateKeepAwakeAsync(tag).catch(() => {});
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        activateKeepAwakeAsync(tag).catch(() => {});
+      }
+    });
+    return () => {
+      sub.remove();
+      deactivateKeepAwake(tag).catch(() => {});
+    };
+  }, []);
+
   // Stable fallback during web SSR & first client hydration prevents React #418 mismatch
   const winWidth = Platform.OS === 'web' && !hasMounted ? 1024 : rawDims.width;
   const winHeight = Platform.OS === 'web' && !hasMounted ? 768 : rawDims.height;
@@ -136,6 +155,7 @@ export default function PianoBuddyApp() {
   const userToggledKeyboardRef = useRef<boolean>(false);
   const [loopMeasureRange, setLoopMeasureRange] = useState<[number, number] | null>(null);
   const [isSongPickerOpen, setIsSongPickerOpen] = useState<boolean>(false);
+  const [isCalibratorOpen, setIsCalibratorOpen] = useState<boolean>(false);
 
   // Sync default keyboard visibility on mount / viewport resize unless user explicitly toggled it
   useEffect(() => {
@@ -1053,7 +1073,7 @@ export default function PianoBuddyApp() {
                       ? 'Wait Mode: the bar pauses on each chord until your piano plays it.'
                       : m === 'flow'
                         ? 'Flow Mode: play in tempo with the sweeping golden bar.'
-                        : 'Free Play: play anything — Piano Buddy transcribes & names your chords live!',
+                        : 'Free Play: play anything — Piano Remora transcribes & names your chords live!',
                   );
                 }}
                 style={[
@@ -1156,7 +1176,21 @@ export default function PianoBuddyApp() {
             </Text>
           </Pressable>
 
-          {/* Acoustic Sim Lab stays in topBar on tablets; moves to bottom chip bar on compact phones */}
+          {/* Quick Mic & Note Calibrator + Sim Lab stay in topBar on tablets; move to bottom chip bar on phones */}
+          {!isPhoneCompact && (
+            <Pressable
+              onPress={() => setIsCalibratorOpen(true)}
+              style={styles.calBtn}
+              accessibilityLabel="Calibrate microphone and notes"
+            >
+              <Text style={styles.calBtnText}>
+                {Math.abs(audio.inputGain - 1) >= 0.2
+                  ? `Calibrate · ${audio.inputGain.toFixed(1)}×`
+                  : 'Calibrate'}
+              </Text>
+            </Pressable>
+          )}
+
           {!isPhoneCompact && (
             <Pressable onPress={() => setIsLabOpen(true)} style={styles.labBtn}>
               <Text style={styles.labBtnText}>Sim Lab</Text>
@@ -1167,16 +1201,20 @@ export default function PianoBuddyApp() {
 
       {/* MIC ERROR BANNER IF ANY */}
       {audio.micError && (
-        <View style={styles.errorBanner}>
+        <Pressable onPress={() => setIsCalibratorOpen(true)} style={styles.errorBanner}>
           <Text style={styles.errorText} numberOfLines={1}>
-            Mic notice: {audio.micError} (Touch keys, MIDI & Sim Lab still work.)
+            Mic notice: {audio.micError} — Tap to open Calibrator (Touch keys, MIDI & Sim Lab still work).
           </Text>
-        </View>
+        </Pressable>
       )}
 
       {/* LIVE BUDDY HUD: HEARD + COACH + COMBO/MULTIPLIER + SCORE + HONEST ACCURACY */}
       <View style={[styles.hudStrip, isPhoneCompact && styles.hudStripCompact]}>
-        <View style={styles.heardGroup}>
+        <Pressable
+          onPress={() => setIsCalibratorOpen(true)}
+          style={styles.heardGroup}
+          accessibilityLabel="Open microphone calibrator"
+        >
           <View style={[styles.meterTrack, isPhoneCompact && styles.meterTrackCompact]}>
             <View style={[styles.meterFill, { width: `${signalPct}%` }]} />
           </View>
@@ -1193,7 +1231,7 @@ export default function PianoBuddyApp() {
                   : '—'}
             </Text>
           </View>
-        </View>
+        </Pressable>
 
         <View style={styles.coachBox}>
           <Text
@@ -1421,6 +1459,19 @@ export default function PianoBuddyApp() {
 
           {isPhoneCompact && (
             <Pressable
+              onPress={() => setIsCalibratorOpen(true)}
+              style={[styles.toggleChip, styles.toggleChipCompact, styles.calChip]}
+            >
+              <Text style={[styles.calChipText, styles.toggleTextCompact]}>
+                {Math.abs(audio.inputGain - 1) >= 0.2
+                  ? `Calibrate (${audio.inputGain.toFixed(1)}×)`
+                  : 'Calibrate'}
+              </Text>
+            </Pressable>
+          )}
+
+          {isPhoneCompact && (
+            <Pressable
               onPress={() => setIsLabOpen(true)}
               style={[styles.toggleChip, styles.toggleChipCompact, styles.simLabChip]}
             >
@@ -1464,6 +1515,29 @@ export default function PianoBuddyApp() {
         totalXp={stats.totalXp}
         onSelectSong={handleSelectSong}
         onClose={() => setIsSongPickerOpen(false)}
+      />
+
+      {/* QUICK MIC & NOTE CALIBRATOR MODAL */}
+      <CalibratorModal
+        visible={isCalibratorOpen}
+        onClose={() => setIsCalibratorOpen(false)}
+        sourceMode={audio.sourceMode}
+        micStatus={audio.micStatus}
+        micError={audio.micError}
+        sampleRate={audio.sampleRate}
+        rmsDb={audio.rmsDb}
+        rawRmsDb={audio.rawRmsDb}
+        rawPeak={audio.rawPeak}
+        chunksReceived={audio.chunksReceived}
+        estimatedA4Hz={audio.estimatedA4Hz}
+        inputGain={audio.inputGain}
+        echoGuard={audio.echoGuard}
+        activeMidis={audio.activeMidis}
+        onStartMic={audio.startMic}
+        onSetInputGain={audio.setInputGain}
+        onSetEchoGuard={audio.setEchoGuard}
+        onApplyCalibration={audio.applyCalibration}
+        onResetCalibration={audio.resetCalibration}
       />
 
       {/* ACOUSTIC SIM LAB MODAL */}
@@ -1732,6 +1806,19 @@ const styles = StyleSheet.create({
   micBtnTextCompact: {
     fontSize: 11,
   },
+  calBtn: {
+    backgroundColor: '#0F2A2E',
+    borderWidth: 1,
+    borderColor: '#2DD4BF',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+  },
+  calBtnText: {
+    color: '#5EEAD4',
+    fontSize: 12,
+    fontWeight: '800',
+  },
   labBtn: {
     backgroundColor: '#172554',
     borderWidth: 1,
@@ -1962,6 +2049,15 @@ const styles = StyleSheet.create({
   },
   summaryChipText: {
     color: '#FDE68A',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  calChip: {
+    backgroundColor: '#0F2A2E',
+    borderColor: '#2DD4BF',
+  },
+  calChipText: {
+    color: '#5EEAD4',
     fontSize: 11.5,
     fontWeight: '800',
   },
