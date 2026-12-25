@@ -211,8 +211,8 @@ class PianoSynthModule : Module() {
     var isPlaying = false
 
     while (running) {
-      var anyActive = false
-      synchronized(lock) {
+      val rendered = synchronized(lock) {
+        var anyActive = false
         for (v in voices) {
           if (v.active) {
             anyActive = true
@@ -233,12 +233,11 @@ class PianoSynthModule : Module() {
           } catch (_: InterruptedException) {
             return
           }
-          continue
-        }
-
-        floatBuf.fill(0.0)
-        for (v in voices) {
-          if (!v.active) continue
+          false
+        } else {
+          floatBuf.fill(0.0)
+          for (v in voices) {
+            if (!v.active) continue
           val inc1 = v.freq * twoPiOverSr
           val inc2 = inc1 * 2.0
           val inc3 = inc1 * 3.0
@@ -295,8 +294,12 @@ class PianoSynthModule : Module() {
               break
             }
           }
+          }
+          true
         }
       }
+
+      if (!rendered) continue
 
       if (!isPlaying) {
         try {
