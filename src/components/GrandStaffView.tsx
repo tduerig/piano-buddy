@@ -66,12 +66,12 @@ export interface GrandStaffViewProps {
 
 const LINE_SPACING = 11; // logical SVG units between staff lines
 const STEP_PX = LINE_SPACING / 2; // 5.5 units per diatonic step
-const BASE_TREBLE_TOP_Y = 62; // F5 line (room above for measure nums, high notes, badges)
-const BASE_BASS_TOP_Y = 178; // A3 line
+const BASE_TREBLE_TOP_Y = 46; // F5 line (clean headroom for measure numbers & high ledger notes)
+const BASE_BASS_TOP_Y = 142; // A3 line (generous middle-C corridor without wasted blank space)
 const STAFF_HEIGHT = LINE_SPACING * 4; // 44 units
-const LOGICAL_HEIGHT = 278; // full unclipped vertical span of a single Grand Staff system
-const SYSTEM_GAP = 14; // vertical breathing space between stacked systems
-const MIN_SYSTEM_PX = 178; // ensures 2–3 crisp stacked lines on iPad landscape & portrait
+const LOGICAL_HEIGHT = 224; // compact unclipped Grand Staff system -> ~1.8x-2.0x scale in iPad portrait!
+const SYSTEM_GAP = 10; // crisp separation between stacked systems
+const MIN_SYSTEM_PX = 168; // fits 2-3 stacked systems on iPad portrait & 2 on iPad landscape
 
 const LETTER_TO_DIATONIC: Record<string, number> = {
   C: 0,
@@ -276,11 +276,11 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const maxScale =
     mode === 'freeplay'
       ? isPortrait
-        ? 2.65
-        : 2.35
+        ? 2.75
+        : 2.45
       : isPortrait
-        ? 1.8
-        : 1.55;
+        ? 2.0
+        : 1.65;
   const scale = Math.min(maxScale, boxH / totalLogicalHeight);
   const vbW = Math.max(360, boxW / scale);
   const vbH = Math.max(totalLogicalHeight, boxH / scale);

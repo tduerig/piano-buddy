@@ -681,12 +681,39 @@ export interface ScoreEvalEvent {
 }
 
 /**
+ * Deadlock-proof subset chord satisfaction check (`expectedPitches ⊆ matchedWindowPitches`):
+ * Returns true as soon as every expected pitch in `expectedMidis` was either already satisfied
+ * in the current beat OR struck within the `chordSlopMs` (~200 ms) two-hand window — regardless
+ * of any extra co-active harmonic ghosts (e.g. G3, E4, G4 alongside C3 + C4).
+ */
+export function hasSubsetChordSatisfaction(
+  expectedMidis: number[],
+  satisfiedMidis: Set<number>,
+  recentOnsets: Array<{ midi: number; timeMs: number }>,
+  nowMs: number,
+  chordSlopMs = 200,
+): boolean {
+  if (expectedMidis.length === 0) return true;
+  for (const midi of expectedMidis) {
+    if (satisfiedMidis.has(midi)) continue;
+    const hitInWindow = recentOnsets.some(
+      (o) => o.midi === midi && nowMs - o.timeMs <= chordSlopMs,
+    );
+    if (!hitInWindow) return false;
+  }
+  return true;
+}
+
+/**
  * Score-aware acoustic grading evaluator for deterministic verification and real-time parity.
  *
- * Anti-double-penalty rules:
- * 1. Brief (<120ms) harmonic overtones (2f0..6f0) or ±1-semitone spectral-skirt transients
- *    co-occurring with a correct target strike are NEVER counted as wrong notes.
- * 2. Unexpected non-harmonic pitches are ONLY penalized if they sustain >= 100ms as the
+ * Anti-deadlock & anti-double-penalty rules:
+ * 1. Subset + 200 ms two-hand chord-slop advancement (`expectedPitches ⊆ matchedWindowPitches`):
+ *    co-active harmonic ghosts (G3, E4, G4) NEVER block beat advancement!
+ * 2. Score-Context Harmonic Forgiveness: co-occurring overtones (2f0..6f0) or brief (<90ms)
+ *    ±1-semitone spectral-skirt transients of any currently sustaining or just-struck expected
+ *    note are NEVER counted as wrong notes.
+ * 3. Unexpected non-harmonic pitches are ONLY penalized if they sustain >= 90ms as the
  *    dominant new onset when no expected target note was struck in that window.
  */
 export function evaluateScorePerformance(
@@ -698,13 +725,15 @@ export function evaluateScorePerformance(
     leadInMs?: number;
     minWrongSustainMs?: number;
     ghostGraceMs?: number;
+    chordSlopMs?: number;
   },
 ): SessionSummary {
   const mode = options?.mode ?? 'wait';
   const bpm = options?.bpm ?? song.bpm;
   const leadInMs = options?.leadInMs ?? 0;
-  const minWrongSustainMs = options?.minWrongSustainMs ?? 100;
+  const minWrongSustainMs = options?.minWrongSustainMs ?? 90;
   const ghostGraceMs = options?.ghostGraceMs ?? 120;
+  const chordSlopMs = options?.chordSlopMs ?? 200;
 
   const groups = groupSongByBeat(song);
   const outcomes: Record<string, NoteOutcome> = {};
@@ -714,7 +743,8 @@ export function evaluateScorePerformance(
 
   let groupIdx = 0;
   const satisfiedInGroup = new Set<string>();
-  const recentHits: Array<{ midi: number; timeMs: number }> = [];
+  const recentHits: Array<{ midi: number; timeMs: number; releaseByMs: number }> = [];
+  const recentWindowOnsets: Array<{ midi: number; timeMs: number; confidence?: number }> = [];
   const pendingWrongs = new Map<
     number,
     { midi: number; onsetMs: number; beat: number; expectedMidi?: number; targetNoteId?: string }
@@ -725,17 +755,20 @@ export function evaluateScorePerformance(
   let score = 0;
   let stampSeq = 0;
 
+  const isForgivenByRecentOrSustaining = (midi: number, atMs: number): boolean =>
+    recentHits.some(
+      (h) =>
+        (atMs >= h.timeMs - ghostGraceMs &&
+          atMs <= Math.max(h.releaseByMs, h.timeMs + 750) &&
+          isTransientAcousticGhost(midi, h.midi, Math.abs(atMs - h.timeMs) <= minWrongSustainMs)) ||
+        (Math.abs(h.timeMs - atMs) <= ghostGraceMs && isTransientAcousticGhost(midi, h.midi, true)),
+    );
+
   const flushConfirmedWrongs = (nowMs: number, force = false) => {
     for (const [midi, pw] of [...pendingWrongs.entries()]) {
       if (!force && nowMs - pw.onsetMs < minWrongSustainMs) continue;
       pendingWrongs.delete(midi);
-      // If a matching hit or harmonic/skirt parent occurred within ghostGraceMs, forgive!
-      const forgiven = recentHits.some(
-        (h) =>
-          Math.abs(h.timeMs - pw.onsetMs) <= ghostGraceMs &&
-          isTransientAcousticGhost(midi, h.midi, true),
-      );
-      if (forgiven) continue;
+      if (isForgivenByRecentOrSustaining(midi, pw.onsetMs)) continue;
 
       combo = 0;
       const measureNum = measureNumberForBeat(song, pw.beat);
@@ -757,16 +790,26 @@ export function evaluateScorePerformance(
     }
   };
 
-  for (const ev of events) {
+  const orderedEvents = [...events].sort((a, b) => a.timeMs - b.timeMs);
+
+  for (const ev of orderedEvents) {
     flushConfirmedWrongs(ev.timeMs, false);
 
     if (ev.type === 'noteOff') {
-      // Brief (<100ms) transient ended before sustain threshold -> forgive!
       const pw = pendingWrongs.get(ev.midi);
       if (pw && ev.timeMs - pw.onsetMs < minWrongSustainMs) {
         pendingWrongs.delete(ev.midi);
       }
       continue;
+    }
+
+    // Track 200ms subset window onsets
+    recentWindowOnsets.push({ midi: ev.midi, timeMs: ev.timeMs, confidence: ev.confidence });
+    while (
+      recentWindowOnsets.length > 0 &&
+      ev.timeMs - recentWindowOnsets[0].timeMs > chordSlopMs
+    ) {
+      recentWindowOnsets.shift();
     }
 
     if (mode === 'wait') {
@@ -776,41 +819,59 @@ export function evaluateScorePerformance(
         (n) => n.midi === ev.midi && !satisfiedInGroup.has(n.id),
       );
       if (match) {
-        satisfiedInGroup.add(match.id);
-        recentHits.push({ midi: match.midi, timeMs: ev.timeMs });
-        // Immediately drop any pending transient harmonic/skirt ghost co-occurring with this hit
-        for (const [wMidi, pw] of [...pendingWrongs.entries()]) {
-          if (
-            Math.abs(ev.timeMs - pw.onsetMs) <= ghostGraceMs &&
-            isTransientAcousticGhost(wMidi, match.midi, true)
-          ) {
-            pendingWrongs.delete(wMidi);
+        const creditNote = (note: SheetNote, conf?: number) => {
+          satisfiedInGroup.add(note.id);
+          const expectedMs = Math.round(songBeatToMs(note.durationBeats, bpm));
+          recentHits.push({
+            midi: note.midi,
+            timeMs: ev.timeMs,
+            releaseByMs: ev.timeMs + expectedMs + 250,
+          });
+          // Drop any pending transient harmonic/skirt ghost co-occurring with this hit
+          for (const [wMidi, pw] of [...pendingWrongs.entries()]) {
+            if (
+              Math.abs(ev.timeMs - pw.onsetMs) <= ghostGraceMs &&
+              isTransientAcousticGhost(wMidi, note.midi, true)
+            ) {
+              pendingWrongs.delete(wMidi);
+            }
+          }
+          combo += 1;
+          if (combo > maxCombo) maxCombo = combo;
+          const pts = scoreForNoteHit('hit', combo);
+          score += pts;
+          outcomes[note.id] = {
+            noteId: note.id,
+            status: 'hit',
+            timingDiffMs: 0,
+            expectedMs,
+            comboAtHit: combo,
+            pointsEarned: pts,
+            confidence: conf ?? ev.confidence ?? 1,
+          };
+        };
+
+        creditNote(match, ev.confidence);
+
+        // Subset + 200ms two-hand chord-slop matching: also satisfy any sibling expected note
+        // struck within the last 200ms (even if extra harmonic ghosts fired in between!)
+        for (const sibling of group.notes) {
+          if (satisfiedInGroup.has(sibling.id)) continue;
+          const recentSib = recentWindowOnsets.find(
+            (o) => o.midi === sibling.midi && ev.timeMs - o.timeMs <= chordSlopMs,
+          );
+          if (recentSib) {
+            creditNote(sibling, recentSib.confidence);
           }
         }
-        combo += 1;
-        if (combo > maxCombo) maxCombo = combo;
-        const pts = scoreForNoteHit('hit', combo);
-        score += pts;
-        outcomes[match.id] = {
-          noteId: match.id,
-          status: 'hit',
-          timingDiffMs: 0,
-          expectedMs: Math.round(songBeatToMs(match.durationBeats, bpm)),
-          comboAtHit: combo,
-          pointsEarned: pts,
-          confidence: ev.confidence ?? 1,
-        };
+
         if (group.notes.every((n) => satisfiedInGroup.has(n.id))) {
           satisfiedInGroup.clear();
           groupIdx++;
         }
       } else {
         const isImmediateGhost =
-          recentHits.some(
-            (h) =>
-              ev.timeMs - h.timeMs <= 750 &&
-              isTransientAcousticGhost(ev.midi, h.midi, ev.timeMs - h.timeMs <= ghostGraceMs),
-          ) ||
+          isForgivenByRecentOrSustaining(ev.midi, ev.timeMs) ||
           group.notes.some(
             (n) => satisfiedInGroup.has(n.id) && isTransientAcousticGhost(ev.midi, n.midi, true),
           );
@@ -845,7 +906,12 @@ export function evaluateScorePerformance(
         }
       }
       if (bestNote) {
-        recentHits.push({ midi: bestNote.midi, timeMs: ev.timeMs });
+        const expectedMs = Math.round(songBeatToMs(bestNote.durationBeats, bpm));
+        recentHits.push({
+          midi: bestNote.midi,
+          timeMs: ev.timeMs,
+          releaseByMs: ev.timeMs + expectedMs + 250,
+        });
         for (const [wMidi, pw] of [...pendingWrongs.entries()]) {
           if (
             Math.abs(ev.timeMs - pw.onsetMs) <= ghostGraceMs &&
@@ -864,17 +930,13 @@ export function evaluateScorePerformance(
           noteId: bestNote.id,
           status,
           timingDiffMs: diffMs,
-          expectedMs: Math.round(songBeatToMs(bestNote.durationBeats, bpm)),
+          expectedMs,
           comboAtHit: combo,
           pointsEarned: pts,
           confidence: ev.confidence ?? 1,
         };
       } else if (playBeat >= -0.25 && playBeat <= songTotalBeats(song) + 0.35) {
-        const isImmediateGhost = recentHits.some(
-          (h) =>
-            ev.timeMs - h.timeMs <= 750 &&
-            isTransientAcousticGhost(ev.midi, h.midi, ev.timeMs - h.timeMs <= ghostGraceMs),
-        );
+        const isImmediateGhost = isForgivenByRecentOrSustaining(ev.midi, ev.timeMs);
         if (!isImmediateGhost) {
           pendingWrongs.set(ev.midi, {
             midi: ev.midi,

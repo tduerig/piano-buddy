@@ -5,11 +5,12 @@ import { AudioStudioModule } from '@siteed/audio-studio';
 import { LegacyEventEmitter, type EventSubscription } from 'expo-modules-core';
 import { DetectedChord, identifyChord, midiToName } from '../dsp/musicTheory';
 import {
-  DspFrameSnapshot,
+  AcousticDebugFrame,
+  AcousticPolyphonicEngine,
+  CqtFrameSnapshot,
   EchoGuardLevel,
   MidiNoteEvent,
-  PolyphonicPianoDetector,
-} from '../dsp/polyphonicDetector';
+} from './dsp';
 import {
   AcousticEnvironmentPreset,
   renderAcousticPianoAudio,
@@ -18,26 +19,27 @@ import {
 import { SheetSong } from '../songs/types';
 import { webPianoSynth } from './pianoSynth';
 import {
+  MidiSustainState,
   addNativeMidiDevicesListener,
   addNativeMidiMessageListener,
-  isNativeCoreMidiAvailable,
+  isNativePianoMidiAvailable,
   startNativeMidiListening,
   stopNativeMidiListening,
-} from '../../modules/expo-core-midi';
+} from '../../modules/piano-midi';
 
-export type InputSourceMode = 'idle' | 'mic' | 'sim' | 'midi';
+export type InputSourceMode = 'idle' | 'mic' | 'sim' | 'midi' | 'dual';
+export type InputPreference = 'mic' | 'midi' | 'dual';
 
 const STORAGE_KEY_AUDIO_CAL = 'piano_remora_audio_cal_v2';
 const DEFAULT_GAIN_BY_PLATFORM = Platform.OS === 'ios' ? 4.0 : 1.0;
 
 /**
- * Platform-calibrated DSP hop size:
- * - iOS (Hermes, interpreted bytecode without JIT): 1024-sample hop (~21.3ms @ 48 kHz) keeps
- *   real-time DSP load ~10–15% of 1 core so 60fps UI & live VU meters stay silky-smooth.
- * - Android: 768-sample hop (~16ms @ 48 kHz).
- * - Web (V8/JSC JIT): 512-sample hop (~10.7ms @ 48 kHz).
+ * Multi-rate Constant-Q hop size (~11-16ms):
+ * - iOS / Android: 768 samples (~16.0 ms @ 48 kHz) — fast low-latency onset response while
+ *   keeping Hermes CPU under ~12% of 1 core!
+ * - Web (V8/JSC JIT): 512 samples (~10.7 ms @ 48 kHz).
  */
-const LIVE_HOP_SIZE = Platform.OS === 'ios' ? 1024 : Platform.OS === 'android' ? 768 : 512;
+const LIVE_HOP_SIZE = Platform.OS === 'web' ? 512 : 768;
 
 export interface AudioCalibrationSettings {
   inputGain: number; // 0.5 .. 12.0
@@ -46,8 +48,34 @@ export interface AudioCalibrationSettings {
 }
 
 /**
- * High-frequency live audio meter & tuning telemetry.
- * Delivered via imperative pub/sub so 30fps VU meters NEVER re-render the SVG Grand Staff!
+ * Live Mic-vs-MIDI Shadow Benchmark telemetry emitted during Dual Calibrate mode.
+ * Scores real-time microphone acoustic DSP recall/precision/F1 against ground-truth hardware MIDI!
+ */
+export interface ShadowBenchmarkStats {
+  tp: number;
+  fp: number;
+  fn: number;
+  precisionPct: number;
+  recallPct: number;
+  f1Pct: number;
+  recentMissed: string[];
+  recentFalsePositives: string[];
+}
+
+export const EMPTY_SHADOW_STATS: ShadowBenchmarkStats = {
+  tp: 0,
+  fp: 0,
+  fn: 0,
+  precisionPct: 100,
+  recallPct: 100,
+  f1Pct: 100,
+  recentMissed: [],
+  recentFalsePositives: [],
+};
+
+/**
+ * High-frequency live audio meter, confidence, debug & shadow benchmark telemetry.
+ * Delivered via imperative pub/sub so 30fps VU meters & Debug Overlay NEVER re-render the Grand Staff!
  */
 export interface AudioTelemetry {
   rmsDb: number;
@@ -57,6 +85,9 @@ export interface AudioTelemetry {
   noiseFloorDb: number;
   estimatedA4Hz: number;
   dspLoadPct: number;
+  peakConfidence: number; // 0..1
+  debugFrame: AcousticDebugFrame | null;
+  shadowStats: ShadowBenchmarkStats;
 }
 
 export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
@@ -67,6 +98,9 @@ export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
   noiseFloorDb: -72,
   estimatedA4Hz: 440,
   dspLoadPct: 0,
+  peakConfidence: 0,
+  debugFrame: null,
+  shadowStats: { ...EMPTY_SHADOW_STATS },
 };
 
 export type TelemetryListener = (telemetry: AudioTelemetry) => void;
@@ -74,23 +108,28 @@ export type TelemetryListener = (telemetry: AudioTelemetry) => void;
 export interface UseAudioInputOptions {
   onNoteOn: (event: MidiNoteEvent) => void;
   onNoteOff: (event: MidiNoteEvent) => void;
-  onFrame?: (frame: DspFrameSnapshot) => void;
+  onFrame?: (frame: CqtFrameSnapshot) => void;
 }
 
 export interface AudioInputState {
   sourceMode: InputSourceMode;
+  inputPreference: InputPreference;
   micStatus: string;
   micError: string | null;
   sampleRate: number;
   inputGain: number;
   echoGuard: EchoGuardLevel;
   activeMidis: number[];
+  activeConfidences: Record<number, number>;
   liveChord: DetectedChord | null;
   midiDeviceName: string | null;
+  sustainPedalDown: boolean;
   getTelemetry: () => AudioTelemetry;
   subscribeTelemetry: (listener: TelemetryListener) => () => void;
   startMic: () => Promise<void>;
   stopAll: () => Promise<void>;
+  setInputPreference: (pref: InputPreference) => Promise<void>;
+  resetShadowBenchmark: () => void;
   setInputGain: (gain: number) => void;
   setEchoGuard: (level: EchoGuardLevel) => void;
   setExpectedMidis: (midis: Iterable<number>) => void;
@@ -108,8 +147,8 @@ export interface AudioInputState {
 }
 
 /**
- * Subscribes a lightweight UI component (e.g. LiveSignalMeter or CalibratorModal)
- * to 30fps audio meter telemetry without triggering parent tree re-renders.
+ * Subscribes a lightweight UI component (e.g. LiveSignalMeter, AcousticDebugOverlay, CalibratorModal)
+ * to 30fps telemetry without triggering parent tree re-renders.
  */
 export function useAudioTelemetry(
   getTelemetry: () => AudioTelemetry,
@@ -156,10 +195,6 @@ const B64_LUT = new Int8Array(128).fill(-1);
   }
 }
 
-/**
- * Decodes Base64-encoded PCM16 little-endian audio directly into a reusable Float32Array
- * without allocating an intermediate `atob()` binary string (5x faster & zero GC in Hermes).
- */
 function decodeBase64Pcm16Into(base64: string, scratch: Float32Array): { out: Float32Array; length: number } {
   const len = base64.length;
   let pad = 0;
@@ -233,10 +268,6 @@ function decodeBase64Pcm16Into(base64: string, scratch: Float32Array): { out: Fl
   return { out, length: outIdx };
 }
 
-/**
- * Applies software mic gain linearly below 0.85 and soft-limits above 0.85 into a reusable
- * buffer so boosted iPad / distant piano audio reaches the DSP sweet spot without GC churn.
- */
 function applyGainInto(
   samples: Float32Array,
   sampleLen: number,
@@ -260,6 +291,31 @@ function applyGainInto(
   return { buf, view: buf.subarray(0, sampleLen) };
 }
 
+function computeShadowStats(
+  tp: number,
+  fp: number,
+  fn: number,
+  recentMissed: string[],
+  recentFalsePositives: string[],
+): ShadowBenchmarkStats {
+  const precisionPct = tp + fp > 0 ? Math.round((tp / (tp + fp)) * 100) : 100;
+  const recallPct = tp + fn > 0 ? Math.round((tp / (tp + fn)) * 100) : 100;
+  const f1Pct =
+    precisionPct + recallPct > 0
+      ? Math.round((2 * precisionPct * recallPct) / (precisionPct + recallPct))
+      : 0;
+  return {
+    tp,
+    fp,
+    fn,
+    precisionPct,
+    recallPct,
+    f1Pct,
+    recentMissed: [...recentMissed],
+    recentFalsePositives: [...recentFalsePositives],
+  };
+}
+
 interface NativeAudioDataPayload {
   encoded?: string;
   pcmFloat32?: Float32Array | number[];
@@ -267,13 +323,12 @@ interface NativeAudioDataPayload {
 }
 
 /**
- * Universal low-latency audio & MIDI input hook for Piano Remora:
- * - Native iPadOS/iOS & Android: talks directly to `AudioStudioModule` + `AudioData` event
- *   emitter (bypassing `useAudioRecorder()`'s 1Hz `useReducer` polling loop so `startMic`/
- *   `stopAll` never churn and `PianoBuddyApp` never re-renders unnecessarily).
- * - High-frequency VU meter / A4 / chunk telemetry is emitted over `subscribeTelemetry` so
- *   only the small meter strip and Calibrator modal animate at 30fps while the SVG sheet stays idle.
- * - Platform-calibrated hop size + zero-GC Base64/DSP pipeline keep iPad Hermes CPU ~10–15%.
+ * Universal low-latency acoustic DSP & MIDI input hook for Piano Remora:
+ * - Primary Mission: Real-world acoustic instrument capture via Log-Frequency CQT + Joint
+ *   Harmonic-Onset Estimator (`src/audio/dsp/`) using iOS `.playAndRecord` + `.measurement`
+ *   mode and dynamic hardware `sampleRate` (44.1 / 48 kHz).
+ * - Auxiliary USB-C / BLE MIDI (`modules/piano-midi`): Supports 3-way input switching when
+ *   connected (`🎤 Mic` default, `🎹 MIDI`, and `🔬 Dual Calibrate` live Mic-vs-MIDI F1 benchmark).
  */
 export function useAudioInput({
   onNoteOn,
@@ -281,14 +336,17 @@ export function useAudioInput({
   onFrame,
 }: UseAudioInputOptions): AudioInputState {
   const [sourceMode, setSourceMode] = useState<InputSourceMode>('idle');
+  const [inputPreference, setInputPreferenceState] = useState<InputPreference>('mic');
   const [micStatus, setMicStatus] = useState<string>('Standby');
   const [micError, setMicError] = useState<string | null>(null);
   const [sampleRate, setSampleRate] = useState<number>(48000);
   const [inputGain, setInputGainState] = useState<number>(DEFAULT_GAIN_BY_PLATFORM);
   const [echoGuard, setEchoGuardState] = useState<EchoGuardLevel>('standard');
   const [activeMidis, setActiveMidis] = useState<number[]>([]);
+  const [activeConfidences, setActiveConfidences] = useState<Record<number, number>>({});
   const [liveChord, setLiveChord] = useState<DetectedChord | null>(null);
   const [midiDeviceName, setMidiDeviceName] = useState<string | null>(null);
+  const [sustainPedalDown, setSustainPedalDown] = useState<boolean>(false);
 
   const onNoteOnRef = useRef(onNoteOn);
   const onNoteOffRef = useRef(onNoteOff);
@@ -298,16 +356,19 @@ export function useAudioInput({
   const calibratedA4Ref = useRef<number>(440);
   const midiDeviceNameRef = useRef<string | null>(midiDeviceName);
   const sourceModeRef = useRef<InputSourceMode>(sourceMode);
+  const inputPrefRef = useRef<InputPreference>(inputPreference);
   const expectedMidisRef = useRef<number[]>([]);
+
   useEffect(() => {
     onNoteOnRef.current = onNoteOn;
     onNoteOffRef.current = onNoteOff;
     onFrameRef.current = onFrame;
     midiDeviceNameRef.current = midiDeviceName;
     sourceModeRef.current = sourceMode;
+    inputPrefRef.current = inputPreference;
   });
 
-  const detectorRef = useRef<PolyphonicPianoDetector | null>(null);
+  const detectorRef = useRef<AcousticPolyphonicEngine | null>(null);
   const webCleanupRef = useRef<(() => void) | null>(null);
   const nativeSubRef = useRef<EventSubscription | null>(null);
   const isNativeRecordingRef = useRef<boolean>(false);
@@ -318,7 +379,28 @@ export function useAudioInput({
   const manualMidisRef = useRef<Set<number>>(new Set());
   const midiMidisRef = useRef<Set<number>>(new Set());
   const dspMidisRef = useRef<Set<number>>(new Set());
+  const confidenceByMidiRef = useRef<Record<number, number>>({});
   const prevActiveMidisRef = useRef<number[]>([]);
+  const midiSustainRef = useRef<MidiSustainState>(new MidiSustainState());
+
+  // Shadow benchmark state for Dual Calibrate mode (MIDI ground-truth vs live Mic DSP!)
+  const shadowRef = useRef<{
+    tp: number;
+    fp: number;
+    fn: number;
+    recentMissed: string[];
+    recentFalsePositives: string[];
+    pendingMidi: Array<{ midi: number; ts: number; matched: boolean }>;
+    pendingMic: Array<{ midi: number; ts: number; matched: boolean }>;
+  }>({
+    tp: 0,
+    fp: 0,
+    fn: 0,
+    recentMissed: [],
+    recentFalsePositives: [],
+    pendingMidi: [],
+    pendingMic: [],
+  });
 
   // Reusable zero-GC scratch buffers for Base64 decode & software gain
   const decodeScratchRef = useRef<Float32Array>(new Float32Array(8192));
@@ -353,6 +435,120 @@ export function useAudioInput({
     });
   }, []);
 
+  const flushShadowWindow = useCallback(
+    (nowMs: number) => {
+      const sh = shadowRef.current;
+      const WINDOW_MS = 160;
+      let changed = false;
+
+      // Any MIDI note older than WINDOW_MS that Mic DSP never matched = False Negative (missed!)
+      while (sh.pendingMidi.length > 0 && nowMs - sh.pendingMidi[0].ts > WINDOW_MS) {
+        const item = sh.pendingMidi.shift()!;
+        if (!item.matched) {
+          sh.fn += 1;
+          sh.recentMissed = [...sh.recentMissed.slice(-5), midiToName(item.midi)];
+          changed = true;
+        }
+      }
+      // Any Mic DSP note older than WINDOW_MS that had no MIDI ground truth = False Positive!
+      while (sh.pendingMic.length > 0 && nowMs - sh.pendingMic[0].ts > WINDOW_MS) {
+        const item = sh.pendingMic.shift()!;
+        if (!item.matched) {
+          sh.fp += 1;
+          sh.recentFalsePositives = [...sh.recentFalsePositives.slice(-5), midiToName(item.midi)];
+          changed = true;
+        }
+      }
+      if (changed) {
+        telemetryRef.current = {
+          ...telemetryRef.current,
+          shadowStats: computeShadowStats(
+            sh.tp,
+            sh.fp,
+            sh.fn,
+            sh.recentMissed,
+            sh.recentFalsePositives,
+          ),
+        };
+        emitTelemetry(true);
+      }
+    },
+    [emitTelemetry],
+  );
+
+  const recordShadowMidiOn = useCallback(
+    (midi: number, nowMs: number) => {
+      const sh = shadowRef.current;
+      flushShadowWindow(nowMs);
+      const micIdx = sh.pendingMic.findIndex(
+        (m) => !m.matched && m.midi === midi && Math.abs(nowMs - m.ts) <= 160,
+      );
+      if (micIdx >= 0) {
+        sh.pendingMic[micIdx].matched = true;
+        sh.tp += 1;
+        telemetryRef.current = {
+          ...telemetryRef.current,
+          shadowStats: computeShadowStats(
+            sh.tp,
+            sh.fp,
+            sh.fn,
+            sh.recentMissed,
+            sh.recentFalsePositives,
+          ),
+        };
+        emitTelemetry(true);
+      } else {
+        sh.pendingMidi.push({ midi, ts: nowMs, matched: false });
+      }
+    },
+    [emitTelemetry, flushShadowWindow],
+  );
+
+  const recordShadowMicOn = useCallback(
+    (midi: number, nowMs: number) => {
+      const sh = shadowRef.current;
+      flushShadowWindow(nowMs);
+      const midiIdx = sh.pendingMidi.findIndex(
+        (m) => !m.matched && m.midi === midi && Math.abs(nowMs - m.ts) <= 160,
+      );
+      if (midiIdx >= 0) {
+        sh.pendingMidi[midiIdx].matched = true;
+        sh.tp += 1;
+        telemetryRef.current = {
+          ...telemetryRef.current,
+          shadowStats: computeShadowStats(
+            sh.tp,
+            sh.fp,
+            sh.fn,
+            sh.recentMissed,
+            sh.recentFalsePositives,
+          ),
+        };
+        emitTelemetry(true);
+      } else {
+        sh.pendingMic.push({ midi, ts: nowMs, matched: false });
+      }
+    },
+    [emitTelemetry, flushShadowWindow],
+  );
+
+  const resetShadowBenchmark = useCallback(() => {
+    shadowRef.current = {
+      tp: 0,
+      fp: 0,
+      fn: 0,
+      recentMissed: [],
+      recentFalsePositives: [],
+      pendingMidi: [],
+      pendingMic: [],
+    };
+    telemetryRef.current = {
+      ...telemetryRef.current,
+      shadowStats: { ...EMPTY_SHADOW_STATS },
+    };
+    emitTelemetry(true);
+  }, [emitTelemetry]);
+
   const persistCalibration = useCallback((next: AudioCalibrationSettings) => {
     AsyncStorage.setItem(STORAGE_KEY_AUDIO_CAL, JSON.stringify(next)).catch(() => {});
   }, []);
@@ -378,7 +574,7 @@ export function useAudioInput({
   }, [emitTelemetry]);
 
   const createDetector = useCallback((sr: number, useCalibratedEchoGuard = true) => {
-    const det = new PolyphonicPianoDetector({
+    const det = new AcousticPolyphonicEngine({
       sampleRate: sr,
       hopSize: useCalibratedEchoGuard ? LIVE_HOP_SIZE : 512,
       echoGuard: useCalibratedEchoGuard ? echoGuardRef.current : 'standard',
@@ -440,7 +636,7 @@ export function useAudioInput({
       telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
       emitTelemetry(true);
       if (detectorRef.current) {
-        const det = new PolyphonicPianoDetector({
+        const det = new AcousticPolyphonicEngine({
           sampleRate: detectorRef.current.sampleRate,
           hopSize: LIVE_HOP_SIZE,
           echoGuard: eg,
@@ -465,18 +661,21 @@ export function useAudioInput({
   }, [applyCalibration]);
 
   const syncCombinedActive = useCallback(() => {
-    const merged = new Set<number>([
-      ...dspMidisRef.current,
-      ...midiMidisRef.current,
-      ...manualMidisRef.current,
-    ]);
+    const pref = inputPrefRef.current;
+    const merged = new Set<number>([...manualMidisRef.current]);
+    if (pref === 'midi' || pref === 'dual') {
+      midiMidisRef.current.forEach((m) => merged.add(m));
+    }
+    if (pref === 'mic' || sourceModeRef.current === 'sim') {
+      dspMidisRef.current.forEach((m) => merged.add(m));
+    }
     const list = [...merged].sort((a, b) => a - b);
-    // Shallow-equality guard: NEVER allocate/re-render App + GrandStaffView if active notes didn't change!
     if (arraysEqual(prevActiveMidisRef.current, list)) {
       return;
     }
     prevActiveMidisRef.current = list;
     setActiveMidis(list);
+    setActiveConfidences({ ...confidenceByMidiRef.current });
     setLiveChord(identifyChord(list));
   }, []);
 
@@ -494,7 +693,6 @@ export function useAudioInput({
         workLen = keep;
       }
 
-      // Measure raw pre-gain peak & RMS for live Calibrator meters (strided by 2 on large chunks for speed)
       let peak = 0;
       let sumSq = 0;
       const stride = workLen > 2048 ? 2 : 1;
@@ -535,8 +733,12 @@ export function useAudioInput({
       const smoothedLoad =
         curTel.dspLoadPct === 0 ? instLoadPct : curTel.dspLoadPct * 0.8 + instLoadPct * 0.2;
 
+      const nowWall = Date.now();
+      if (inputPrefRef.current === 'dual') {
+        flushShadowWindow(nowWall);
+      }
+
       if (frames.length === 0) {
-        // Compute immediate boosted RMS estimate so meters still wiggle smoothly even on tiny chunks
         const estBoostedRms = Math.min(0.98, chunkRawRms * (applyMicGain ? inputGainRef.current : 1));
         const estBoostedDb = 20 * Math.log10(Math.max(estBoostedRms, 1e-6));
         telemetryRef.current = {
@@ -551,6 +753,9 @@ export function useAudioInput({
         return;
       }
 
+      const isDualShadow = applyMicGain && inputPrefRef.current === 'dual';
+      const routeMicToScore = !applyMicGain || inputPrefRef.current === 'mic';
+
       let hadEvent = false;
       for (let fi = 0; fi < frames.length; fi++) {
         const frame = frames[fi];
@@ -559,10 +764,19 @@ export function useAudioInput({
           hadEvent = true;
           if (ev.type === 'noteOn') {
             dspMidisRef.current.add(ev.midi);
-            onNoteOnRef.current(ev);
+            confidenceByMidiRef.current[ev.midi] = ev.confidence;
+            if (isDualShadow) {
+              recordShadowMicOn(ev.midi, nowWall);
+            }
+            if (routeMicToScore) {
+              onNoteOnRef.current(ev);
+            }
           } else {
             dspMidisRef.current.delete(ev.midi);
-            onNoteOffRef.current(ev);
+            delete confidenceByMidiRef.current[ev.midi];
+            if (routeMicToScore) {
+              onNoteOffRef.current(ev);
+            }
           }
         }
         onFrameRef.current?.(frame);
@@ -570,6 +784,7 @@ export function useAudioInput({
 
       const latest = frames[frames.length - 1];
       telemetryRef.current = {
+        ...curTel,
         rmsDb: latest.rmsDb,
         rawRmsDb: chunkRawRmsDb,
         rawPeak: peak,
@@ -577,30 +792,34 @@ export function useAudioInput({
         noiseFloorDb: latest.noiseFloorDb,
         estimatedA4Hz: latest.estimatedA4Hz,
         dspLoadPct: smoothedLoad,
+        peakConfidence: latest.debug.peakConfidence,
+        debugFrame: latest.debug,
       };
       emitTelemetry(hadEvent);
 
-      // Keep dspMidisRef synchronized with detector activeNotes, only triggering React state if changed
-      const activeNotes = latest.activeNotes;
-      let changed = activeNotes.length !== dspMidisRef.current.size;
-      if (!changed) {
-        for (let i = 0; i < activeNotes.length; i++) {
-          if (!dspMidisRef.current.has(activeNotes[i].midi)) {
-            changed = true;
-            break;
+      if (routeMicToScore) {
+        const activeNotes = latest.activeNotes;
+        let changed = activeNotes.length !== dspMidisRef.current.size;
+        if (!changed) {
+          for (let i = 0; i < activeNotes.length; i++) {
+            if (!dspMidisRef.current.has(activeNotes[i].midi)) {
+              changed = true;
+              break;
+            }
           }
         }
-      }
-      if (changed || hadEvent) {
-        const nextSet = new Set<number>();
-        for (let i = 0; i < activeNotes.length; i++) {
-          nextSet.add(activeNotes[i].midi);
+        if (changed || hadEvent) {
+          const nextSet = new Set<number>();
+          for (let i = 0; i < activeNotes.length; i++) {
+            nextSet.add(activeNotes[i].midi);
+            confidenceByMidiRef.current[activeNotes[i].midi] = activeNotes[i].confidence;
+          }
+          dspMidisRef.current = nextSet;
+          syncCombinedActive();
         }
-        dspMidisRef.current = nextSet;
-        syncCombinedActive();
       }
     },
-    [createDetector, emitTelemetry, syncCombinedActive],
+    [createDetector, emitTelemetry, flushShadowWindow, recordShadowMicOn, syncCombinedActive],
   );
 
   const stopSim = useCallback(() => {
@@ -614,7 +833,7 @@ export function useAudioInput({
     }
   }, []);
 
-  const stopAll = useCallback(async () => {
+  const stopMicStreamOnly = useCallback(async () => {
     stopSim();
     if (webCleanupRef.current) {
       webCleanupRef.current();
@@ -634,25 +853,36 @@ export function useAudioInput({
     }
     dspMidisRef.current.clear();
     detectorRef.current?.reset();
+  }, [stopSim]);
+
+  const stopAll = useCallback(async () => {
+    await stopMicStreamOnly();
     syncCombinedActive();
     const midiName = midiDeviceNameRef.current;
-    setSourceMode(midiName ? 'midi' : 'idle');
-    setMicStatus(midiName ? 'MIDI Ready' : 'Standby');
+    const pref = inputPrefRef.current;
+    if (midiName && pref === 'midi') {
+      setSourceMode('midi');
+      setMicStatus(`MIDI (${midiName})`);
+    } else {
+      setSourceMode('idle');
+      setMicStatus('Standby');
+    }
     telemetryRef.current = {
       ...telemetryRef.current,
       rmsDb: -72,
       rawRmsDb: -72,
       rawPeak: 0,
       dspLoadPct: 0,
+      peakConfidence: 0,
     };
     emitTelemetry(true);
-  }, [emitTelemetry, stopSim, syncCombinedActive]);
+  }, [emitTelemetry, stopMicStreamOnly, syncCombinedActive]);
 
   const startMic = useCallback(async () => {
     if (startInFlightRef.current) return;
     startInFlightRef.current = true;
     try {
-      await stopAll();
+      await stopMicStreamOnly();
       setMicError(null);
       telemetryRef.current = {
         ...telemetryRef.current,
@@ -662,6 +892,8 @@ export function useAudioInput({
         rawPeak: 0,
       };
       emitTelemetry(true);
+
+      const isDual = inputPrefRef.current === 'dual' && Boolean(midiDeviceNameRef.current);
 
       if (Platform.OS === 'web') {
         try {
@@ -712,8 +944,12 @@ export function useAudioInput({
             }
           };
 
-          setSourceMode('mic');
-          setMicStatus(`Web Mic (${realSr / 1000} kHz)`);
+          setSourceMode(isDual ? 'dual' : 'mic');
+          setMicStatus(
+            isDual
+              ? `Dual Calibrate (${realSr / 1000} kHz)`
+              : `Web Mic (${realSr / 1000} kHz)`,
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Unable to access microphone.';
           setMicError(msg);
@@ -722,7 +958,7 @@ export function useAudioInput({
         return;
       }
 
-      // Direct Native iPad / iOS / Android PCM stream via AudioStudioModule (zero useAudioRecorder 1Hz churn!)
+      // Direct Native iPad / iOS / Android PCM stream via AudioStudioModule
       try {
         const perm = await AudioStudioModule.requestPermissionsAsync();
         if (!perm.granted) {
@@ -736,7 +972,6 @@ export function useAudioInput({
         detectorRef.current = createDetector(targetSr, true);
         setSampleRate(targetSr);
 
-        // Attach AudioData listener BEFORE starting recording so not a single chunk is missed
         const emitter = new LegacyEventEmitter(AudioStudioModule);
         nativeSubRef.current = emitter.addListener<NativeAudioDataPayload>('AudioData', (payload) => {
           if (!payload || payload.deltaSize === 0) return;
@@ -760,10 +995,8 @@ export function useAudioInput({
           sampleRate: targetSr,
           channels: 1,
           encoding: 'pcm_16bit',
-          // Android uses zero-base64 JSI Float32Array; iOS uses fast zero-string Base64 PCM16
           streamFormat: Platform.OS === 'android' ? 'float32' : 'raw',
-          interval: Platform.OS === 'ios' ? 25 : 22,
-          // Display wake-lock is handled by expo-keep-awake (avoids iOS AudioStreamManager injecting .duckOthers!)
+          interval: Platform.OS === 'ios' ? 20 : 18,
           keepAwake: false,
           enableProcessing: false,
           output: {
@@ -772,8 +1005,8 @@ export function useAudioInput({
           ios: {
             audioSession: {
               category: 'PlayAndRecord',
-              // Measurement mode disables OS-level speech noise suppression / AGC so upper-register
-              // percussive piano transients (D5–C6) pass raw and unattenuated (paired with 4.0× clean software gain).
+              // Measurement mode disables OS speech noise suppression & AGC so raw percussive
+              // instrument transients pass cleanly (44.1 / 48 kHz read dynamically below).
               mode: 'Measurement',
               categoryOptions: ['DefaultToSpeaker', 'AllowBluetoothA2DP', 'MixWithOthers'],
             },
@@ -790,8 +1023,12 @@ export function useAudioInput({
           detectorRef.current = createDetector(resolvedSr, true);
         }
         setSampleRate(resolvedSr);
-        setSourceMode('mic');
-        setMicStatus(`Native Mic (${resolvedSr / 1000} kHz)`);
+        setSourceMode(isDual ? 'dual' : 'mic');
+        setMicStatus(
+          isDual
+            ? `Dual Calibrate (${resolvedSr / 1000} kHz)`
+            : `Native Mic (${resolvedSr / 1000} kHz)`,
+        );
       } catch (err) {
         if (nativeSubRef.current) {
           nativeSubRef.current.remove();
@@ -805,12 +1042,91 @@ export function useAudioInput({
     } finally {
       startInFlightRef.current = false;
     }
-  }, [createDetector, emitTelemetry, feedFloatPcm, stopAll]);
+  }, [createDetector, emitTelemetry, feedFloatPcm, stopMicStreamOnly]);
 
-  /**
-   * Streams realistic synthesized acoustic piano audio through PolyphonicPianoDetector
-   * in real time so any simulated room can be tested directly on the Grand Staff!
-   */
+  const setInputPreference = useCallback(
+    async (pref: InputPreference) => {
+      inputPrefRef.current = pref;
+      setInputPreferenceState(pref);
+
+      if (pref === 'midi') {
+        await stopMicStreamOnly();
+        setSourceMode('midi');
+        setMicStatus(`MIDI (${midiDeviceNameRef.current ?? 'Piano'})`);
+        syncCombinedActive();
+      } else if (pref === 'dual') {
+        resetShadowBenchmark();
+        await startMic();
+        setSourceMode('dual');
+        setMicStatus(`Dual Calibrate (${activeNativeSrRef.current / 1000} kHz)`);
+        syncCombinedActive();
+      } else {
+        // 'mic' — default real-world acoustic instrument mode!
+        if (sourceModeRef.current === 'midi' || sourceModeRef.current === 'idle') {
+          await startMic();
+        } else {
+          setSourceMode('mic');
+          setMicStatus(`Mic (${sampleRate / 1000} kHz)`);
+        }
+        syncCombinedActive();
+      }
+    },
+    [resetShadowBenchmark, sampleRate, startMic, stopMicStreamOnly, syncCombinedActive],
+  );
+
+  // Shared handler for incoming MIDI bytes (iOS CoreMIDI, Android MidiManager, Web MIDI)
+  const handleRawMidiBytes = useCallback(
+    (status: number, data1: number, data2: number, deviceName: string) => {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const nowWall = Date.now();
+      const parsedEvents = midiSustainRef.current.processMessage(status, data1, data2);
+      setSustainPedalDown(midiSustainRef.current.isSustainPedalDown());
+
+      if (deviceName && midiDeviceNameRef.current !== deviceName) {
+        setMidiDeviceName(deviceName);
+      }
+
+      const pref = inputPrefRef.current;
+      for (const pe of parsedEvents) {
+        if (pe.type === 'noteOn') {
+          midiMidisRef.current.add(pe.midi);
+          confidenceByMidiRef.current[pe.midi] = 1;
+          if (pref === 'dual') {
+            recordShadowMidiOn(pe.midi, nowWall);
+          }
+          // Only route MIDI to score when user chose MIDI or Dual Calibrate (Mic stays sovereign in 'mic'!)
+          if (pref === 'midi' || pref === 'dual') {
+            syncCombinedActive();
+            onNoteOnRef.current({
+              type: 'noteOn',
+              midi: pe.midi,
+              name: midiToName(pe.midi),
+              timeMs: nowMs,
+              velocity: pe.velocity,
+              confidence: 1,
+              centsOffset: 0,
+            });
+          }
+        } else {
+          midiMidisRef.current.delete(pe.midi);
+          if (pref === 'midi' || pref === 'dual') {
+            syncCombinedActive();
+            onNoteOffRef.current({
+              type: 'noteOff',
+              midi: pe.midi,
+              name: midiToName(pe.midi),
+              timeMs: nowMs,
+              velocity: 0,
+              confidence: 1,
+              centsOffset: 0,
+            });
+          }
+        }
+      }
+    },
+    [recordShadowMidiOn, syncCombinedActive],
+  );
+
   const startLiveSim = useCallback(
     (
       song: SheetSong,
@@ -861,7 +1177,7 @@ export function useAudioInput({
     [createDetector, feedFloatPcm, stopAll, stopSim, syncCombinedActive],
   );
 
-  // Automatic Web MIDI API listener (USB / Bluetooth MIDI digital pianos on desktop & compatible browsers)
+  // Automatic Web MIDI API listener (with CC 64 sustain + hot-plug; keeps Mic as default!)
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof navigator === 'undefined') return;
     const nav = navigator as Navigator & {
@@ -889,48 +1205,22 @@ export function useAudioInput({
             if (!firstName) firstName = input.name ?? 'MIDI Piano';
             input.onmidimessage = (msg) => {
               if (!msg.data || msg.data.length < 3) return;
-              const status = msg.data[0];
-              const data1 = msg.data[1];
-              const data2 = msg.data[2];
-              const cmd = status & 0xf0;
-              const nowMs = performance.now();
-              if (cmd === 0x90 && data2 > 0) {
-                if (sourceModeRef.current !== 'midi') {
-                  sourceModeRef.current = 'midi';
-                  setSourceMode('midi');
-                  setMicStatus(`MIDI (${input.name ?? 'Piano'})`);
-                }
-                midiMidisRef.current.add(data1);
-                syncCombinedActive();
-                onNoteOnRef.current({
-                  type: 'noteOn',
-                  midi: data1,
-                  name: midiToName(data1),
-                  timeMs: nowMs,
-                  velocity: data2 / 127,
-                  confidence: 1,
-                  centsOffset: 0,
-                });
-              } else if (cmd === 0x80 || (cmd === 0x90 && data2 === 0)) {
-                midiMidisRef.current.delete(data1);
-                syncCombinedActive();
-                onNoteOffRef.current({
-                  type: 'noteOff',
-                  midi: data1,
-                  name: midiToName(data1),
-                  timeMs: nowMs,
-                  velocity: 0,
-                  confidence: 1,
-                  centsOffset: 0,
-                });
-              }
+              handleRawMidiBytes(
+                msg.data[0],
+                msg.data[1],
+                msg.data[2],
+                input.name ?? 'MIDI Piano',
+              );
             };
           });
           setMidiDeviceName(firstName);
-          if (firstName && sourceModeRef.current === 'idle') {
-            sourceModeRef.current = 'midi';
-            setSourceMode('midi');
-            setMicStatus(`MIDI (${firstName})`);
+          if (!firstName && (inputPrefRef.current === 'midi' || inputPrefRef.current === 'dual')) {
+            midiSustainRef.current.reset();
+            midiMidisRef.current.clear();
+            setSustainPedalDown(false);
+            inputPrefRef.current = 'mic';
+            setInputPreferenceState('mic');
+            syncCombinedActive();
           }
         };
         bindInputs();
@@ -943,71 +1233,39 @@ export function useAudioInput({
     return () => {
       cancelled = true;
     };
-  }, [syncCombinedActive]);
+  }, [handleRawMidiBytes, syncCombinedActive]);
 
-  // Automatic Native CoreMIDI (iOS/iPadOS USB-C & BLE MIDI) + Android USB-MIDI (MidiManager)
+  // Automatic Native PianoMidi listener (iOS CoreMIDI USB-C/BLE + Android MidiManager)
   useEffect(() => {
-    if (Platform.OS === 'web' || !isNativeCoreMidiAvailable()) return;
+    if (Platform.OS === 'web' || !isNativePianoMidiAvailable()) return;
 
     let cancelled = false;
     const msgSub = addNativeMidiMessageListener((msg) => {
       if (cancelled) return;
-      const cmd = msg.status & 0xf0;
-      const note = msg.data1;
-      const vel = msg.data2;
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-
-      if (cmd === 0x90 && vel > 0) {
-        if (sourceModeRef.current !== 'midi') {
-          sourceModeRef.current = 'midi';
-          setSourceMode('midi');
-          setMicStatus(`MIDI (${msg.deviceName || 'Piano'})`);
-        }
-        setMidiDeviceName(msg.deviceName || 'USB MIDI Piano');
-        midiMidisRef.current.add(note);
-        syncCombinedActive();
-        onNoteOnRef.current({
-          type: 'noteOn',
-          midi: note,
-          name: midiToName(note),
-          timeMs: nowMs,
-          velocity: vel / 127,
-          confidence: 1,
-          centsOffset: 0,
-        });
-      } else if (cmd === 0x80 || (cmd === 0x90 && vel === 0)) {
-        midiMidisRef.current.delete(note);
-        syncCombinedActive();
-        onNoteOffRef.current({
-          type: 'noteOff',
-          midi: note,
-          name: midiToName(note),
-          timeMs: nowMs,
-          velocity: 0,
-          confidence: 1,
-          centsOffset: 0,
-        });
-      }
+      handleRawMidiBytes(msg.status, msg.data1, msg.data2, msg.deviceName || 'USB MIDI Piano');
     });
 
     const devSub = addNativeMidiDevicesListener(({ devices }) => {
       if (cancelled) return;
       const first = devices.length > 0 ? devices[0] : null;
       setMidiDeviceName(first);
-      if (first && sourceModeRef.current === 'idle') {
-        sourceModeRef.current = 'midi';
-        setSourceMode('midi');
-        setMicStatus(`MIDI (${first})`);
-      } else if (!first && sourceModeRef.current === 'midi') {
+      if (!first) {
+        midiSustainRef.current.reset();
         midiMidisRef.current.clear();
+        setSustainPedalDown(false);
+        if (inputPrefRef.current === 'midi' || inputPrefRef.current === 'dual') {
+          inputPrefRef.current = 'mic';
+          setInputPreferenceState('mic');
+          const nextMode: InputSourceMode = isNativeRecordingRef.current ? 'mic' : 'idle';
+          sourceModeRef.current = nextMode;
+          setSourceMode(nextMode);
+          setMicStatus(
+            isNativeRecordingRef.current
+              ? `Native Mic (${activeNativeSrRef.current / 1000} kHz)`
+              : 'MIDI Disconnected',
+          );
+        }
         syncCombinedActive();
-        sourceModeRef.current = isNativeRecordingRef.current ? 'mic' : 'idle';
-        setSourceMode(sourceModeRef.current);
-        setMicStatus(
-          isNativeRecordingRef.current
-            ? `Native Mic (${activeNativeSrRef.current / 1000} kHz)`
-            : 'MIDI Disconnected',
-        );
       }
     });
 
@@ -1015,11 +1273,6 @@ export function useAudioInput({
       if (cancelled) return;
       const first = devices.length > 0 ? devices[0] : null;
       setMidiDeviceName(first);
-      if (first && sourceModeRef.current === 'idle') {
-        sourceModeRef.current = 'midi';
-        setSourceMode('midi');
-        setMicStatus(`MIDI (${first})`);
-      }
     });
 
     return () => {
@@ -1028,7 +1281,7 @@ export function useAudioInput({
       devSub?.remove();
       stopNativeMidiListening();
     };
-  }, [syncCombinedActive]);
+  }, [handleRawMidiBytes, syncCombinedActive]);
 
   useEffect(() => {
     return () => {
@@ -1046,6 +1299,7 @@ export function useAudioInput({
   const injectManualNoteOn = useCallback(
     (midi: number) => {
       manualMidisRef.current.add(midi);
+      confidenceByMidiRef.current[midi] = 1;
       syncCombinedActive();
       webPianoSynth.playNote(midi, 0.78, 0.75);
       onNoteOnRef.current({
@@ -1081,18 +1335,23 @@ export function useAudioInput({
 
   return {
     sourceMode,
+    inputPreference,
     micStatus,
     micError,
     sampleRate,
     inputGain,
     echoGuard,
     activeMidis,
+    activeConfidences,
     liveChord,
     midiDeviceName,
+    sustainPedalDown,
     getTelemetry,
     subscribeTelemetry,
     startMic,
     stopAll,
+    setInputPreference,
+    resetShadowBenchmark,
     setInputGain,
     setEchoGuard,
     setExpectedMidis,

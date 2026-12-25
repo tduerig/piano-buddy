@@ -15,10 +15,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { webPianoSynth } from './audio/pianoSynth';
 import {
   AudioTelemetry,
+  InputPreference,
   TelemetryListener,
   useAudioInput,
   useAudioTelemetry,
 } from './audio/useAudioInput';
+import { AcousticDebugOverlay } from './components/AcousticDebugOverlay';
 import { AcousticLabModal } from './components/AcousticLabModal';
 import { CalibratorModal } from './components/CalibratorModal';
 import { CompactKeyboard } from './components/CompactKeyboard';
@@ -90,7 +92,7 @@ interface ActiveHitTracker {
 }
 
 const TEMPO_SCALES = [0.7, 0.85, 1.0, 1.15] as const;
-const WRONG_SUSTAIN_GRACE_MS = 100;
+const WRONG_SUSTAIN_GRACE_MS = 90;
 const COOCCURRING_GHOST_GRACE_MS = 120;
 
 function comboPillColors(combo: number, multiplier: number): {
@@ -118,11 +120,25 @@ const LiveSignalMeter: React.FC<{
   subscribeTelemetry: (listener: TelemetryListener) => () => void;
   compact: boolean;
 }> = React.memo(({ getTelemetry, subscribeTelemetry, compact }) => {
-  const { rmsDb } = useAudioTelemetry(getTelemetry, subscribeTelemetry, true);
+  const { rmsDb, peakConfidence } = useAudioTelemetry(getTelemetry, subscribeTelemetry, true);
   const signalPct = Math.max(0, Math.min(100, ((rmsDb + 65) / 55) * 100));
+  const confPct = Math.max(0, Math.min(100, Math.round(peakConfidence * 100)));
   return (
-    <View style={[styles.meterTrack, compact && styles.meterTrackCompact]}>
-      <View style={[styles.meterFill, { width: `${signalPct}%` }]} />
+    <View style={[styles.sparkMeterWrap, compact && styles.sparkMeterWrapCompact]}>
+      <View style={[styles.meterTrack, compact && styles.meterTrackCompact]}>
+        <View style={[styles.meterFill, { width: `${signalPct}%` }]} />
+      </View>
+      <View style={[styles.confTrack, compact && styles.meterTrackCompact]}>
+        <View
+          style={[
+            styles.confFill,
+            {
+              width: `${confPct}%`,
+              backgroundColor: confPct >= 65 ? '#34D399' : confPct >= 35 ? '#FBBF24' : '#38BDF8',
+            },
+          ]}
+        />
+      </View>
     </View>
   );
 });
@@ -182,8 +198,9 @@ export default function PianoBuddyApp() {
     }
   }, [hasMounted, isShortHeight]);
 
-  // --- Acoustic Lab, Summary Modal & Sheet Review Mode ---
+  // --- Acoustic Lab, Debug Overlay, Summary Modal & Sheet Review Mode ---
   const [isLabOpen, setIsLabOpen] = useState<boolean>(false);
+  const [showDebugOverlay, setShowDebugOverlay] = useState<boolean>(false);
   const [selectedEnvId, setSelectedEnvId] = useState<string>(ACOUSTIC_ENVIRONMENTS[1].id);
   const [sessionSummary, setSessionSummary] = useState<SessionSummary | null>(null);
   const [lastCompletedSummary, setLastCompletedSummary] = useState<SessionSummary | null>(null);
@@ -546,14 +563,29 @@ export default function PianoBuddyApp() {
         return;
       }
 
-      if (!isPlayingRef.current) return;
+      const nowMs = Date.now();
+      const CHORD_SLOP_MS = 200;
+
+      // In Wait Mode, if Mic/MIDI is live and the player strikes a note belonging to the current
+      // target beat (e.g. Beat 1 {C3, C4}), auto-engage Wait Mode so green keys NEVER freeze at 0/N!
+      if (!isPlayingRef.current) {
+        if (activeMode === 'wait') {
+          const curGroup = chordGroupsRef.current[waitGroupIdxRef.current];
+          if (curGroup && curGroup.notes.some((n) => n.midi === ev.midi)) {
+            isPlayingRef.current = true;
+            setIsPlaying(true);
+          } else {
+            return;
+          }
+        } else {
+          return;
+        }
+      }
 
       const bpm = effectiveBpmRef.current;
       const bpmMeasure = beatsPerMeasure(curSong);
-      const nowMs = Date.now();
-      const CHORD_SLOP_MS = 185;
 
-      // Track recent raw onsets for 185ms staggered-chord forgiveness in Practice: Both
+      // Track recent raw onsets for 200ms two-hand chord-slop subset matching
       recentChordOnsetsRef.current = [
         ...recentChordOnsetsRef.current.filter((o) => nowMs - o.ts <= CHORD_SLOP_MS),
         { midi: ev.midi, ts: nowMs },
@@ -1133,20 +1165,34 @@ export default function PianoBuddyApp() {
 
   const handleSelectMeasure = (measureIdx: number) => {
     const startBeat = measureIdx * beatsPerMeasure(song);
+    if (loopMeasureRange && loopMeasureRange[0] === loopMeasureRange[1] && measureIdx > loopMeasureRange[0]) {
+      setLoopMeasureRange([loopMeasureRange[0], measureIdx]);
+      resetPracticeState(song, loopMeasureRange[0] * beatsPerMeasure(song));
+      setCoachBanner(`A–B Loop set: Measures ${loopMeasureRange[0] + 1}–${measureIdx + 1}.`);
+      return;
+    }
     resetPracticeState(song, startBeat);
-    setCoachBanner(`Jumped to Measure ${measureIdx + 1}. Tap Loop Bar to drill it.`);
+    setCoachBanner(`Jumped to Measure ${measureIdx + 1}. Tap A–B Loop to drill it.`);
   };
 
   const handleToggleLoopCurrentBar = () => {
-    if (loopMeasureRange) {
-      setLoopMeasureRange(null);
-      setCoachBanner('Measure loop cleared — playing full piece.');
+    const totalMeasures = Math.max(1, Math.ceil(totalBeats / beatsPerMeasure(song)));
+    const bar = Math.max(0, Math.min(totalMeasures - 1, Math.floor(currentBeat / beatsPerMeasure(song))));
+    if (!loopMeasureRange) {
+      setLoopMeasureRange([bar, bar]);
+      resetPracticeState(song, bar * beatsPerMeasure(song));
+      setCoachBanner(`A–B Loop: Bar ${bar + 1} (tap another bar or A–B Loop again to extend range).`);
       return;
     }
-    const bar = Math.floor(currentBeat / beatsPerMeasure(song));
-    setLoopMeasureRange([bar, bar]);
-    resetPracticeState(song, bar * beatsPerMeasure(song));
-    setCoachBanner(`Looping Measure ${bar + 1} — nail it cleanly!`);
+    if (loopMeasureRange[0] === loopMeasureRange[1] && loopMeasureRange[0] + 1 < totalMeasures) {
+      const endBar = Math.min(totalMeasures - 1, loopMeasureRange[0] + 1);
+      setLoopMeasureRange([loopMeasureRange[0], endBar]);
+      resetPracticeState(song, loopMeasureRange[0] * beatsPerMeasure(song));
+      setCoachBanner(`A–B Loop: Measures ${loopMeasureRange[0] + 1}–${endBar + 1}.`);
+      return;
+    }
+    setLoopMeasureRange(null);
+    setCoachBanner('A–B Measure loop cleared — playing full piece.');
   };
 
   const handleStartLiveSim = (env: AcousticEnvironmentPreset) => {
@@ -1295,8 +1341,8 @@ export default function PianoBuddyApp() {
     : isPhoneCompact
       ? 66
       : mode === 'freeplay'
-        ? 128
-        : 116;
+        ? 136
+        : 124;
   const handleChangeSystem = useCallback((nextSys: number) => setManualSystemIndex(nextSys), []);
 
   return (
@@ -1381,7 +1427,7 @@ export default function PianoBuddyApp() {
           })}
         </View>
 
-        {/* Transport & Mic Controls */}
+        {/* Transport & Mic / MIDI Controls */}
         <View style={[styles.transportCluster, isPhoneCompact && styles.transportClusterCompact]}>
           <Pressable
             onPress={handleTogglePlay}
@@ -1393,7 +1439,7 @@ export default function PianoBuddyApp() {
           >
             <Text style={[styles.playBtnText, isPhoneCompact && styles.playBtnTextCompact]}>
               {mode === 'freeplay'
-                ? audio.sourceMode === 'mic'
+                ? audio.sourceMode === 'mic' || audio.sourceMode === 'dual'
                   ? '■ Stop'
                   : '● Listen'
                 : isPlaying
@@ -1427,42 +1473,83 @@ export default function PianoBuddyApp() {
             </Pressable>
           )}
 
-          {/* Input Source Badge: 🎹 MIDI auto-fast-path vs 🎤 Mic */}
-          <Pressable
-            onPress={() => (audio.sourceMode === 'mic' ? audio.stopAll() : audio.startMic())}
-            style={[
-              styles.micBtn,
-              isPhoneCompact && styles.micBtnCompact,
-              audio.sourceMode === 'mic' && styles.micBtnLive,
-              audio.sourceMode === 'midi' && styles.micBtnMidi,
-              audio.sourceMode === 'sim' && styles.micBtnSim,
-            ]}
-          >
-            <View
+          {/* 3-Way Input Selector when USB/BLE MIDI is detected, else single 🎤 Mic toggle pill */}
+          {audio.midiDeviceName ? (
+            <View style={styles.inputModeGroup}>
+              {(
+                [
+                  ['mic', '🎤 Mic'],
+                  ['midi', '🎹 MIDI'],
+                  ['dual', isPhoneCompact ? '🔬' : '🔬 Dual'],
+                ] as Array<[InputPreference, string]>
+              ).map(([pref, label]) => {
+                const active = audio.inputPreference === pref;
+                return (
+                  <Pressable
+                    key={pref}
+                    onPress={() => {
+                      audio.setInputPreference(pref).catch(() => {});
+                      if (pref === 'dual') {
+                        setShowDebugOverlay(true);
+                      }
+                    }}
+                    style={[
+                      styles.inputModeBtn,
+                      active && (pref === 'dual' ? styles.inputModeBtnDual : styles.inputModeBtnActive),
+                    ]}
+                  >
+                    <Text style={[styles.inputModeText, active && styles.inputModeTextActive]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : (
+            <Pressable
+              onPress={() => (audio.sourceMode === 'mic' ? audio.stopAll() : audio.startMic())}
               style={[
-                styles.micDot,
-                audio.sourceMode === 'mic' && styles.micDotLive,
-                audio.sourceMode === 'midi' && styles.micDotMidi,
-                audio.sourceMode === 'sim' && styles.micDotSim,
+                styles.micBtn,
+                isPhoneCompact && styles.micBtnCompact,
+                audio.sourceMode === 'mic' && styles.micBtnLive,
+                audio.sourceMode === 'dual' && styles.micBtnDual,
+                audio.sourceMode === 'sim' && styles.micBtnSim,
               ]}
-            />
-            <Text style={[styles.micBtnText, isPhoneCompact && styles.micBtnTextCompact]}>
-              {audio.sourceMode === 'midi'
-                ? '🎹 MIDI'
-                : audio.sourceMode === 'mic'
+            >
+              <View
+                style={[
+                  styles.micDot,
+                  audio.sourceMode === 'mic' && styles.micDotLive,
+                  audio.sourceMode === 'dual' && styles.micDotDual,
+                  audio.sourceMode === 'sim' && styles.micDotSim,
+                ]}
+              />
+              <Text style={[styles.micBtnText, isPhoneCompact && styles.micBtnTextCompact]}>
+                {audio.sourceMode === 'mic'
                   ? isPhoneCompact
-                    ? '🎤 Live'
-                    : '🎤 Mic'
+                    ? '🎤 ON'
+                    : '🎤 Mic ON'
                   : audio.sourceMode === 'sim'
                     ? isPhoneCompact
                       ? 'Sim'
                       : 'Sim Live'
-                    : audio.midiDeviceName
-                      ? '🎹 MIDI'
-                      : isPhoneCompact
-                        ? '🎤'
-                        : '🎤 Mic Off'}
-            </Text>
+                    : isPhoneCompact
+                      ? '🎤'
+                      : '🎤 Mic Off'}
+              </Text>
+            </Pressable>
+          )}
+
+          {/* Compact Live Input Level + Pitch Confidence Spark-Meter right next to Input Pill */}
+          <Pressable
+            onPress={() => setShowDebugOverlay((v) => !v)}
+            accessibilityLabel="Toggle Acoustic Debug Overlay"
+          >
+            <LiveSignalMeter
+              getTelemetry={audio.getTelemetry}
+              subscribeTelemetry={audio.subscribeTelemetry}
+              compact={isPhoneCompact}
+            />
           </Pressable>
 
           {/* Quick Mic & Note Calibrator + Sim Lab stay in topBar on tablets; move to bottom chip bar on phones */}
@@ -1662,6 +1749,18 @@ export default function PianoBuddyApp() {
         )}
       </View>
 
+      {/* EXPANDABLE ACOUSTIC DSP DEBUG OVERLAY (f0 candidates, SNR, suppressed harmonics & Dual F1) */}
+      <AcousticDebugOverlay
+        visible={showDebugOverlay}
+        sourceMode={audio.sourceMode}
+        sampleRate={audio.sampleRate}
+        midiDeviceName={audio.midiDeviceName}
+        getTelemetry={audio.getTelemetry}
+        subscribeTelemetry={audio.subscribeTelemetry}
+        onResetShadow={audio.resetShadowBenchmark}
+        onClose={() => setShowDebugOverlay(false)}
+      />
+
       {/* SLIM HORIZONTAL SCROLLABLE CHIP BAR + OPTIONAL KEYBOARD STRIP */}
       <View style={[styles.bottomDock, isPhoneCompact && styles.bottomDockCompact]}>
         <ScrollView
@@ -1724,7 +1823,11 @@ export default function PianoBuddyApp() {
                   loopMeasureRange !== null && styles.toggleTextWarn,
                 ]}
               >
-                {loopMeasureRange ? `Loop Bar ${loopMeasureRange[0] + 1}` : 'Loop Bar'}
+                {loopMeasureRange
+                  ? loopMeasureRange[0] === loopMeasureRange[1]
+                    ? `A–B Loop M${loopMeasureRange[0] + 1}`
+                    : `A–B Loop M${loopMeasureRange[0] + 1}–${loopMeasureRange[1] + 1}`
+                  : 'A–B Loop'}
               </Text>
             </Pressable>
           )}
@@ -1769,6 +1872,25 @@ export default function PianoBuddyApp() {
               ]}
             >
               Keys
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => setShowDebugOverlay((v) => !v)}
+            style={[
+              styles.toggleChip,
+              isPhoneCompact && styles.toggleChipCompact,
+              showDebugOverlay && styles.toggleChipActive,
+            ]}
+          >
+            <Text
+              style={[
+                styles.toggleText,
+                isPhoneCompact && styles.toggleTextCompact,
+                showDebugOverlay && styles.toggleTextActive,
+              ]}
+            >
+              🔬 Debug
             </Text>
           </Pressable>
 
@@ -1844,6 +1966,7 @@ export default function PianoBuddyApp() {
         {showKeyboard && (
           <CompactKeyboard
             activeMidis={activeMidiSet}
+            activeConfidences={audio.activeConfidences}
             targetMidis={targetMidis}
             wrongMidi={wrongHeardMidi}
             onPressKey={audio.injectManualNoteOn}
@@ -2129,6 +2252,10 @@ const styles = StyleSheet.create({
     backgroundColor: '#1E1B4B',
     borderColor: '#A855F7',
   },
+  micBtnDual: {
+    backgroundColor: '#312E81',
+    borderColor: '#6366F1',
+  },
   micBtnSim: {
     backgroundColor: '#312E81',
     borderColor: '#818CF8',
@@ -2145,6 +2272,9 @@ const styles = StyleSheet.create({
   micDotMidi: {
     backgroundColor: '#C084FC',
   },
+  micDotDual: {
+    backgroundColor: '#818CF8',
+  },
   micDotSim: {
     backgroundColor: '#A5B4FC',
   },
@@ -2155,6 +2285,55 @@ const styles = StyleSheet.create({
   },
   micBtnTextCompact: {
     fontSize: 11,
+  },
+  inputModeGroup: {
+    flexDirection: 'row',
+    backgroundColor: '#151C2C',
+    borderRadius: 10,
+    padding: 2,
+    borderWidth: 1,
+    borderColor: '#334155',
+    gap: 2,
+  },
+  inputModeBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 7,
+  },
+  inputModeBtnActive: {
+    backgroundColor: '#065F46',
+  },
+  inputModeBtnDual: {
+    backgroundColor: '#4338CA',
+  },
+  inputModeText: {
+    color: '#94A3B8',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  inputModeTextActive: {
+    color: '#F8FAFC',
+  },
+  sparkMeterWrap: {
+    gap: 3,
+    justifyContent: 'center',
+    paddingVertical: 2,
+  },
+  sparkMeterWrapCompact: {
+    gap: 2,
+  },
+  confTrack: {
+    width: 34,
+    height: 4,
+    borderRadius: 3,
+    backgroundColor: '#0F172A',
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#1E293B',
+  },
+  confFill: {
+    height: '100%',
+    borderRadius: 2,
   },
   calBtn: {
     backgroundColor: '#0F2A2E',

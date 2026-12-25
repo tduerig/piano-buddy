@@ -1,0 +1,22 @@
+export { AcousticPolyphonicEngine } from './harmonicOnsetEstimator';
+export {
+  CQT_BASE_MIDI,
+  CQT_BINS_PER_OCTAVE,
+  CQT_BINS_PER_SEMITONE,
+  CQT_NUM_BINS,
+  CQT_TOP_MIDI,
+  LogFreqCqtAnalyzer,
+} from './logFreqCqt';
+export type { CqtAnalysisResult } from './logFreqCqt';
+export type {
+  AcousticDebugCandidate,
+  AcousticDebugFrame,
+  ActiveDetectedNote,
+  CqtFrameSnapshot,
+  CqtHarmonicConfig,
+  CqtVoiceNoteEvent,
+  DetectedVoiceEvent,
+  DspFrameSnapshot,
+  EchoGuardLevel,
+  MidiNoteEvent,
+} from './types';

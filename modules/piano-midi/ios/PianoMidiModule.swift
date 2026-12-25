@@ -2,7 +2,7 @@ import CoreMIDI
 import ExpoModulesCore
 import Foundation
 
-public final class ExpoCoreMidiModule: Module {
+public final class PianoMidiModule: Module {
   private let stateLock = NSLock()
   private var midiClient: MIDIClientRef = 0
   private var inputPort: MIDIPortRef = 0
@@ -10,7 +10,7 @@ public final class ExpoCoreMidiModule: Module {
   private var isListening = false
 
   public func definition() -> ModuleDefinition {
-    Name("ExpoCoreMidi")
+    Name("PianoMidi")
 
     Events("onMidiMessage", "onDevicesChanged")
 
@@ -159,6 +159,23 @@ public final class ExpoCoreMidiModule: Module {
     return Array(names).sorted()
   }
 
+  private func emitChannelVoice(status: Int, data1: Int, data2: Int, deviceName: String) {
+    let cmd = status & 0xF0
+    // Emit Note-On (0x90), Note-Off (0x80), and CC 64 Sustain Pedal (0xB0, data1 == 64)
+    let isNote = cmd == 0x90 || cmd == 0x80
+    let isSustainCc = cmd == 0xB0 && data1 == 64
+    guard isNote || isSustainCc else { return }
+
+    DispatchQueue.main.async { [weak self] in
+      self?.sendEvent("onMidiMessage", [
+        "status": status,
+        "data1": data1,
+        "data2": data2,
+        "deviceName": deviceName
+      ])
+    }
+  }
+
   private func handleEventList(
     _ eventListPtr: UnsafePointer<MIDIEventList>,
     srcConnRefCon: UnsafeMutableRawPointer?
@@ -180,38 +197,24 @@ public final class ExpoCoreMidiModule: Module {
           // UMP Message Type 0x2 = MIDI 1.0 Channel Voice (32-bit, 1 word)
           if msgType == 0x2 {
             let status = Int((word >> 16) & 0xFF)
-            let cmd = status & 0xF0
-            if cmd == 0x90 || cmd == 0x80 {
-              let data1 = Int((word >> 8) & 0xFF)
-              let data2 = Int(word & 0xFF)
-              DispatchQueue.main.async { [weak self] in
-                self?.sendEvent("onMidiMessage", [
-                  "status": status,
-                  "data1": data1,
-                  "data2": data2,
-                  "deviceName": deviceName
-                ])
-              }
-            }
+            let data1 = Int((word >> 8) & 0xFF)
+            let data2 = Int(word & 0xFF)
+            emitChannelVoice(status: status, data1: data1, data2: data2, deviceName: deviceName)
             idx += 1
           } else if msgType == 0x4 && idx + 1 < wordCount {
             // UMP Message Type 0x4 = MIDI 2.0 Channel Voice (64-bit, 2 words)
             let word2 = rawBuf.load(fromByteOffset: (idx + 1) * 4, as: UInt32.self)
             let status = Int((word >> 16) & 0xFF)
             let cmd = status & 0xF0
-            if cmd == 0x90 || cmd == 0x80 {
-              let data1 = Int((word >> 8) & 0xFF)
+            let data1 = Int((word >> 8) & 0xFF)
+            let data2: Int
+            if cmd == 0xB0 {
+              data2 = Int((word2 >> 25) & 0x7F)
+            } else {
               let vel16 = Int((word2 >> 16) & 0xFFFF)
-              let data2 = vel16 > 0 ? max(1, vel16 >> 9) : 0
-              DispatchQueue.main.async { [weak self] in
-                self?.sendEvent("onMidiMessage", [
-                  "status": status,
-                  "data1": data1,
-                  "data2": data2,
-                  "deviceName": deviceName
-                ])
-              }
+              data2 = vel16 > 0 ? max(1, vel16 >> 9) : 0
             }
+            emitChannelVoice(status: status, data1: data1, data2: data2, deviceName: deviceName)
             idx += 2
           } else if msgType == 0x3 {
             idx += 2

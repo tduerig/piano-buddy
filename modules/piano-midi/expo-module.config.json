@@ -1,0 +1,9 @@
+{
+  "platforms": ["ios", "android"],
+  "ios": {
+    "modules": ["PianoMidiModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.pianomidi.PianoMidiModule"]
+  }
+}

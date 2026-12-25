@@ -1,4 +1,4 @@
-package expo.modules.coremidi
+package expo.modules.pianomidi
 
 import android.content.Context
 import android.media.midi.MidiDevice
@@ -12,7 +12,7 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.util.concurrent.ConcurrentHashMap
 
-class ExpoCoreMidiModule : Module() {
+class PianoMidiModule : Module() {
   private val mainHandler = Handler(Looper.getMainLooper())
   private val openDevices = ConcurrentHashMap<Int, MidiDevice>()
   private val openPorts = ConcurrentHashMap<Int, List<MidiOutputPort>>()
@@ -22,7 +22,7 @@ class ExpoCoreMidiModule : Module() {
   private var isListening = false
 
   override fun definition() = ModuleDefinition {
-    Name("ExpoCoreMidi")
+    Name("PianoMidi")
 
     Events("onMidiMessage", "onDevicesChanged")
 
@@ -156,36 +156,34 @@ class ExpoCoreMidiModule : Module() {
       while (i < end) {
         val raw = msg[i].toInt() and 0xFF
         if (raw >= 0xF8) {
-          // Real-time 1-byte message (clock, active sensing) — skip without clearing running status
           i++
           continue
         }
         val status: Int
         if (raw >= 0x80) {
           status = raw
-          if (status < 0xF0) {
-            runningStatus = status
-          } else {
-            runningStatus = 0
-          }
+          runningStatus = if (status < 0xF0) status else 0
           i++
         } else {
           status = runningStatus
         }
 
         val cmd = status and 0xF0
-        if (cmd == 0x90 || cmd == 0x80) {
+        if (cmd == 0x90 || cmd == 0x80 || cmd == 0xB0) {
           if (i + 1 >= end) break
           val data1 = msg[i].toInt() and 0x7F
           val data2 = msg[i + 1].toInt() and 0x7F
           i += 2
-          sendEvent("onMidiMessage", mapOf(
-            "status" to status,
-            "data1" to data1,
-            "data2" to data2,
-            "deviceName" to deviceName
-          ))
-        } else if (cmd == 0xA0 || cmd == 0xB0 || cmd == 0xE0) {
+          // Forward Note-On, Note-Off, and CC 64 Sustain Pedal
+          if (cmd == 0x90 || cmd == 0x80 || data1 == 64) {
+            sendEvent("onMidiMessage", mapOf(
+              "status" to status,
+              "data1" to data1,
+              "data2" to data2,
+              "deviceName" to deviceName
+            ))
+          }
+        } else if (cmd == 0xA0 || cmd == 0xE0) {
           i += 2
         } else if (cmd == 0xC0 || cmd == 0xD0) {
           i += 1

@@ -6,6 +6,7 @@ export interface CompactKeyboardProps {
   startMidi?: number; // default 41 (F2)
   endMidi?: number; // default 84 (C6)
   activeMidis: Set<number>;
+  activeConfidences?: Record<number, number>;
   targetMidis: Set<number>;
   wrongMidi: number | null;
   onPressKey: (midi: number) => void;
@@ -17,6 +18,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
   startMidi = 41, // F2
   endMidi = 84, // C6
   activeMidis,
+  activeConfidences,
   targetMidis,
   wrongMidi,
   onPressKey,
@@ -57,12 +59,13 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
           const isTarget = targetMidis.has(k.midi);
           const isWrong = wrongMidi === k.midi;
           const isMiddleC = k.midi === 60;
+          const conf = Math.max(0.45, Math.min(1, activeConfidences?.[k.midi] ?? 0.92));
           const showLabel = isActive || isWrong || isTarget || isMiddleC || k.name.startsWith('C');
 
           let bg = '#F8FAFC';
           if (isWrong) bg = '#FDA4AF';
-          else if (isActive && isTarget) bg = '#34D399';
-          else if (isActive) bg = '#38BDF8';
+          else if (isActive && isTarget) bg = conf >= 0.72 ? '#34D399' : '#6EE7B7';
+          else if (isActive) bg = conf >= 0.72 ? '#38BDF8' : '#7DD3FC';
           else if (isTarget) bg = '#BFDBFE';
 
           return (
@@ -97,13 +100,14 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
         const isActive = activeMidis.has(k.midi);
         const isTarget = targetMidis.has(k.midi);
         const isWrong = wrongMidi === k.midi;
+        const conf = Math.max(0.45, Math.min(1, activeConfidences?.[k.midi] ?? 0.92));
         const showBlackLabel = isActive || isWrong || isTarget;
         const prettyBlackName = k.name.replace('#', '♯');
 
         let bg = '#1E293B';
         if (isWrong) bg = '#E11D48';
-        else if (isActive && isTarget) bg = '#059669';
-        else if (isActive) bg = '#0284C7';
+        else if (isActive && isTarget) bg = conf >= 0.72 ? '#059669' : '#10B981';
+        else if (isActive) bg = conf >= 0.72 ? '#0284C7' : '#0EA5E9';
         else if (isTarget) bg = '#2563EB';
 
         const leftPct = k.whiteIndexBefore * whitePct - whitePct * 0.32;

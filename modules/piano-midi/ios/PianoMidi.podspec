@@ -1,8 +1,8 @@
 Pod::Spec.new do |s|
-  s.name           = 'ExpoCoreMidi'
+  s.name           = 'PianoMidi'
   s.version        = '1.0.0'
   s.summary        = 'Plug-and-play CoreMIDI USB-C and Bluetooth LE MIDI input for Piano Remora'
-  s.description    = 'Listens to class-compliant USB-MIDI and BLE-MIDI digital pianos via Apple CoreMIDI.'
+  s.description    = 'Listens to class-compliant USB-MIDI and BLE-MIDI digital pianos via Apple CoreMIDI, including Note-On/Off and CC 64 sustain pedal.'
   s.license        = 'MIT'
   s.author         = 'Busy Beaver Development'
   s.homepage       = 'https://github.com/tduerig/piano-buddy'
