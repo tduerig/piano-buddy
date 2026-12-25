@@ -20,7 +20,7 @@ export interface SheetSong {
   id: string;
   title: string;
   composer: string;
-  difficulty: 'Beginner' | 'Intermediate' | 'Chords' | 'Classical';
+  difficulty: 'Beginner' | 'Intermediate' | 'Chords' | 'Classical' | 'My Book';
   bpm: number;
   timeSignature: [number, number]; // e.g. [4, 4] or [3, 4]
   /** Key signature accidentals: positive = sharps (1=G, 2=D), negative = flats (-1=F, -2=Bb) */
@@ -30,6 +30,10 @@ export interface SheetSong {
   measuresPerSystem: number;
   description: string;
   notes: SheetNote[];
+  /** True for user-recorded Free Play Music Book compositions */
+  isCustom?: boolean;
+  /** Epoch timestamp (ms) when saved to My Music Book */
+  createdAt?: number;
 }
 
 export function songTotalBeats(song: SheetSong): number {

@@ -24,6 +24,7 @@ export interface SongPickerModalProps {
   bestBySong: Record<string, SongBestStats>;
   totalXp?: number;
   onSelectSong: (song: SheetSong) => void;
+  onDeleteSong?: (songId: string) => void;
   onClose: () => void;
 }
 
@@ -31,6 +32,7 @@ type DifficultyFilter = 'All' | SheetSong['difficulty'];
 
 const DIFFICULTY_FILTERS: DifficultyFilter[] = [
   'All',
+  'My Book',
   'Beginner',
   'Intermediate',
   'Chords',
@@ -41,6 +43,7 @@ const DIFFICULTY_STYLE: Record<
   SheetSong['difficulty'],
   { bg: string; border: string; text: string }
 > = {
+  'My Book': { bg: '#1E1B4B', border: '#818CF8', text: '#C7D2FE' },
   Beginner: { bg: '#064E3B', border: '#10B981', text: '#6EE7B7' },
   Intermediate: { bg: '#0C4A6E', border: '#38BDF8', text: '#7DD3FC' },
   Chords: { bg: '#3B0764', border: '#C084FC', text: '#E9D5FF' },
@@ -67,6 +70,7 @@ export const SongPickerModal: React.FC<SongPickerModalProps> = ({
   bestBySong,
   totalXp,
   onSelectSong,
+  onDeleteSong,
   onClose,
 }) => {
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -130,7 +134,7 @@ export const SongPickerModal: React.FC<SongPickerModalProps> = ({
                   style={[styles.filterChip, active && styles.filterChipActive]}
                 >
                   <Text style={[styles.filterText, active && styles.filterTextActive]}>
-                    {cat} ({count})
+                    {cat === 'My Book' ? `📖 ${cat} (${count})` : `${cat} (${count})`}
                   </Text>
                 </Pressable>
               );
@@ -169,7 +173,7 @@ export const SongPickerModal: React.FC<SongPickerModalProps> = ({
                     pressed && styles.songCardPressed,
                   ]}
                 >
-                  {/* Top Row: Difficulty + Best Grade/Score */}
+                  {/* Top Row: Difficulty + Best Grade/Score or Delete for custom Book songs */}
                   <View style={styles.cardTopRow}>
                     <View style={styles.leftBadges}>
                       <View
@@ -179,7 +183,7 @@ export const SongPickerModal: React.FC<SongPickerModalProps> = ({
                         ]}
                       >
                         <Text style={[styles.diffText, { color: diffPal.text }]}>
-                          {s.difficulty}
+                          {s.difficulty === 'My Book' ? '📖 My Book' : s.difficulty}
                         </Text>
                       </View>
                       {active && (
@@ -189,32 +193,46 @@ export const SongPickerModal: React.FC<SongPickerModalProps> = ({
                       )}
                     </View>
 
-                    {best && (best.bestGrade || best.bestAccuracy !== undefined || best.bestScore !== undefined) && (
-                      <View style={styles.bestGroup}>
-                        {gradePal && best.bestGrade && (
-                          <View
-                            style={[
-                              styles.gradePill,
-                              { backgroundColor: gradePal.bg, borderColor: gradePal.border },
-                            ]}
-                          >
-                            <Text style={[styles.gradePillText, { color: gradePal.text }]}>
-                              {best.bestGrade}
-                            </Text>
+                    <View style={styles.bestGroup}>
+                      {best && (best.bestGrade || best.bestAccuracy !== undefined || best.bestScore !== undefined) && (
+                        <>
+                          {gradePal && best.bestGrade && (
+                            <View
+                              style={[
+                                styles.gradePill,
+                                { backgroundColor: gradePal.bg, borderColor: gradePal.border },
+                              ]}
+                            >
+                              <Text style={[styles.gradePillText, { color: gradePal.text }]}>
+                                {best.bestGrade}
+                              </Text>
+                            </View>
+                          )}
+                          <View style={styles.bestStatsCol}>
+                            {best.bestAccuracy !== undefined && (
+                              <Text style={styles.bestAccText}>★ {best.bestAccuracy}%</Text>
+                            )}
+                            {best.bestScore !== undefined && best.bestScore > 0 && (
+                              <Text style={styles.bestScoreText}>
+                                {best.bestScore.toLocaleString()} pts
+                              </Text>
+                            )}
                           </View>
-                        )}
-                        <View style={styles.bestStatsCol}>
-                          {best.bestAccuracy !== undefined && (
-                            <Text style={styles.bestAccText}>★ {best.bestAccuracy}%</Text>
-                          )}
-                          {best.bestScore !== undefined && best.bestScore > 0 && (
-                            <Text style={styles.bestScoreText}>
-                              {best.bestScore.toLocaleString()} pts
-                            </Text>
-                          )}
-                        </View>
-                      </View>
-                    )}
+                        </>
+                      )}
+                      {s.isCustom && onDeleteSong && (
+                        <Pressable
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            onDeleteSong(s.id);
+                          }}
+                          style={styles.deleteBtn}
+                          accessibilityLabel={`Delete ${s.title}`}
+                        >
+                          <Text style={styles.deleteBtnText}>🗑</Text>
+                        </Pressable>
+                      )}
+                    </View>
                   </View>
 
                   {/* Song Title & Composer */}
@@ -536,5 +554,18 @@ const styles = StyleSheet.create({
   songDescCompact: {
     fontSize: 11,
     marginTop: 5,
+  },
+  deleteBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 7,
+    backgroundColor: '#3B0F1A',
+    borderWidth: 1,
+    borderColor: '#9F1239',
+  },
+  deleteBtnText: {
+    color: '#FDA4AF',
+    fontSize: 11,
+    fontWeight: '800',
   },
 });

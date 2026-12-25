@@ -1,0 +1,9 @@
+{
+  "platforms": ["ios", "android"],
+  "ios": {
+    "modules": ["PianoSynthModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.pianosynth.PianoSynthModule"]
+  }
+}

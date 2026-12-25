@@ -326,9 +326,9 @@ export class AcousticPolyphonicEngine {
     const maxCents = isActive ? 38 : 32;
     if (Math.abs(centsOffset) > maxCents) return null;
 
-    // 2. Check 1f0 SNR over local 1-octave median floor (Weak-1f0 accepted >= +6 dB, Subharmonic C2 rejected < +5 dB!)
+    // 2. Check 1f0 SNR over local 1-octave median floor (Weak-1f0 accepted >= +6.8 dB, Subharmonic C2 rejected < +5 dB!)
     const f0SnrDb = cqt.snrDb[bestPeakBin];
-    const minSnrDb = isActive ? 4.8 : 6.0;
+    const minSnrDb = isActive ? 5.0 : 6.8;
     if (f0SnrDb < minSnrDb) return null;
 
     const f0Energy = Math.max(res[bestPeakBin], res[c0] * 0.85);
@@ -544,7 +544,7 @@ export class AcousticPolyphonicEngine {
     // Dynamic salience floor scales with room noise & echoGuard
     const noiseFactor = Math.max(0, Math.min(1, (cqt.noiseFloorDb + 58) / 28));
     const baseMinSalience =
-      (this.echoGuard === 'strong' ? 0.0085 : 0.0062) * (1 + noiseFactor * 1.15);
+      (this.echoGuard === 'strong' ? 0.0095 : 0.0072) * (1 + noiseFactor * 1.15);
 
     this.pickedMask.fill(0);
     const picked: RawCandidate[] = [];
@@ -860,9 +860,9 @@ export class AcousticPolyphonicEngine {
           // Guard against weak echo rebound shortly after noteOff
           const sinceOff = timeMs - tr.lastNoteOffMs;
           const isEchoRebound =
-            sinceOff < (this.echoGuard === 'strong' ? 520 : 340) &&
-            cand.salience < tr.peakEnergy * (this.echoGuard === 'strong' ? 0.58 : 0.44) &&
-            cand.fluxDb < 4.0;
+            sinceOff < (this.echoGuard === 'strong' ? 560 : 400) &&
+            cand.salience < tr.peakEnergy * (this.echoGuard === 'strong' ? 0.62 : 0.48) &&
+            cand.fluxDb < 4.2;
 
           if (!isEchoRebound && (fastUpperLatch || fastCrispStrike || tr.presentFrames >= reqConfirmFrames)) {
             tr.active = true;

@@ -1,9 +1,17 @@
 import { Platform } from 'react-native';
 import { midiToFreq } from '../dsp/musicTheory';
+import {
+  playNativeMetronomeClick,
+  playNativePianoNote,
+  stopAllNativePianoNotes,
+  stopNativePianoNote,
+} from '../../modules/piano-synth';
 
 /**
- * Lightweight acoustic-ish Web Audio piano synthesizer for touch-keyboard testing,
- * metronome ticks, and audible Acoustic Sim playback on Web (safe no-op on native).
+ * Universal polyphonic piano synthesizer for touch-keyboard feedback,
+ * metronome ticks, and Free Play Music Book replay:
+ * - Native iOS/iPadOS & Android: low-latency 16-voice additive synth (`modules/piano-synth`)
+ * - Web: Web Audio API additive synthesizer
  */
 class WebPianoSynth {
   private ctx: AudioContext | null = null;
@@ -23,6 +31,11 @@ class WebPianoSynth {
   }
 
   public playNote(midi: number, velocity = 0.75, durationSec = 0.7): void {
+    if (Platform.OS !== 'web') {
+      playNativePianoNote(midi, velocity, durationSec);
+      return;
+    }
+
     const ctx = this.ensureContext();
     if (!ctx) return;
 
@@ -60,6 +73,11 @@ class WebPianoSynth {
   }
 
   public stopNote(midi: number): void {
+    if (Platform.OS !== 'web') {
+      stopNativePianoNote(midi);
+      return;
+    }
+
     const voice = this.activeVoices.get(midi);
     if (!voice || !this.ctx) return;
     const now = this.ctx.currentTime;
@@ -75,7 +93,22 @@ class WebPianoSynth {
     this.activeVoices.delete(midi);
   }
 
+  public stopAll(): void {
+    if (Platform.OS !== 'web') {
+      stopAllNativePianoNotes();
+      return;
+    }
+    for (const midi of Array.from(this.activeVoices.keys())) {
+      this.stopNote(midi);
+    }
+  }
+
   public playMetronomeClick(isDownbeat: boolean): void {
+    if (Platform.OS !== 'web') {
+      playNativeMetronomeClick(isDownbeat);
+      return;
+    }
+
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;

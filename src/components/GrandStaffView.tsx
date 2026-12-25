@@ -58,6 +58,10 @@ export interface GrandStaffViewProps {
   showNoteLabels: boolean;
   showFingers: boolean;
   loopMeasureRange: [number, number] | null;
+  /** True while Free Play Music Book is actively replaying notes */
+  isReplayingBook?: boolean;
+  /** True while Free Play Music Book is armed to record live notes onto pages */
+  freePlayRecording?: boolean;
   onSelectMeasure?: (measureIdx: number) => void;
   onChangeSystem?: (nextSys: number) => void;
   width: number;
@@ -235,6 +239,8 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   showNoteLabels,
   showFingers,
   loopMeasureRange,
+  isReplayingBook = false,
+  freePlayRecording = false,
   onSelectMeasure,
   onChangeSystem,
   width,
@@ -245,15 +251,18 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const boxW = Math.max(300, measuredBox.w > 100 ? measuredBox.w : width);
   const boxH = Math.max(110, measuredBox.h > 80 ? measuredBox.h : height);
 
+  const isFreePlayBook = mode === 'freeplay' && song.notes.length > 0;
+  const showSheetContent = mode !== 'freeplay' || isFreePlayBook;
+
   const bpmMeasure = beatsPerMeasure(song);
   const measuresCount = effectiveMeasuresPerSystem(song, measuresPerSystemOverride);
   const totalSystems = totalSystemsForSong(song, measuresPerSystemOverride);
   const safeSystemIndex = Math.max(0, Math.min(totalSystems - 1, systemIndex));
 
   // Automatically show 2–3 stacked Grand Staff lines on iPads/tablets in BOTH portrait & landscape
-  // (eliminating blank canvas!), while staying at 1 crisp full-height line on compact landscape phones.
+  // (including recorded Free Play Music Book pages!), while staying at 1 giant staff when Free Play is blank.
   const maxLinesFit =
-    mode === 'freeplay'
+    !showSheetContent
       ? 1
       : compact && boxH < 320
         ? 1
@@ -269,12 +278,12 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   );
 
   // Uniform scale across all lines on the page keeps noteheads large & readable from 2.5 ft away;
-  // in Free Play, double the grand-staff scale so live notes fill the parchment cleanly!
+  // when Free Play is blank, double the grand-staff scale so live notes fill the parchment cleanly!
   const slotCountForScale = linesPerPage;
   const totalLogicalHeight =
     slotCountForScale * LOGICAL_HEIGHT + Math.max(0, slotCountForScale - 1) * SYSTEM_GAP;
   const maxScale =
-    mode === 'freeplay'
+    !showSheetContent
       ? isPortrait
         ? 2.75
         : 2.45
@@ -419,18 +428,39 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
               style={[styles.sheetTitle, compact && styles.sheetTitleCompact]}
               numberOfLines={1}
             >
-              {mode === 'freeplay' ? 'Free-Play Live Staff' : song.title}
+              {mode === 'freeplay'
+                ? isFreePlayBook
+                  ? `📖 ${song.title}`
+                  : '📖 Free-Play Music Book'
+                : song.title}
             </Text>
+            {mode === 'freeplay' && isReplayingBook && (
+              <View style={styles.bookBadgeReplay}>
+                <Text style={styles.bookBadgeReplayText}>▶ REPLAY</Text>
+              </View>
+            )}
+            {mode === 'freeplay' && !isReplayingBook && freePlayRecording && (
+              <View style={styles.bookBadgeRec}>
+                <Text style={styles.bookBadgeRecText}>● REC</Text>
+              </View>
+            )}
             {compact && mode !== 'freeplay' && !showReviewStamps && (
               <Text style={styles.sheetMetaInline} numberOfLines={1}>
                 • {song.keyName} {song.timeSignature[0]}/{song.timeSignature[1]}
+              </Text>
+            )}
+            {compact && isFreePlayBook && (
+              <Text style={styles.sheetMetaInline} numberOfLines={1}>
+                • {song.notes.length} notes
               </Text>
             )}
           </View>
           {!compact && (
             <Text style={styles.sheetMeta} numberOfLines={1}>
               {mode === 'freeplay'
-                ? 'Play anything on your piano — live polyphonic transcription'
+                ? isFreePlayBook
+                  ? `${song.notes.length} ${song.notes.length === 1 ? 'note' : 'notes'}  •  ${totalPages} ${totalPages === 1 ? 'page' : 'pages'}  •  Tap any measure to jump & replay`
+                  : 'Play any keys — your notes become pages in a playable Music Book!'
                 : `${song.composer}  •  ${song.keyName}  •  ${song.timeSignature[0]}/${song.timeSignature[1]}${
                     visibleSystemsCount > 1 ? `  •  ${visibleSystemsCount} lines` : ''
                   }`}
@@ -459,7 +489,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
           </View>
         )}
 
-        {mode !== 'freeplay' && totalPages > 1 && (
+        {showSheetContent && totalPages > 1 && (
           <View style={styles.systemPager}>
             <Pressable
               onPress={() => onChangeSystem?.(Math.max(0, (currentPage - 1) * linesPerPage))}
@@ -571,21 +601,23 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
               const isActiveLine = sysIdx === safeSystemIndex;
 
               const sysNotes =
-                mode === 'freeplay'
+                !showSheetContent
                   ? []
                   : song.notes.filter(
                       (n) => n.beat >= sysStartBeat - 0.01 && n.beat < sysEndBeat - 0.01,
                     );
 
               const playheadVisible =
-                mode !== 'freeplay' &&
+                showSheetContent &&
                 isActiveLine &&
                 currentBeat >= sysStartBeat - 0.05 &&
                 currentBeat <= sysEndBeat + 0.05;
               const playheadX = beatToXForSystem(currentBeat, sysStartBeat);
-              const ghostX = mode === 'freeplay' ? musicStartX + musicWidth * 0.5 : playheadX;
+              const ghostX = !showSheetContent ? musicStartX + musicWidth * 0.5 : playheadX;
               const showGhostsHere =
-                ghostMidis.length > 0 && (mode === 'freeplay' || playheadVisible);
+                ghostMidis.length > 0 &&
+                !isReplayingBook &&
+                (!showSheetContent || playheadVisible);
 
               const sysWrongStamps = getWrongStampsForSystem(sysIdx, sysStartBeat, sysEndBeat);
 
@@ -616,7 +648,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                   )}
 
                   {/* Subtle active-line indicator strip when showing multiple lines */}
-                  {visibleSystemsCount > 1 && isActiveLine && mode !== 'freeplay' && (
+                  {visibleSystemsCount > 1 && isActiveLine && showSheetContent && (
                     <Rect
                       x={4}
                       y={trebleTopY - 12}
@@ -742,7 +774,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                     })}
 
                   {/* Time Signature (shown on the first line of the piece, or on single-line pages) */}
-                  {mode !== 'freeplay' && (sysIdx === 0 || visibleSystemsCount === 1) && (
+                  {showSheetContent && (sysIdx === 0 || visibleSystemsCount === 1) && (
                     <G>
                       {[trebleTopY, bassTopY].map((topY, idx) => (
                         <G key={`ts-${sysIdx}-${idx}`}>
@@ -775,7 +807,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                   {Array.from({ length: measuresCount + 1 }).map((_, idx) => {
                     const x = musicStartX + idx * measureWidth;
                     const isFinalBar =
-                      idx === measuresCount && sysIdx === totalSystems - 1 && mode !== 'freeplay';
+                      idx === measuresCount && sysIdx === totalSystems - 1 && showSheetContent;
                     return (
                       <G key={`bar-${sysIdx}-${idx}`}>
                         <Line
@@ -796,7 +828,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                             strokeWidth={1.2}
                           />
                         )}
-                        {idx < measuresCount && mode !== 'freeplay' && (
+                        {idx < measuresCount && showSheetContent && (
                           <SvgText
                             x={x + 6}
                             y={trebleTopY - 18}
@@ -812,7 +844,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                   })}
 
                   {/* Subtle Beat Grid Ticks inside each measure */}
-                  {mode !== 'freeplay' &&
+                  {showSheetContent &&
                     Array.from({ length: measuresCount }).map((_, mIdx) =>
                       Array.from({ length: song.timeSignature[0] }).map((__, bIdx) => {
                         if (bIdx === 0) return null;
@@ -864,16 +896,22 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                   )}
 
                   {/* Static Sheet Notes (Treble & Bass) + Optional Duration Review Badges */}
-                  {mode !== 'freeplay' &&
+                  {showSheetContent &&
                     sysNotes.map((note: SheetNote) => {
                       const { letter, accidental, diatonic } = parseNoteSpelling(note.name);
                       const x = beatToXForSystem(note.beat, sysStartBeat);
                       const y = diatonicToY(diatonic, note.hand, slotYOffset);
                       const ledgerYs = getLedgerLineYs(diatonic, note.hand, slotYOffset);
                       const outcome = outcomes[note.id];
-                      const isTarget = targetNoteIds.has(note.id);
+                      const isReplayActive =
+                        isReplayingBook &&
+                        currentBeat >= note.beat - 0.05 &&
+                        currentBeat < note.beat + Math.max(0.45, note.durationBeats * 0.9);
+                      const isTarget = targetNoteIds.has(note.id) || isReplayActive;
                       const isRetry = Boolean(retryNoteIds?.has(note.id));
-                      const fill = noteColorForStatus(outcome?.status, isTarget, isRetry);
+                      const fill = isReplayActive
+                        ? '#059669'
+                        : noteColorForStatus(outcome?.status, isTarget, isRetry);
 
                       const chordKey = `${note.hand}:${Math.round(note.beat * 100)}`;
                       const chordArr = chordGroupsMap.get(chordKey) ?? [note];
@@ -1335,7 +1373,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
         </View>
 
         {/* Full-System Tappable Measure Hotspots across ALL visible lines (tap any measure to jump!) */}
-        {mode !== 'freeplay' && onSelectMeasure && (
+        {showSheetContent && onSelectMeasure && (
           <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
             {visibleSystemIndices.map((sysIdx, slotIdx) => {
               const slotYOffset = pageTopPad + slotIdx * (LOGICAL_HEIGHT + SYSTEM_GAP);
@@ -1412,7 +1450,7 @@ const styles = StyleSheet.create({
   },
   sheetTitleLine: {
     flexDirection: 'row',
-    alignItems: 'baseline',
+    alignItems: 'center',
     gap: 6,
   },
   sheetTitle: {
@@ -1424,6 +1462,34 @@ const styles = StyleSheet.create({
   },
   sheetTitleCompact: {
     fontSize: 13,
+  },
+  bookBadgeRec: {
+    backgroundColor: '#FFE4E6',
+    borderWidth: 1,
+    borderColor: '#F43F5E',
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 999,
+  },
+  bookBadgeRecText: {
+    color: '#BE123C',
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.4,
+  },
+  bookBadgeReplay: {
+    backgroundColor: '#D1FAE5',
+    borderWidth: 1,
+    borderColor: '#10B981',
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 999,
+  },
+  bookBadgeReplayText: {
+    color: '#047857',
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.4,
   },
   sheetMetaInline: {
     color: '#64748B',

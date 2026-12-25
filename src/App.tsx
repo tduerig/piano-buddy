@@ -49,6 +49,14 @@ import {
   songBeatToMs,
   songBpmAtScale,
 } from './engine/practiceEngine';
+import {
+  FREE_PLAY_BOOK_STORAGE_KEY,
+  FreePlayBookRecorder,
+  buildReplaySchedule,
+  nextBookSongTitle,
+  parseBookSongs,
+  serializeBookSongs,
+} from './engine/freePlayBook';
 import { ACOUSTIC_ENVIRONMENTS, AcousticEnvironmentPreset } from './sim/acousticPianoSim';
 import { SONG_LIBRARY } from './songs/library';
 import { SheetSong, songTotalBeats } from './songs/types';
@@ -224,22 +232,37 @@ export default function PianoBuddyApp() {
   );
   const [stats, setStats] = useState<SavedStats>(DEFAULT_STATS);
 
+  // --- Free Play Music Book State (live page-by-page recording, replay & saved library) ---
+  const [savedBookSongs, setSavedBookSongs] = useState<SheetSong[]>([]);
+  const freePlayRecorderRef = useRef<FreePlayBookRecorder>(new FreePlayBookRecorder());
+  const [freePlaySong, setFreePlaySong] = useState<SheetSong>(() =>
+    freePlayRecorderRef.current.toSheetSong(),
+  );
+  const [freePlayRecording, setFreePlayRecording] = useState<boolean>(true);
+  const [freePlayWriteBeat, setFreePlayWriteBeat] = useState<number>(0);
+  const [freePlaySystemIndex, setFreePlaySystemIndex] = useState<number | null>(null);
+  const [isReplayingBook, setIsReplayingBook] = useState<boolean>(false);
+  const [replayBeat, setReplayBeat] = useState<number>(0);
+  const [replayActiveMidis, setReplayActiveMidis] = useState<number[]>([]);
+
+  const allSongs: SheetSong[] = useMemo(
+    () => [...savedBookSongs, ...SONG_LIBRARY],
+    [savedBookSongs],
+  );
+
   const song: SheetSong = useMemo(
-    () => SONG_LIBRARY.find((s) => s.id === selectedSongId) ?? SONG_LIBRARY[0],
-    [selectedSongId],
+    () => allSongs.find((s) => s.id === selectedSongId) ?? SONG_LIBRARY[0],
+    [allSongs, selectedSongId],
   );
   const effectiveBpm = songBpmAtScale(song, tempoScale);
   const totalBeats = useMemo(() => songTotalBeats(song), [song]);
   const chordGroups = useMemo(() => groupSongByBeat(song), [song]);
 
   // Wrap measures into 2/system in portrait (and narrow phones) and 3-4/system on landscape tablets
-  const effectiveMeasures = useMemo(
-    () =>
-      isPortrait || winWidth < 860
-        ? Math.min(song.measuresPerSystem, 2)
-        : song.measuresPerSystem,
-    [isPortrait, song.measuresPerSystem, winWidth],
-  );
+  const effectiveMeasures = useMemo(() => {
+    const baseMeasures = mode === 'freeplay' ? freePlaySong.measuresPerSystem : song.measuresPerSystem;
+    return isPortrait || winWidth < 860 ? Math.min(baseMeasures, 2) : baseMeasures;
+  }, [freePlaySong.measuresPerSystem, isPortrait, mode, song.measuresPerSystem, winWidth]);
 
   // Refs for real-time note matching without stale closures
   const isPlayingRef = useRef(isPlaying);
@@ -271,6 +294,10 @@ export default function PianoBuddyApp() {
   const ghostFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastMetronomeBeatRef = useRef<number>(-1);
   const loopRangeRef = useRef(loopMeasureRange);
+  const freePlayRecordingRef = useRef(freePlayRecording);
+  const isReplayingBookRef = useRef(isReplayingBook);
+  const freePlaySongRef = useRef(freePlaySong);
+  const replayStartBeatRef = useRef<number>(0);
 
   useEffect(() => {
     isPlayingRef.current = isPlaying;
@@ -286,9 +313,12 @@ export default function PianoBuddyApp() {
     songRef.current = song;
     chordGroupsRef.current = chordGroups;
     loopRangeRef.current = loopMeasureRange;
+    freePlayRecordingRef.current = freePlayRecording;
+    isReplayingBookRef.current = isReplayingBook;
+    freePlaySongRef.current = freePlaySong;
   });
 
-  // Load persisted XP / best accuracy, score & grade
+  // Load persisted XP / best accuracy, score, grade & saved Free Play Music Book songs
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY_STATS)
       .then((raw) => {
@@ -301,6 +331,15 @@ export default function PianoBuddyApp() {
           bestScoreBySong: parsed.bestScoreBySong ?? {},
           bestGradeBySong: parsed.bestGradeBySong ?? {},
         });
+      })
+      .catch(() => {});
+
+    AsyncStorage.getItem(FREE_PLAY_BOOK_STORAGE_KEY)
+      .then((raw) => {
+        const parsed = parseBookSongs(raw);
+        if (parsed.length > 0) {
+          setSavedBookSongs(parsed);
+        }
       })
       .catch(() => {});
   }, []);
@@ -553,6 +592,27 @@ export default function PianoBuddyApp() {
       const curSong = songRef.current;
 
       if (activeMode === 'freeplay') {
+        // Mute acoustic/MIDI recording while replaying the kid's Music Book so speaker playback never self-records!
+        if (isReplayingBookRef.current) {
+          return;
+        }
+        if (freePlayRecordingRef.current) {
+          const added = freePlayRecorderRef.current.recordNoteOn(ev.midi, Date.now());
+          if (added) {
+            const nextBook = freePlayRecorderRef.current.toSheetSong();
+            setFreePlaySong(nextBook);
+            setFreePlayWriteBeat(freePlayRecorderRef.current.getNextWriteBeat());
+            // Auto-follow the latest page as new notes fill measure after measure
+            setFreePlaySystemIndex(null);
+            const bars = Math.max(1, Math.ceil(songTotalBeats(nextBook) / 4));
+            setCoachBanner(
+              `📖 Recorded ${ev.name} • ${nextBook.notes.length} ${
+                nextBook.notes.length === 1 ? 'note' : 'notes'
+              } (${bars} ${bars === 1 ? 'bar' : 'bars'}) — tap Replay anytime!`,
+            );
+            return;
+          }
+        }
         setCoachBanner(
           `Listening live — heard ${ev.name}${
             Math.abs(ev.centsOffset) > 10
@@ -1006,6 +1066,15 @@ export default function PianoBuddyApp() {
   // Match noteOff back to active hit note (for duration) AND forgive <100ms transient wrong spikes!
   const handleDetectedNoteOff = useCallback(
     (ev: MidiNoteEvent) => {
+      if (modeRef.current === 'freeplay') {
+        if (freePlayRecordingRef.current && !isReplayingBookRef.current) {
+          if (freePlayRecorderRef.current.recordNoteOff(ev.midi, Date.now())) {
+            setFreePlaySong(freePlayRecorderRef.current.toSheetSong());
+          }
+        }
+        return;
+      }
+
       const pendingWrong = pendingWrongOnsetsRef.current.get(ev.midi);
       if (pendingWrong) {
         clearTimeout(pendingWrong.timer);
@@ -1037,6 +1106,170 @@ export default function PianoBuddyApp() {
     onNoteOn: handleDetectedNoteOn,
     onNoteOff: handleDetectedNoteOff,
   });
+
+  // --- Free Play Music Book Replay Loop (real audible polyphonic piano playback on iPad, Android & Web) ---
+  const stopBookReplay = useCallback((banner?: string) => {
+    isReplayingBookRef.current = false;
+    setIsReplayingBook(false);
+    setReplayActiveMidis([]);
+    webPianoSynth.stopAll();
+    if (banner) {
+      setCoachBanner(banner);
+    }
+  }, []);
+
+  const startBookReplay = useCallback(
+    (startBeat = 0) => {
+      const bookSong = freePlaySongRef.current;
+      if (bookSong.notes.length === 0) {
+        setCoachBanner('Play some notes first to write your Music Book, then tap Replay!');
+        return;
+      }
+      webPianoSynth.stopAll();
+      const clampedStart = Math.max(0, startBeat);
+      replayStartBeatRef.current = clampedStart;
+      setReplayBeat(clampedStart);
+      setFreePlaySystemIndex(null);
+      isReplayingBookRef.current = true;
+      setIsReplayingBook(true);
+      setCoachBanner(`▶ Replaying "${bookSong.title}" — listen & watch your pages turn!`);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!isReplayingBook) return;
+    const bookSong = freePlaySongRef.current;
+    const schedule = buildReplaySchedule(bookSong, bookSong.bpm);
+    if (schedule.length === 0) {
+      stopBookReplay();
+      return;
+    }
+
+    const startBeat = replayStartBeatRef.current;
+    const bpm = bookSong.bpm;
+    const lastEv = schedule[schedule.length - 1];
+    const endBeat = lastEv.beat + Math.max(0.75, lastEv.durationBeats) + 0.35;
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let curBeat = startBeat;
+    let nextIdx = schedule.findIndex((ev) => ev.beat >= startBeat - 0.01);
+    if (nextIdx < 0) nextIdx = schedule.length;
+    let lastActiveKey = '';
+
+    const tick = (now: number) => {
+      if (!isReplayingBookRef.current) return;
+      const dtSec = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      curBeat += (dtSec * bpm) / 60;
+
+      // Trigger all scheduled notes whose beat has arrived
+      while (nextIdx < schedule.length && schedule[nextIdx].beat <= curBeat + 0.02) {
+        const ev = schedule[nextIdx];
+        webPianoSynth.playNote(ev.midi, 0.82, Math.max(0.28, ev.durationMs / 1000));
+        nextIdx += 1;
+      }
+
+      // Highlight currently sounding notes on the virtual keyboard
+      const active: number[] = [];
+      for (const ev of schedule) {
+        const evEnd = ev.beat + Math.max(0.35, ev.durationBeats * 0.88);
+        if (ev.beat <= curBeat + 0.02 && curBeat < evEnd) {
+          active.push(ev.midi);
+        }
+      }
+      const key = active.join(',');
+      if (key !== lastActiveKey) {
+        lastActiveKey = key;
+        setReplayActiveMidis(active);
+      }
+
+      setReplayBeat(curBeat);
+
+      if (curBeat >= endBeat) {
+        stopBookReplay(
+          `✨ Finished replaying "${bookSong.title}"! Keep playing to add more pages, or tap Replay again.`,
+        );
+        return;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      webPianoSynth.stopAll();
+    };
+  }, [isReplayingBook, stopBookReplay]);
+
+  const handleSaveBookSong = useCallback(() => {
+    const draft = freePlayRecorderRef.current.toSheetSong();
+    if (draft.notes.length === 0) {
+      setCoachBanner('Play some notes first, then tap Save to add it to My Music Book!');
+      return;
+    }
+    setSavedBookSongs((prev) => {
+      const existingIdx = prev.findIndex((s) => s.id === draft.id);
+      let toSave: SheetSong;
+      let nextList: SheetSong[];
+      if (existingIdx >= 0) {
+        toSave = { ...draft, createdAt: Date.now() };
+        nextList = prev.map((s, i) => (i === existingIdx ? toSave : s));
+      } else {
+        const title = nextBookSongTitle(prev);
+        freePlayRecorderRef.current.setTitle(title);
+        toSave = freePlayRecorderRef.current.toSheetSong({
+          id: `book-${Date.now()}`,
+          title,
+          createdAt: Date.now(),
+        });
+        freePlayRecorderRef.current.loadFromSong(toSave);
+        nextList = [toSave, ...prev];
+      }
+      setFreePlaySong(toSave);
+      AsyncStorage.setItem(FREE_PLAY_BOOK_STORAGE_KEY, serializeBookSongs(nextList)).catch(
+        () => {},
+      );
+      setCoachBanner(
+        `💾 Saved "${toSave.title}" to My Book! Find it anytime in the Song Library.`,
+      );
+      return nextList;
+    });
+  }, []);
+
+  const handleDeleteBookSong = useCallback((songId: string) => {
+    setSavedBookSongs((prev) => {
+      const next = prev.filter((s) => s.id !== songId);
+      AsyncStorage.setItem(FREE_PLAY_BOOK_STORAGE_KEY, serializeBookSongs(next)).catch(() => {});
+      return next;
+    });
+    setSelectedSongId((cur) => (cur === songId ? SONG_LIBRARY[0].id : cur));
+  }, []);
+
+  const handleUndoFreePlayChord = useCallback(() => {
+    if (isReplayingBookRef.current) stopBookReplay();
+    if (freePlayRecorderRef.current.undoLastChord()) {
+      const nextBook = freePlayRecorderRef.current.toSheetSong();
+      setFreePlaySong(nextBook);
+      setFreePlayWriteBeat(freePlayRecorderRef.current.getNextWriteBeat());
+      setFreePlaySystemIndex(null);
+      setCoachBanner(
+        nextBook.notes.length > 0
+          ? `↩ Undid last chord — ${nextBook.notes.length} notes in your book.`
+          : '↩ Book cleared — play any keys to start writing!',
+      );
+    }
+  }, [stopBookReplay]);
+
+  const handleClearFreePlayBook = useCallback(() => {
+    if (isReplayingBookRef.current) stopBookReplay();
+    freePlayRecorderRef.current.clear('My Music Book');
+    setFreePlaySong(freePlayRecorderRef.current.toSheetSong());
+    setFreePlayWriteBeat(0);
+    setFreePlaySystemIndex(null);
+    setCoachBanner('📖 Fresh blank Music Book ready — bang out some notes!');
+  }, [stopBookReplay]);
 
   // --- Flow Mode Playhead Sweep Loop (60fps rAF) ---
   useEffect(() => {
@@ -1115,16 +1348,37 @@ export default function PianoBuddyApp() {
 
   // --- Handlers ---
   const handleSelectSong = (nextSong: SheetSong) => {
+    if (isReplayingBookRef.current) stopBookReplay();
     setSelectedSongId(nextSong.id);
     setIsSongPickerOpen(false);
     setIsPlaying(false);
     setLoopMeasureRange(null);
+    if (nextSong.isCustom) {
+      freePlayRecorderRef.current.loadFromSong(nextSong);
+      setFreePlaySong(freePlayRecorderRef.current.toSheetSong());
+      setFreePlayWriteBeat(freePlayRecorderRef.current.getNextWriteBeat());
+      setFreePlaySystemIndex(0);
+      if (mode === 'freeplay') {
+        setCoachBanner(
+          `📖 Opened "${nextSong.title}" (${nextSong.notes.length} notes) — tap Replay or keep adding pages!`,
+        );
+        return;
+      }
+    }
     resetPracticeState(nextSong, 0);
     setCoachBanner(`Loaded "${nextSong.title}" (${nextSong.keyName}). Tap Start or Listen!`);
   };
 
   const handleTogglePlay = async () => {
     if (mode === 'freeplay') {
+      if (isReplayingBookRef.current) {
+        stopBookReplay('Replay stopped — play keys to keep adding pages!');
+        return;
+      }
+      if (freePlaySongRef.current.notes.length > 0) {
+        startBookReplay(0);
+        return;
+      }
       if (audio.sourceMode === 'mic') {
         await audio.stopAll();
       } else {
@@ -1164,6 +1418,13 @@ export default function PianoBuddyApp() {
   };
 
   const handleSelectMeasure = (measureIdx: number) => {
+    if (mode === 'freeplay') {
+      const bookSong = freePlaySongRef.current;
+      if (bookSong.notes.length === 0) return;
+      const startBeat = measureIdx * beatsPerMeasure(bookSong);
+      startBookReplay(startBeat);
+      return;
+    }
     const startBeat = measureIdx * beatsPerMeasure(song);
     if (loopMeasureRange && loopMeasureRange[0] === loopMeasureRange[1] && measureIdx > loopMeasureRange[0]) {
       setLoopMeasureRange([loopMeasureRange[0], measureIdx]);
@@ -1240,10 +1501,26 @@ export default function PianoBuddyApp() {
   };
 
   // --- Computed Display Values ---
+  const displayedSong: SheetSong = mode === 'freeplay' ? freePlaySong : song;
+  const displayedBeat: number =
+    mode === 'freeplay'
+      ? isReplayingBook
+        ? replayBeat
+        : freePlayWriteBeat
+      : currentBeat;
+
   const activeSystemIndex =
-    manualSystemIndex !== null
-      ? manualSystemIndex
-      : beatToSystemIndex(song, currentBeat, effectiveMeasures);
+    mode === 'freeplay'
+      ? freePlaySystemIndex !== null
+        ? freePlaySystemIndex
+        : beatToSystemIndex(
+            freePlaySong,
+            isReplayingBook ? replayBeat : freePlayRecorderRef.current.getLastBeat(),
+            effectiveMeasures,
+          )
+      : manualSystemIndex !== null
+        ? manualSystemIndex
+        : beatToSystemIndex(song, currentBeat, effectiveMeasures);
 
   const targetNoteIds = useMemo(() => {
     if (mode !== 'wait' || !isPlaying) return new Set<string>();
@@ -1271,7 +1548,12 @@ export default function PianoBuddyApp() {
     return set;
   }, [chordGroups, currentBeat, isPlaying, mode, outcomes, song.notes, waitGroupIdx]);
 
-  const activeMidiSet = useMemo(() => new Set(audio.activeMidis), [audio.activeMidis]);
+  const activeMidiSet = useMemo(() => {
+    if (isReplayingBook && replayActiveMidis.length > 0) {
+      return new Set<number>([...audio.activeMidis, ...replayActiveMidis]);
+    }
+    return new Set(audio.activeMidis);
+  }, [audio.activeMidis, isReplayingBook, replayActiveMidis]);
 
   // Guide DSP harmonic sieve with currently expected score notes so legitimate RH melody notes
   // sitting on a bass harmonic (e.g. C3 + E4 or C3 + G4) are never swallowed!
@@ -1318,10 +1600,10 @@ export default function PianoBuddyApp() {
   const liveMultiplier = comboMultiplierForStreak(combo);
   const comboPal = comboPillColors(combo, liveMultiplier);
 
-  // Best stats per song for SongPickerModal
+  // Best stats per song for SongPickerModal (includes both built-in library and saved My Book songs)
   const bestBySong = useMemo<Record<string, SongBestStats>>(() => {
     const map: Record<string, SongBestStats> = {};
-    for (const s of SONG_LIBRARY) {
+    for (const s of allSongs) {
       const acc = stats.bestAccuracyBySong[s.id];
       const sc = stats.bestScoreBySong[s.id];
       const gr = stats.bestGradeBySong[s.id];
@@ -1330,7 +1612,7 @@ export default function PianoBuddyApp() {
       }
     }
     return map;
-  }, [stats]);
+  }, [allSongs, stats]);
 
   // Responsive dimensions for landscape phone (800x360) and tablet/iPad (1024x768..1280x800)
   const horizPad = Math.max(isPhoneCompact ? 8 : 14, insets.left, insets.right);
@@ -1343,7 +1625,13 @@ export default function PianoBuddyApp() {
       : mode === 'freeplay'
         ? 136
         : 124;
-  const handleChangeSystem = useCallback((nextSys: number) => setManualSystemIndex(nextSys), []);
+  const handleChangeSystem = useCallback((nextSys: number) => {
+    if (modeRef.current === 'freeplay') {
+      setFreePlaySystemIndex(nextSys);
+    } else {
+      setManualSystemIndex(nextSys);
+    }
+  }, []);
 
   return (
     <View
@@ -1376,7 +1664,7 @@ export default function PianoBuddyApp() {
               style={[styles.songPickerTitle, isPhoneCompact && styles.songPickerTitleCompact]}
               numberOfLines={1}
             >
-              {song.title}
+              {mode === 'freeplay' ? freePlaySong.title : song.title}
             </Text>
             <Text style={styles.songPickerCaret}>▾</Text>
           </Pressable>
@@ -1396,6 +1684,7 @@ export default function PianoBuddyApp() {
               <Pressable
                 key={m}
                 onPress={() => {
+                  if (isReplayingBookRef.current) stopBookReplay();
                   setMode(m);
                   setIsPlaying(false);
                   resetPracticeState(song, 0);
@@ -1404,7 +1693,9 @@ export default function PianoBuddyApp() {
                       ? 'Wait Mode: the bar pauses on each chord until your piano plays it.'
                       : m === 'flow'
                         ? 'Flow Mode: play in tempo with the sweeping golden bar.'
-                        : 'Free Play: play anything — Piano Remora transcribes & names your chords live!',
+                        : freePlaySongRef.current.notes.length > 0
+                          ? `📖 Free Play Music Book (${freePlaySongRef.current.notes.length} notes) — keep playing to add pages, or tap Replay!`
+                          : '📖 Free Play Music Book: bang out some notes — they become pages you can replay!',
                   );
                 }}
                 style={[
@@ -1434,14 +1725,18 @@ export default function PianoBuddyApp() {
             style={[
               styles.playBtn,
               isPhoneCompact && styles.playBtnCompact,
-              isPlaying && styles.pauseBtn,
+              (mode === 'freeplay' ? isReplayingBook : isPlaying) && styles.pauseBtn,
             ]}
           >
             <Text style={[styles.playBtnText, isPhoneCompact && styles.playBtnTextCompact]}>
               {mode === 'freeplay'
-                ? audio.sourceMode === 'mic' || audio.sourceMode === 'dual'
+                ? isReplayingBook
                   ? '■ Stop'
-                  : '● Listen'
+                  : freePlaySong.notes.length > 0
+                    ? '▶ Replay'
+                    : audio.sourceMode === 'mic' || audio.sourceMode === 'dual'
+                      ? '■ Stop'
+                      : '● Listen'
                 : isPlaying
                   ? '❚❚ Pause'
                   : '▶ Start'}
@@ -1685,12 +1980,14 @@ export default function PianoBuddyApp() {
       {/* CENTERPIECE: RESPONSIVE MULTI-SYSTEM GRAND STAFF + NON-BLOCKING WARM-UP TOAST */}
       <View style={styles.stageArea}>
         <GrandStaffView
-          song={song}
-          currentBeat={currentBeat}
+          song={displayedSong}
+          currentBeat={displayedBeat}
           systemIndex={activeSystemIndex}
           mode={mode}
           isWaitingForInput={mode === 'wait' && isPlaying}
-          outcomes={outcomes}
+          isReplayingBook={mode === 'freeplay' && isReplayingBook}
+          freePlayRecording={mode === 'freeplay' && freePlayRecording}
+          outcomes={mode === 'freeplay' ? {} : outcomes}
           targetNoteIds={targetNoteIds}
           retryNoteIds={retryNoteIds}
           liveHeardMidis={audio.activeMidis}
@@ -1724,7 +2021,7 @@ export default function PianoBuddyApp() {
                     setMode('freeplay');
                     setIsPlaying(false);
                     resetPracticeState(song, 0);
-                    setCoachBanner('Free Play: play anything — live polyphonic transcription!');
+                    setCoachBanner('📖 Free Play Music Book: bang out notes to build pages you can replay!');
                   }}
                   style={styles.warmupToastPrimaryBtn}
                 >
@@ -1769,6 +2066,121 @@ export default function PianoBuddyApp() {
           style={styles.chipBarScroll}
           contentContainerStyle={styles.chipBarRow}
         >
+          {/* Free Play Music Book Controls: Rec, Replay, Save to Book, Undo, Clear, My Book */}
+          {mode === 'freeplay' && (
+            <>
+              <Pressable
+                onPress={() => {
+                  const next = !freePlayRecording;
+                  setFreePlayRecording(next);
+                  setCoachBanner(
+                    next
+                      ? '● Recording ON — every note adds to your Music Book!'
+                      : '○ Recording paused — keys still sound & show live without adding notes.',
+                  );
+                }}
+                style={[
+                  styles.toggleChip,
+                  isPhoneCompact && styles.toggleChipCompact,
+                  freePlayRecording && styles.bookRecChip,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.toggleText,
+                    isPhoneCompact && styles.toggleTextCompact,
+                    freePlayRecording && styles.bookRecChipText,
+                  ]}
+                >
+                  {freePlayRecording ? '● Rec ON' : '○ Rec Off'}
+                </Text>
+              </Pressable>
+
+              {freePlaySong.notes.length > 0 && (
+                <>
+                  <Pressable
+                    onPress={() =>
+                      isReplayingBook
+                        ? stopBookReplay('Replay stopped — keep playing to add more pages!')
+                        : startBookReplay(0)
+                    }
+                    style={[
+                      styles.toggleChip,
+                      isPhoneCompact && styles.toggleChipCompact,
+                      isReplayingBook ? styles.bookStopChip : styles.bookReplayChip,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.toggleText,
+                        isPhoneCompact && styles.toggleTextCompact,
+                        isReplayingBook ? styles.bookStopChipText : styles.bookReplayChipText,
+                      ]}
+                    >
+                      {isReplayingBook ? '■ Stop' : '▶ Replay Book'}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={handleSaveBookSong}
+                    style={[
+                      styles.toggleChip,
+                      isPhoneCompact && styles.toggleChipCompact,
+                      styles.bookSaveChip,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.bookSaveChipText,
+                        isPhoneCompact && styles.toggleTextCompact,
+                      ]}
+                    >
+                      💾 Save
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={handleUndoFreePlayChord}
+                    style={[styles.toggleChip, isPhoneCompact && styles.toggleChipCompact]}
+                  >
+                    <Text style={[styles.toggleText, isPhoneCompact && styles.toggleTextCompact]}>
+                      ↩ Undo
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={handleClearFreePlayBook}
+                    style={[styles.toggleChip, isPhoneCompact && styles.toggleChipCompact]}
+                  >
+                    <Text style={[styles.toggleText, isPhoneCompact && styles.toggleTextCompact]}>
+                      🗑 Clear
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+
+              {savedBookSongs.length > 0 && (
+                <Pressable
+                  onPress={() => setIsSongPickerOpen(true)}
+                  style={[
+                    styles.toggleChip,
+                    isPhoneCompact && styles.toggleChipCompact,
+                    styles.bookSaveChip,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.bookSaveChipText,
+                      isPhoneCompact && styles.toggleTextCompact,
+                    ]}
+                  >
+                    📖 My Book ({savedBookSongs.length})
+                  </Text>
+                </Pressable>
+              )}
+            </>
+          )}
+
           <Pressable
             onPress={() => setShowNoteLabels((v) => !v)}
             style={[
@@ -1788,24 +2200,26 @@ export default function PianoBuddyApp() {
             </Text>
           </Pressable>
 
-          <Pressable
-            onPress={() => setShowFingers((v) => !v)}
-            style={[
-              styles.toggleChip,
-              isPhoneCompact && styles.toggleChipCompact,
-              showFingers && styles.toggleChipActive,
-            ]}
-          >
-            <Text
+          {mode !== 'freeplay' && (
+            <Pressable
+              onPress={() => setShowFingers((v) => !v)}
               style={[
-                styles.toggleText,
-                isPhoneCompact && styles.toggleTextCompact,
-                showFingers && styles.toggleTextActive,
+                styles.toggleChip,
+                isPhoneCompact && styles.toggleChipCompact,
+                showFingers && styles.toggleChipActive,
               ]}
             >
-              Fingers
-            </Text>
-          </Pressable>
+              <Text
+                style={[
+                  styles.toggleText,
+                  isPhoneCompact && styles.toggleTextCompact,
+                  showFingers && styles.toggleTextActive,
+                ]}
+              >
+                Fingers
+              </Text>
+            </Pressable>
+          )}
 
           {mode !== 'freeplay' && (
             <Pressable
@@ -1948,19 +2362,21 @@ export default function PianoBuddyApp() {
             </Pressable>
           )}
 
-          <Pressable
-            onPress={() => {
-              const env =
-                ACOUSTIC_ENVIRONMENTS.find((e) => e.id === selectedEnvId) ??
-                ACOUSTIC_ENVIRONMENTS[1];
-              handleStartLiveSim(env);
-            }}
-            style={[styles.quickSimBtn, isPhoneCompact && styles.toggleChipCompact]}
-          >
-            <Text style={[styles.quickSimText, isPhoneCompact && styles.toggleTextCompact]}>
-              ▶ Test Sim
-            </Text>
-          </Pressable>
+          {mode !== 'freeplay' && (
+            <Pressable
+              onPress={() => {
+                const env =
+                  ACOUSTIC_ENVIRONMENTS.find((e) => e.id === selectedEnvId) ??
+                  ACOUSTIC_ENVIRONMENTS[1];
+                handleStartLiveSim(env);
+              }}
+              style={[styles.quickSimBtn, isPhoneCompact && styles.toggleChipCompact]}
+            >
+              <Text style={[styles.quickSimText, isPhoneCompact && styles.toggleTextCompact]}>
+                ▶ Test Sim
+              </Text>
+            </Pressable>
+          )}
         </ScrollView>
 
         {showKeyboard && (
@@ -1976,14 +2392,15 @@ export default function PianoBuddyApp() {
         )}
       </View>
 
-      {/* SPACIOUS SONG PICKER MODAL (replaces cramped inline songDrawer) */}
+      {/* SPACIOUS SONG PICKER MODAL (includes saved "My Book" songs + built-in catalog) */}
       <SongPickerModal
         visible={isSongPickerOpen}
-        songs={SONG_LIBRARY}
-        selectedSongId={song.id}
+        songs={allSongs}
+        selectedSongId={mode === 'freeplay' ? freePlaySong.id : song.id}
         bestBySong={bestBySong}
         totalXp={stats.totalXp}
         onSelectSong={handleSelectSong}
+        onDeleteSong={handleDeleteBookSong}
         onClose={() => setIsSongPickerOpen(false)}
       />
 
@@ -2699,6 +3116,39 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   quickSimText: {
+    color: '#C7D2FE',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  bookRecChip: {
+    backgroundColor: '#4C0519',
+    borderColor: '#F43F5E',
+  },
+  bookRecChipText: {
+    color: '#FDA4AF',
+    fontWeight: '800',
+  },
+  bookReplayChip: {
+    backgroundColor: '#064E3B',
+    borderColor: '#10B981',
+  },
+  bookReplayChipText: {
+    color: '#6EE7B7',
+    fontWeight: '800',
+  },
+  bookStopChip: {
+    backgroundColor: '#451A03',
+    borderColor: '#F59E0B',
+  },
+  bookStopChipText: {
+    color: '#FDE68A',
+    fontWeight: '800',
+  },
+  bookSaveChip: {
+    backgroundColor: '#1E1B4B',
+    borderColor: '#818CF8',
+  },
+  bookSaveChipText: {
     color: '#C7D2FE',
     fontSize: 11.5,
     fontWeight: '800',
