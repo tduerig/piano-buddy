@@ -30,6 +30,7 @@ import { SongBestStats, SongPickerModal } from './components/SongPickerModal';
 import { midiToName } from './dsp/musicTheory';
 import { MidiNoteEvent } from './dsp/polyphonicDetector';
 import {
+  LeadInMeasures,
   NoteOutcome,
   PracticeMode,
   SessionGrade,
@@ -40,10 +41,13 @@ import {
   buildSessionSummary,
   comboMultiplierForStreak,
   comboTierLabel,
+  computeFlowStartBeat,
   computeHonestAccuracyPct,
+  computeLeadInStatus,
   gradeNoteDuration,
   groupSongByBeat,
   isTransientAcousticGhost,
+  leadInLabel,
   measureNumberForBeat,
   scoreForNoteHit,
   songBeatToMs,
@@ -62,6 +66,7 @@ import { SONG_LIBRARY } from './songs/library';
 import { SheetSong, songTotalBeats } from './songs/types';
 
 const STORAGE_KEY_STATS = 'piano_buddy_stats_v1';
+const STORAGE_KEY_FLOW_LEADIN = 'piano_remora_flow_leadin_v1';
 
 interface SavedStats {
   totalXp: number;
@@ -191,6 +196,7 @@ export default function PianoBuddyApp() {
   const [tempoScale, setTempoScale] = useState<number>(1.0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [metronomeOn, setMetronomeOn] = useState<boolean>(false);
+  const [leadInMeasures, setLeadInMeasures] = useState<LeadInMeasures>(1);
   const [showNoteLabels, setShowNoteLabels] = useState<boolean>(true);
   const [showFingers, setShowFingers] = useState<boolean>(true);
   const [showKeyboard, setShowKeyboard] = useState<boolean>(() => winHeight >= 470);
@@ -292,7 +298,8 @@ export default function PianoBuddyApp() {
   const wrongTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transientGhostsRef = useRef<Array<{ id: string; midi: number; createdAt: number }>>([]);
   const ghostFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastMetronomeBeatRef = useRef<number>(-1);
+  const lastMetronomeBeatRef = useRef<number>(Number.NEGATIVE_INFINITY);
+  const flowAnchorBeatRef = useRef<number>(0);
   const loopRangeRef = useRef(loopMeasureRange);
   const freePlayRecordingRef = useRef(freePlayRecording);
   const isReplayingBookRef = useRef(isReplayingBook);
@@ -318,7 +325,7 @@ export default function PianoBuddyApp() {
     freePlaySongRef.current = freePlaySong;
   });
 
-  // Load persisted XP / best accuracy, score, grade & saved Free Play Music Book songs
+  // Load persisted XP / best accuracy, score, grade, Flow lead-in & saved Free Play Music Book songs
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY_STATS)
       .then((raw) => {
@@ -331,6 +338,14 @@ export default function PianoBuddyApp() {
           bestScoreBySong: parsed.bestScoreBySong ?? {},
           bestGradeBySong: parsed.bestGradeBySong ?? {},
         });
+      })
+      .catch(() => {});
+
+    AsyncStorage.getItem(STORAGE_KEY_FLOW_LEADIN)
+      .then((raw) => {
+        if (raw === '0' || raw === '1' || raw === '2') {
+          setLeadInMeasures(Number(raw) as LeadInMeasures);
+        }
       })
       .catch(() => {});
 
@@ -471,6 +486,7 @@ export default function PianoBuddyApp() {
       );
       setCurrentBeat(startBeat);
       currentBeatRef.current = startBeat;
+      flowAnchorBeatRef.current = Math.max(0, startBeat);
       setWaitGroupIdx(startGroup === -1 ? 0 : startGroup);
       waitGroupIdxRef.current = startGroup === -1 ? 0 : startGroup;
       setOutcomes({});
@@ -498,7 +514,7 @@ export default function PianoBuddyApp() {
       wrongNotesByMeasureRef.current = {};
       wrongAttemptsByNoteIdRef.current = {};
       activeHitNotesRef.current.clear();
-      lastMetronomeBeatRef.current = -1;
+      lastMetronomeBeatRef.current = Number.NEGATIVE_INFINITY;
     },
     [clearPendingWrongOnsets, clearTransientGhosts],
   );
@@ -914,11 +930,16 @@ export default function PianoBuddyApp() {
 
       // --- FLOW MODE: Match against notes within ±320ms of current playhead beat ---
       const playBeat = currentBeatRef.current;
+      const anchorBeat = flowAnchorBeatRef.current;
       const windowBeats = (0.32 * bpm) / 60; // ±320ms window for real acoustic piano latency
+      // Ignore stray notes during lead-in count-in until right before the opening beat
+      if (playBeat < anchorBeat - windowBeats) return;
+
       let bestNote = null;
       let bestBeatDist = Infinity;
 
       for (const note of curSong.notes) {
+        if (note.beat < anchorBeat - 0.01) continue;
         if (note.midi !== ev.midi) continue;
         if (outcomesRef.current[note.id]) continue;
         const dist = Math.abs(note.beat - playBeat);
@@ -1005,7 +1026,7 @@ export default function PianoBuddyApp() {
             `${bestNote.name} (${diffMs < 0 ? 'early' : 'late'} ${Math.round(Math.abs(diffMs))}ms)`,
           );
         }
-      } else if (playBeat >= -0.25 && playBeat <= songTotalBeats(curSong) + 0.35) {
+      } else if (playBeat >= anchorBeat - 0.25 && playBeat <= songTotalBeats(curSong) + 0.35) {
         // Flow Mode wrong-note check: ignore harmonic echoes & co-occurring ±1-semitone skirts
         const recentHits = recentHitNotesRef.current.filter((h) => nowMs - h.ts < 750);
         recentHitNotesRef.current = recentHits;
@@ -1285,39 +1306,53 @@ export default function PianoBuddyApp() {
       const curSong = songRef.current;
       const bpm = effectiveBpmRef.current;
       const bpmMeasure = beatsPerMeasure(curSong);
-      const nextBeat = currentBeatRef.current + (dtSec * bpm) / 60;
+      const anchorBeat = flowAnchorBeatRef.current;
+      const prevBeat = currentBeatRef.current;
+      const nextBeat = prevBeat + (dtSec * bpm) / 60;
+      const isInLeadIn = nextBeat < anchorBeat;
 
-      // Optional subtle metronome click on integer beats
-      if (metronomeOn) {
+      // Audible count-in clicks ALWAYS fire on every integer beat during lead-in (even if metronome is off),
+      // and continue during the song whenever metronomeOn is enabled.
+      if (isInLeadIn || metronomeOn) {
         const wholeBeat = Math.floor(nextBeat);
-        if (wholeBeat !== lastMetronomeBeatRef.current && wholeBeat >= 0) {
+        if (wholeBeat !== lastMetronomeBeatRef.current) {
           lastMetronomeBeatRef.current = wholeBeat;
-          webPianoSynth.playMetronomeClick(wholeBeat % curSong.timeSignature[0] === 0);
+          const beatsInBar = Math.max(1, Math.round(bpmMeasure));
+          const modBeat = ((wholeBeat % beatsInBar) + beatsInBar) % beatsInBar;
+          webPianoSynth.playMetronomeClick(modBeat === 0);
         }
       }
 
-      // Mark notes whose hit window has passed as missed (and break combo!)
-      const missLagBeats = (0.34 * bpm) / 60;
-      let changed = false;
-      const nextOutcomes = { ...outcomesRef.current };
-      for (const note of curSong.notes) {
-        if (!nextOutcomes[note.id] && nextBeat > note.beat + missLagBeats) {
-          nextOutcomes[note.id] = { noteId: note.id, status: 'missed' };
-          changed = true;
-          if (comboRef.current !== 0) {
-            comboRef.current = 0;
-            setCombo(0);
+      // Transition coach banner cleanly as count-in finishes and Beat 1 arrives
+      if (prevBeat < anchorBeat && nextBeat >= anchorBeat) {
+        setCoachBanner(`Go! Flow Mode at ${bpm} BPM — follow the moving golden bar!`);
+      }
+
+      // Mark notes whose hit window has passed as missed (never during lead-in count-in!)
+      if (!isInLeadIn) {
+        const missLagBeats = (0.34 * bpm) / 60;
+        let changed = false;
+        const nextOutcomes = { ...outcomesRef.current };
+        for (const note of curSong.notes) {
+          if (note.beat < anchorBeat - 0.01) continue;
+          if (!nextOutcomes[note.id] && nextBeat > note.beat + missLagBeats) {
+            nextOutcomes[note.id] = { noteId: note.id, status: 'missed' };
+            changed = true;
+            if (comboRef.current !== 0) {
+              comboRef.current = 0;
+              setCombo(0);
+            }
           }
         }
-      }
-      if (changed) {
-        outcomesRef.current = nextOutcomes;
-        setOutcomes(nextOutcomes);
+        if (changed) {
+          outcomesRef.current = nextOutcomes;
+          setOutcomes(nextOutcomes);
+        }
       }
 
       // Handle measure loop in Flow Mode
       const loop = loopRangeRef.current;
-      if (loop) {
+      if (loop && !isInLeadIn) {
         const loopEndBeat = (loop[1] + 1) * bpmMeasure;
         if (nextBeat >= loopEndBeat) {
           const loopStartBeat = loop[0] * bpmMeasure;
@@ -1389,15 +1424,38 @@ export default function PianoBuddyApp() {
 
     if (isPlaying) {
       setIsPlaying(false);
+      // If paused mid-count-in, snap playhead cleanly back to the opening anchor beat
+      if (mode === 'flow' && currentBeatRef.current < flowAnchorBeatRef.current) {
+        currentBeatRef.current = flowAnchorBeatRef.current;
+        setCurrentBeat(flowAnchorBeatRef.current);
+      }
       setCoachBanner('Paused — tap Start whenever your hands are ready.');
     } else {
-      if (currentBeat >= totalBeats - 0.1) {
-        resetPracticeState(song, loopMeasureRange ? loopMeasureRange[0] * beatsPerMeasure(song) : 0);
+      let anchorBeat = Math.max(0, currentBeatRef.current);
+      if (anchorBeat >= totalBeats - 0.1) {
+        anchorBeat = loopMeasureRange ? loopMeasureRange[0] * beatsPerMeasure(song) : 0;
+        resetPracticeState(song, anchorBeat);
       } else if (showReviewStamps) {
         setShowReviewStamps(false);
       }
       if (audio.sourceMode === 'idle') {
         audio.startMic().catch(() => {});
+      }
+      if (mode === 'flow') {
+        flowAnchorBeatRef.current = anchorBeat;
+        const bpmMeasure = beatsPerMeasure(song);
+        if (leadInMeasures > 0) {
+          const leadStart = computeFlowStartBeat(anchorBeat, leadInMeasures, bpmMeasure);
+          currentBeatRef.current = leadStart;
+          setCurrentBeat(leadStart);
+          lastMetronomeBeatRef.current = Math.floor(leadStart);
+          webPianoSynth.playMetronomeClick(true);
+          setIsPlaying(true);
+          setCoachBanner(
+            `Count-in (${leadInMeasures} ${leadInMeasures === 1 ? 'bar' : 'bars'} at ${effectiveBpm} BPM) — get ready for Beat 1!`,
+          );
+          return;
+        }
       }
       setIsPlaying(true);
       if (mode === 'wait') {
@@ -1438,7 +1496,7 @@ export default function PianoBuddyApp() {
 
   const handleToggleLoopCurrentBar = () => {
     const totalMeasures = Math.max(1, Math.ceil(totalBeats / beatsPerMeasure(song)));
-    const bar = Math.max(0, Math.min(totalMeasures - 1, Math.floor(currentBeat / beatsPerMeasure(song))));
+    const bar = Math.max(0, Math.min(totalMeasures - 1, Math.floor(Math.max(0, currentBeat) / beatsPerMeasure(song))));
     if (!loopMeasureRange) {
       setLoopMeasureRange([bar, bar]);
       resetPracticeState(song, bar * beatsPerMeasure(song));
@@ -1463,9 +1521,10 @@ export default function PianoBuddyApp() {
     resetPracticeState(song, 0);
     setCoachBanner(`Synthesizing ${env.name} (${env.sampleRate / 1000} kHz)...`);
     audio.startLiveSim(song, env, effectiveBpm, true, () => {
-      const leadInBeats = -(0.405 * effectiveBpm) / 60;
-      currentBeatRef.current = leadInBeats;
-      setCurrentBeat(leadInBeats);
+      flowAnchorBeatRef.current = 0;
+      const simPreRollBeats = -(0.405 * effectiveBpm) / 60;
+      currentBeatRef.current = simPreRollBeats;
+      setCurrentBeat(simPreRollBeats);
       setIsPlaying(true);
       setCoachBanner(
         `Live Acoustic Sim: ${env.name} (${env.sampleRate / 1000} kHz) streaming through DSP!`,
@@ -1501,13 +1560,25 @@ export default function PianoBuddyApp() {
   };
 
   // --- Computed Display Values ---
+  const leadInStatus =
+    mode === 'flow' && isPlaying && leadInMeasures > 0
+      ? computeLeadInStatus(
+          currentBeat,
+          flowAnchorBeatRef.current,
+          leadInMeasures,
+          beatsPerMeasure(song),
+        )
+      : null;
+
   const displayedSong: SheetSong = mode === 'freeplay' ? freePlaySong : song;
   const displayedBeat: number =
     mode === 'freeplay'
       ? isReplayingBook
         ? replayBeat
         : freePlayWriteBeat
-      : currentBeat;
+      : leadInStatus
+        ? flowAnchorBeatRef.current
+        : Math.max(0, currentBeat);
 
   const activeSystemIndex =
     mode === 'freeplay'
@@ -1520,14 +1591,25 @@ export default function PianoBuddyApp() {
           )
       : manualSystemIndex !== null
         ? manualSystemIndex
-        : beatToSystemIndex(song, currentBeat, effectiveMeasures);
+        : beatToSystemIndex(song, displayedBeat, effectiveMeasures);
 
   const targetNoteIds = useMemo(() => {
-    if (mode !== 'wait' || !isPlaying) return new Set<string>();
-    const group = chordGroups[waitGroupIdx];
-    if (!group) return new Set<string>();
-    return new Set(group.notes.filter((n) => !outcomes[n.id]).map((n) => n.id));
-  }, [chordGroups, isPlaying, mode, outcomes, waitGroupIdx]);
+    if (!isPlaying) return new Set<string>();
+    if (mode === 'wait') {
+      const group = chordGroups[waitGroupIdx];
+      if (!group) return new Set<string>();
+      return new Set(group.notes.filter((n) => !outcomes[n.id]).map((n) => n.id));
+    }
+    if (mode === 'flow' && leadInStatus) {
+      const anchorBeat = flowAnchorBeatRef.current;
+      return new Set(
+        song.notes
+          .filter((n) => Math.abs(n.beat - anchorBeat) <= 0.05 && !outcomes[n.id])
+          .map((n) => n.id),
+      );
+    }
+    return new Set<string>();
+  }, [chordGroups, isPlaying, leadInStatus, mode, outcomes, song.notes, waitGroupIdx]);
 
   const targetMidis = useMemo(() => {
     const set = new Set<number>();
@@ -1539,14 +1621,16 @@ export default function PianoBuddyApp() {
         }
       }
     } else if (mode === 'flow' && isPlaying) {
+      const refBeat = leadInStatus ? flowAnchorBeatRef.current : currentBeat;
+      const tol = leadInStatus ? 0.05 : 0.35;
       for (const n of song.notes) {
-        if (Math.abs(n.beat - currentBeat) <= 0.35 && !outcomes[n.id]) {
+        if (Math.abs(n.beat - refBeat) <= tol && !outcomes[n.id]) {
           set.add(n.midi);
         }
       }
     }
     return set;
-  }, [chordGroups, currentBeat, isPlaying, mode, outcomes, song.notes, waitGroupIdx]);
+  }, [chordGroups, currentBeat, isPlaying, leadInStatus, mode, outcomes, song.notes, waitGroupIdx]);
 
   const activeMidiSet = useMemo(() => {
     if (isReplayingBook && replayActiveMidis.length > 0) {
@@ -1754,18 +1838,50 @@ export default function PianoBuddyApp() {
           )}
 
           {mode === 'flow' && (
-            <Pressable
-              onPress={() => {
-                const idx = TEMPO_SCALES.indexOf(tempoScale as (typeof TEMPO_SCALES)[number]);
-                const next = TEMPO_SCALES[(idx + 1) % TEMPO_SCALES.length];
-                setTempoScale(next);
-              }}
-              style={[styles.pillBtn, isPhoneCompact && styles.pillBtnCompact]}
-            >
-              <Text style={[styles.pillBtnText, isPhoneCompact && styles.pillBtnTextCompact]}>
-                {isPhoneCompact ? `${effectiveBpm}` : `${effectiveBpm} BPM`}
-              </Text>
-            </Pressable>
+            <>
+              <Pressable
+                onPress={() => {
+                  const idx = TEMPO_SCALES.indexOf(tempoScale as (typeof TEMPO_SCALES)[number]);
+                  const next = TEMPO_SCALES[(idx + 1) % TEMPO_SCALES.length];
+                  setTempoScale(next);
+                }}
+                style={[styles.pillBtn, isPhoneCompact && styles.pillBtnCompact]}
+              >
+                <Text style={[styles.pillBtnText, isPhoneCompact && styles.pillBtnTextCompact]}>
+                  {isPhoneCompact ? `${effectiveBpm}` : `${effectiveBpm} BPM`}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  const next: LeadInMeasures =
+                    leadInMeasures === 1 ? 2 : leadInMeasures === 2 ? 0 : 1;
+                  setLeadInMeasures(next);
+                  AsyncStorage.setItem(STORAGE_KEY_FLOW_LEADIN, String(next)).catch(() => {});
+                  setCoachBanner(
+                    next === 0
+                      ? 'Flow Count-In OFF — song starts immediately on Beat 1.'
+                      : `Flow Count-In set to ${next} ${next === 1 ? 'bar' : 'bars'} (${next * Math.round(beatsPerMeasure(song))} beats) before Beat 1.`,
+                  );
+                }}
+                style={[
+                  styles.pillBtn,
+                  isPhoneCompact && styles.pillBtnCompact,
+                  leadInMeasures > 0 && styles.leadInPillActive,
+                ]}
+                accessibilityLabel="Cycle Flow count-in measures"
+              >
+                <Text
+                  style={[
+                    styles.pillBtnText,
+                    isPhoneCompact && styles.pillBtnTextCompact,
+                    leadInMeasures > 0 && styles.leadInPillTextActive,
+                  ]}
+                >
+                  {leadInLabel(leadInMeasures, isPhoneCompact)}
+                </Text>
+              </Pressable>
+            </>
           )}
 
           {/* 3-Way Input Selector when USB/BLE MIDI is detected, else single 🎤 Mic toggle pill */}
@@ -2006,6 +2122,52 @@ export default function PianoBuddyApp() {
           width={sheetWidth}
           height={isShortHeight ? 210 : isPortrait ? 680 : 480}
         />
+
+        {/* Non-blocking Flow Mode Lead-In Count-In Overlay (so the player sees Beat 1 notes clearly!) */}
+        {leadInStatus && (
+          <View style={styles.countInOverlay} pointerEvents="none">
+            <View style={[styles.countInCard, isPhoneCompact && styles.countInCardCompact]}>
+              <Text style={styles.countInKicker}>
+                {leadInStatus.totalBars > 1
+                  ? `COUNT-IN · BAR ${leadInStatus.barNumber} OF ${leadInStatus.totalBars}`
+                  : 'COUNT-IN'}
+              </Text>
+              <View style={styles.countInBeatsRow}>
+                {Array.from({ length: leadInStatus.beatsPerBar }, (_, idx) => {
+                  const beatNum = idx + 1;
+                  const isCurrent = beatNum === leadInStatus.beatInBar;
+                  const isPast = beatNum < leadInStatus.beatInBar;
+                  const isDownbeat = beatNum === 1;
+                  return (
+                    <View
+                      key={beatNum}
+                      style={[
+                        styles.countInDot,
+                        isPhoneCompact && styles.countInDotCompact,
+                        isPast && styles.countInDotPast,
+                        isCurrent &&
+                          (isDownbeat ? styles.countInDotDownbeat : styles.countInDotActive),
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.countInDotText,
+                          isPhoneCompact && styles.countInDotTextCompact,
+                          isCurrent && styles.countInDotTextActive,
+                        ]}
+                      >
+                        {beatNum}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </View>
+              <Text style={styles.countInHint}>
+                Get ready — play highlighted keys on Beat 1!
+              </Text>
+            </View>
+          </View>
+        )}
 
         {showWarmupToast && mode !== 'freeplay' && (
           <View style={styles.warmupToast} pointerEvents="box-none">
@@ -3153,5 +3315,98 @@ const styles = StyleSheet.create({
     color: '#C7D2FE',
     fontSize: 11.5,
     fontWeight: '800',
+  },
+  leadInPillActive: {
+    backgroundColor: '#3B2506',
+    borderColor: '#F59E0B',
+  },
+  leadInPillTextActive: {
+    color: '#FDE68A',
+  },
+  countInOverlay: {
+    position: 'absolute',
+    top: 12,
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 25,
+  },
+  countInCard: {
+    backgroundColor: 'rgba(11, 17, 32, 0.90)',
+    borderWidth: 1.5,
+    borderColor: '#F59E0B',
+    borderRadius: 16,
+    paddingHorizontal: 22,
+    paddingVertical: 12,
+    alignItems: 'center',
+    gap: 8,
+    shadowColor: '#000',
+    shadowOpacity: 0.45,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 10,
+  },
+  countInCardCompact: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 12,
+    gap: 5,
+  },
+  countInKicker: {
+    color: '#FCD34D',
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 1.4,
+  },
+  countInBeatsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  countInDot: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: '#1E293B',
+    borderWidth: 2,
+    borderColor: '#475569',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  countInDotCompact: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+  },
+  countInDotPast: {
+    backgroundColor: '#0F172A',
+    borderColor: '#334155',
+    opacity: 0.55,
+  },
+  countInDotActive: {
+    backgroundColor: '#F59E0B',
+    borderColor: '#FEF3C7',
+    transform: [{ scale: 1.14 }],
+  },
+  countInDotDownbeat: {
+    backgroundColor: '#10B981',
+    borderColor: '#D1FAE5',
+    transform: [{ scale: 1.18 }],
+  },
+  countInDotText: {
+    color: '#94A3B8',
+    fontSize: 18,
+    fontWeight: '900',
+  },
+  countInDotTextCompact: {
+    fontSize: 14,
+  },
+  countInDotTextActive: {
+    color: '#0B1120',
+  },
+  countInHint: {
+    color: '#CBD5E1',
+    fontSize: 11.5,
+    fontWeight: '600',
   },
 });

@@ -437,6 +437,10 @@ export function useAudioInput({
   // Reusable zero-GC scratch buffers for Base64 decode & software gain
   const decodeScratchRef = useRef<Float32Array>(new Float32Array(8192));
   const gainScratchRef = useRef<Float32Array>(new Float32Array(8192));
+  // Real-time native RN bridge backpressure state (prevents multi-second lag / Jetsam OOM spiral)
+  const nativeSkipUntilWallRef = useRef<number>(0);
+  const nativeLastFinishWallRef = useRef<number>(0);
+  const nativeConsecutiveBusyRef = useRef<number>(0);
 
   // Imperative 30fps telemetry store (never triggers PianoBuddyApp re-renders!)
   const telemetryRef = useRef<AudioTelemetry>({ ...INITIAL_AUDIO_TELEMETRY });
@@ -885,6 +889,9 @@ export function useAudioInput({
     }
     dspMidisRef.current.clear();
     detectorRef.current?.reset();
+    nativeSkipUntilWallRef.current = 0;
+    nativeLastFinishWallRef.current = 0;
+    nativeConsecutiveBusyRef.current = 0;
   }, [stopSim]);
 
   const stopAll = useCallback(async () => {
@@ -1008,6 +1015,11 @@ export function useAudioInput({
         nativeSubRef.current = emitter.addListener<NativeAudioDataPayload>('AudioData', (payload) => {
           if (!payload || payload.deltaSize === 0) return;
 
+          const startWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          if (startWall < nativeSkipUntilWallRef.current) {
+            return;
+          }
+
           if (payload.pcmFloat32 != null) {
             const floatChunk =
               payload.pcmFloat32 instanceof Float32Array
@@ -1021,6 +1033,22 @@ export function useAudioInput({
               feedFloatPcm(decoded.out, activeNativeSrRef.current, true, decoded.length);
             }
           }
+
+          // Real-time RN bridge queue backpressure: if chunks arrive back-to-back (<4ms gap)
+          // while processing takes >22ms, shed stale queued packets briefly so latency stays <50ms!
+          const endWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const procMs = endWall - startWall;
+          const gapSincePrev = startWall - nativeLastFinishWallRef.current;
+          nativeLastFinishWallRef.current = endWall;
+          if (gapSincePrev >= 0 && gapSincePrev < 4 && procMs > 22) {
+            nativeConsecutiveBusyRef.current += 1;
+            if (nativeConsecutiveBusyRef.current >= 2) {
+              nativeSkipUntilWallRef.current = endWall + Math.min(64, procMs);
+              nativeConsecutiveBusyRef.current = 0;
+            }
+          } else {
+            nativeConsecutiveBusyRef.current = 0;
+          }
         });
 
         const result = await AudioStudioModule.startRecording({
@@ -1028,7 +1056,7 @@ export function useAudioInput({
           channels: 1,
           encoding: 'pcm_16bit',
           streamFormat: Platform.OS === 'android' ? 'float32' : 'raw',
-          interval: Platform.OS === 'ios' ? 20 : 18,
+          interval: Platform.OS === 'ios' ? 32 : 24,
           keepAwake: false,
           enableProcessing: false,
           output: {

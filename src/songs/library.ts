@@ -567,8 +567,134 @@ export const SONG_RAIN_SKETCH: SheetSong = {
   ]),
 };
 
+export const SONG_JINGLE_BELLS: SheetSong = {
+  id: 'jingle-bells-simple',
+  title: 'Jingle Bells (Simplified)',
+  composer: 'J. L. Pierpont',
+  difficulty: 'Beginner',
+  bpm: 104,
+  timeSignature: [4, 4],
+  keySignatureFifths: 0,
+  keyName: 'C Major',
+  measuresPerSystem: 4,
+  description:
+    'Joyful 16-measure C-position arrangement with friendly left-hand chords — great for Flow count-in & chord practice!',
+  notes: buildNotes('jb', [
+    // System 1 (Measures 1-4): "Jingle bells, jingle bells, jingle all the way!"
+    // Measure 1 (C)
+    ['C3', 0, 4, 'bass', 5],
+    ['G3', 0, 4, 'bass', 1],
+    ['E4', 0, 1, 'treble', 3],
+    ['E4', 1, 1, 'treble', 3],
+    ['E4', 2, 2, 'treble', 3],
+    // Measure 2 (C)
+    ['C3', 4, 4, 'bass', 5],
+    ['G3', 4, 4, 'bass', 1],
+    ['E4', 4, 1, 'treble', 3],
+    ['E4', 5, 1, 'treble', 3],
+    ['E4', 6, 2, 'treble', 3],
+    // Measure 3 (C)
+    ['C3', 8, 4, 'bass', 5],
+    ['G3', 8, 4, 'bass', 1],
+    ['E4', 8, 1, 'treble', 3],
+    ['G4', 9, 1, 'treble', 5],
+    ['C4', 10, 1.5, 'treble', 1],
+    ['D4', 11.5, 0.5, 'treble', 2],
+    // Measure 4 (C triad)
+    ['C3', 12, 4, 'bass', 5],
+    ['E3', 12, 4, 'bass', 3],
+    ['G3', 12, 4, 'bass', 1],
+    ['E4', 12, 4, 'treble', 3],
+
+    // System 2 (Measures 5-8): "Oh what fun it is to ride in a one-horse open sleigh, hey!"
+    // Measure 5 (F/C)
+    ['C3', 16, 4, 'bass', 5],
+    ['F3', 16, 4, 'bass', 2],
+    ['F4', 16, 1, 'treble', 4],
+    ['F4', 17, 1, 'treble', 4],
+    ['F4', 18, 1.5, 'treble', 4],
+    ['F4', 19.5, 0.5, 'treble', 4],
+    // Measure 6 (C)
+    ['C3', 20, 4, 'bass', 5],
+    ['G3', 20, 4, 'bass', 1],
+    ['F4', 20, 1, 'treble', 4],
+    ['E4', 21, 1, 'treble', 3],
+    ['E4', 22, 1, 'treble', 3],
+    ['E4', 23, 1, 'treble', 3],
+    // Measure 7 (G/D)
+    ['D3', 24, 4, 'bass', 4],
+    ['G3', 24, 4, 'bass', 1],
+    ['E4', 24, 1, 'treble', 3],
+    ['D4', 25, 1, 'treble', 2],
+    ['D4', 26, 1, 'treble', 2],
+    ['E4', 27, 1, 'treble', 3],
+    // Measure 8 (G7/D)
+    ['D3', 28, 4, 'bass', 4],
+    ['F3', 28, 4, 'bass', 2],
+    ['G3', 28, 4, 'bass', 1],
+    ['D4', 28, 2, 'treble', 2],
+    ['G4', 30, 2, 'treble', 5],
+
+    // System 3 (Measures 9-12): "Jingle bells, jingle bells, jingle all the way!"
+    // Measure 9 (C)
+    ['C3', 32, 4, 'bass', 5],
+    ['G3', 32, 4, 'bass', 1],
+    ['E4', 32, 1, 'treble', 3],
+    ['E4', 33, 1, 'treble', 3],
+    ['E4', 34, 2, 'treble', 3],
+    // Measure 10 (C)
+    ['C3', 36, 4, 'bass', 5],
+    ['G3', 36, 4, 'bass', 1],
+    ['E4', 36, 1, 'treble', 3],
+    ['E4', 37, 1, 'treble', 3],
+    ['E4', 38, 2, 'treble', 3],
+    // Measure 11 (C)
+    ['C3', 40, 4, 'bass', 5],
+    ['G3', 40, 4, 'bass', 1],
+    ['E4', 40, 1, 'treble', 3],
+    ['G4', 41, 1, 'treble', 5],
+    ['C4', 42, 1.5, 'treble', 1],
+    ['D4', 43.5, 0.5, 'treble', 2],
+    // Measure 12 (C triad)
+    ['C3', 44, 4, 'bass', 5],
+    ['E3', 44, 4, 'bass', 3],
+    ['G3', 44, 4, 'bass', 1],
+    ['E4', 44, 4, 'treble', 3],
+
+    // System 4 (Measures 13-16): "Oh what fun it is to ride in a one-horse open sleigh!"
+    // Measure 13 (F/C)
+    ['C3', 48, 4, 'bass', 5],
+    ['F3', 48, 4, 'bass', 2],
+    ['F4', 48, 1, 'treble', 4],
+    ['F4', 49, 1, 'treble', 4],
+    ['F4', 50, 1.5, 'treble', 4],
+    ['F4', 51.5, 0.5, 'treble', 4],
+    // Measure 14 (C)
+    ['C3', 52, 4, 'bass', 5],
+    ['G3', 52, 4, 'bass', 1],
+    ['F4', 52, 1, 'treble', 4],
+    ['E4', 53, 1, 'treble', 3],
+    ['E4', 54, 1, 'treble', 3],
+    ['E4', 55, 1, 'treble', 3],
+    // Measure 15 (G7/D)
+    ['D3', 56, 4, 'bass', 4],
+    ['F3', 56, 4, 'bass', 2],
+    ['G3', 56, 4, 'bass', 1],
+    ['G4', 56, 1, 'treble', 5],
+    ['G4', 57, 1, 'treble', 5],
+    ['F4', 58, 1, 'treble', 4],
+    ['D4', 59, 1, 'treble', 2],
+    // Measure 16 (Final C triad)
+    ['C3', 60, 4, 'bass', 5],
+    ['E3', 60, 4, 'bass', 3],
+    ['G3', 60, 4, 'bass', 1],
+    ['C4', 60, 4, 'treble', 1],
+  ]),
+};
+
 export const SONG_LIBRARY: SheetSong[] = [
   SONG_TWINKLE,
+  SONG_JINGLE_BELLS,
   SONG_ODE_TO_JOY,
   SONG_CHORD_PROGRESSION,
   SONG_MINUET_G,

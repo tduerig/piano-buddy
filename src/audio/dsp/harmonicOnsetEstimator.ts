@@ -30,9 +30,26 @@ import {
 } from './types';
 
 const HARMONIC_WEIGHTS = [1.0, 0.78, 0.58, 0.42, 0.30, 0.22] as const;
+const WEIGHT_SUM_INV_POW = new Float32Array(7);
+{
+  let acc = 0;
+  WEIGHT_SUM_INV_POW[0] = 1;
+  for (let n = 1; n <= 6; n++) {
+    acc += HARMONIC_WEIGHTS[n - 1];
+    WEIGHT_SUM_INV_POW[n] = 1 / Math.pow(acc, 0.72);
+  }
+}
+const LOG_TO_DB = 20 / Math.LN10;
+const CENTS_TO_RATIO = Math.LN2 / 1200; // ~0.00057762265
 const MAX_PROFILE_HARMONICS = 8;
 const NOMINAL_INHARMONICITY_B = 0.00018; // Centered in [0, 0.0004] -> ±25¢ covers piano, strings, guitar, winds
 const HARMONIC_DELTAS_DOWN = [12, 19, 24, 28, 31, 34, 36] as const;
+const SUB_DELTAS_OCT_TWELFTH = [12, 19] as const;
+const ADJ_DELTAS = [-1, 1] as const;
+const EMERGING_SUB_DELTAS = [12, 19, 24, 28, 31] as const;
+const UPPER_PARENT_DELTAS = [12, 19, 24] as const;
+const PHYS_CAP_BASS = [1.0, 1.45, 0.72, 0.36, 0.24, 0.16, 0.10, 0.06] as const;
+const PHYS_CAP_TREBLE = [1.0, 0.85, 0.52, 0.32, 0.22, 0.14, 0.09, 0.05] as const;
 
 interface RawCandidate {
   midi: number;
@@ -116,8 +133,9 @@ export class AcousticPolyphonicEngine {
   private totalSamples = 0;
   private frameIndex = 0;
 
-  // Precomputed CQT bin offsets for harmonics n = 1..8 (in CQT bins)
+  // Precomputed CQT bin offsets for harmonics n = 1..8 (in CQT bins) & per-MIDI base frequencies
   private readonly harmonicBinOffsets: Float32Array;
+  private readonly midiFreqs: Float32Array;
 
   // Reusable per-frame scratch buffers (zero GC per hop)
   private readonly residual: Float32Array;
@@ -127,13 +145,23 @@ export class AcousticPolyphonicEngine {
   private readonly rawNoteFluxDb: Float32Array;
   private readonly jointActivations: Float32Array;
   private readonly jointUncollided: Float32Array;
+  private readonly envScratch: Float32Array;
   private readonly prePartialPool: Float32Array[];
   private readonly preBinPool: Float32Array[];
   private readonly expectedMidiMask: Uint8Array;
   private readonly pickedMask: Uint8Array;
+  private readonly pass0Mask: Uint8Array;
+  private readonly pass0Indices: Int16Array;
   private readonly trackers: VoiceTracker[];
   private readonly partialScratchPool: Float32Array[];
   private readonly binScratchPool: Float32Array[];
+  private readonly pass0CandPool: RawCandidate[];
+  private readonly candPool: RawCandidate[];
+  private readonly preCandPool: SolverCandidateInput[];
+  private readonly preCandActive: SolverCandidateInput[];
+  private readonly roundCandidates: Array<RawCandidate | null>;
+  private readonly pickedByIdx: Array<RawCandidate | null>;
+  private readonly pickedList: RawCandidate[] = [];
 
   private lastFrame: CqtFrameSnapshot | null = null;
 
@@ -163,6 +191,11 @@ export class AcousticPolyphonicEngine {
         CQT_BINS_PER_OCTAVE * Math.log2(n * Math.sqrt(1 + NOMINAL_INHARMONICITY_B * n * n));
     }
 
+    this.midiFreqs = new Float32Array(this.numNotes);
+    for (let i = 0; i < this.numNotes; i++) {
+      this.midiFreqs[i] = midiToFreq(this.minMidi + i, this.a4Hz);
+    }
+
     this.residual = new Float32Array(CQT_NUM_BINS);
     this.prevFastPreview = new Float32Array(CQT_NUM_BINS);
     this.noteEnergies = new Float32Array(this.numNotes);
@@ -170,8 +203,11 @@ export class AcousticPolyphonicEngine {
     this.rawNoteFluxDb = new Float32Array(this.numNotes);
     this.jointActivations = new Float32Array(this.numNotes);
     this.jointUncollided = new Float32Array(this.numNotes);
+    this.envScratch = new Float32Array(MAX_PROFILE_HARMONICS);
     this.expectedMidiMask = new Uint8Array(this.numNotes);
     this.pickedMask = new Uint8Array(this.numNotes);
+    this.pass0Mask = new Uint8Array(this.numNotes);
+    this.pass0Indices = new Int16Array(this.numNotes);
 
     this.partialScratchPool = Array.from(
       { length: this.numNotes },
@@ -189,6 +225,41 @@ export class AcousticPolyphonicEngine {
       { length: this.numNotes },
       () => new Float32Array(MAX_PROFILE_HARMONICS),
     );
+
+    const makeRaw = (i: number, partials: Float32Array, partialBins: Float32Array): RawCandidate => ({
+      midi: this.minMidi + i,
+      idx: i,
+      bExact: 0,
+      freqHz: this.midiFreqs[i],
+      centsOffset: 0,
+      f0Energy: 0,
+      f0Raw: 0,
+      f0SnrDb: 0,
+      fluxDb: 0,
+      salience: 0,
+      matchedHarmonics: 0,
+      oddEnergy: 0,
+      evenEnergy: 0,
+      partials,
+      partialBins,
+    });
+
+    this.pass0CandPool = Array.from({ length: this.numNotes }, (_, i) =>
+      makeRaw(i, this.prePartialPool[i], this.preBinPool[i]),
+    );
+    this.candPool = Array.from({ length: this.numNotes }, (_, i) =>
+      makeRaw(i, this.partialScratchPool[i], this.binScratchPool[i]),
+    );
+    this.preCandPool = Array.from({ length: this.numNotes }, (_, i) => ({
+      midi: this.minMidi + i,
+      idx: i,
+      initialSalience: 0,
+      partialBins: this.preBinPool[i],
+      partials: this.prePartialPool[i],
+    }));
+    this.preCandActive = new Array<SolverCandidateInput>(this.numNotes);
+    this.roundCandidates = new Array<RawCandidate | null>(this.numNotes).fill(null);
+    this.pickedByIdx = new Array<RawCandidate | null>(this.numNotes).fill(null);
 
     this.trackers = Array.from({ length: this.numNotes }, (_, i) =>
       this.createEmptyTracker(this.minMidi + i),
@@ -293,17 +364,26 @@ export class AcousticPolyphonicEngine {
   }
 
   /**
-   * Evaluates a single candidate fundamental `midi` against the current residual CQT spectrum.
+   * Evaluates a single candidate fundamental `midi` against the current residual CQT spectrum,
+   * writing into `destPool[idx]` in place (zero per-hop allocations).
    */
   private scoreCandidate(
     midi: number,
     res: Float32Array,
     cqt: CqtAnalysisResult,
     isActive: boolean,
+    destPool: RawCandidate[],
   ): RawCandidate | null {
     const idx = midi - this.minMidi;
     const c0 = (midi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
     if (c0 < 2 || c0 >= CQT_NUM_BINS - 2) return null;
+
+    // Fast SNR pre-filter: skips ~85% of quiet MIDI keys in 3 float comparisons before peak/harmonic math
+    const minSnrDb = isActive ? 5.0 : 6.8;
+    const snrDbArr = cqt.snrDb;
+    if (snrDbArr[c0] < minSnrDb && snrDbArr[c0 - 1] < minSnrDb && snrDbArr[c0 + 1] < minSnrDb) {
+      return null;
+    }
 
     // 1. Strict local-maximum peak check near c0 (±1 CQT bin = ±33¢) on raw/residual CQT
     //    Prevents adjacent-semitone skirts (e.g. G2 bleeding into F#2/G#2) from scoring!
@@ -333,7 +413,7 @@ export class AcousticPolyphonicEngine {
     let usedResidualPeak = false;
     if (bestPeakBin < 0) {
       // If note is already active and sustaining smoothly inside a chord, allow exact c0 bin if SNR >= +5 dB
-      if (isActive && cqt.snrDb[c0] >= 5.0 && res[c0] > 0.0012) {
+      if (isActive && snrDbArr[c0] >= 5.0 && res[c0] > 0.0012) {
         bestPeakBin = c0;
         bestPeakVal = raw[c0];
       } else if (
@@ -346,7 +426,7 @@ export class AcousticPolyphonicEngine {
         !(idx + 1 < this.numNotes && this.pickedMask[idx + 1] === 1) &&
         res[c0] > 0.0020 &&
         res[c0] >= raw[c0] * 0.60 &&
-        cqt.snrDb[c0] >= 7.0 &&
+        snrDbArr[c0] >= 7.0 &&
         res[c0] > res[c0 - 1] &&
         res[c0] > res[c0 + 1] &&
         res[c0] > res[c0 - 2] &&
@@ -360,6 +440,15 @@ export class AcousticPolyphonicEngine {
       }
     }
 
+    // 2. Check 1f0 SNR & residual energy BEFORE parabolic log calls
+    const f0SnrDb = snrDbArr[bestPeakBin];
+    if (f0SnrDb < minSnrDb) return null;
+
+    const resBest = res[bestPeakBin];
+    const resC0Scaled = res[c0] * 0.85;
+    const f0Energy = resBest > resC0Scaled ? resBest : resC0Scaled;
+    if (f0Energy <= 0.0007) return null;
+
     // Parabolic log-magnitude peak refinement around bestPeakBin
     const eps = 1e-8;
     const refineSrc = usedResidualPeak ? res : raw;
@@ -369,63 +458,62 @@ export class AcousticPolyphonicEngine {
     const denom = lLog - 2 * cLog + rLog;
     let delta = 0;
     if (denom < -1e-9) {
-      delta = Math.max(-0.5, Math.min(0.5, (0.5 * (lLog - rLog)) / denom));
+      delta = (0.5 * (lLog - rLog)) / denom;
+      if (delta < -0.5) delta = -0.5;
+      else if (delta > 0.5) delta = 0.5;
     }
     const bExact = bestPeakBin + delta;
     const centsOffset = (bExact - c0) * (100 / CQT_BINS_PER_SEMITONE);
     const maxCents = isActive ? 38 : 32;
-    if (Math.abs(centsOffset) > maxCents) return null;
-
-    // 2. Check 1f0 SNR over local 1-octave median floor (Weak-1f0 accepted >= +6.8 dB, Subharmonic C2 rejected < +5 dB!)
-    const f0SnrDb = cqt.snrDb[bestPeakBin];
-    const minSnrDb = isActive ? 5.0 : 6.8;
-    if (f0SnrDb < minSnrDb) return null;
-
-    const f0Energy = Math.max(res[bestPeakBin], res[c0] * 0.85);
-    if (f0Energy <= 0.0007) return null;
+    if (centsOffset > maxCents || centsOffset < -maxCents) return null;
 
     // 3. Inharmonicity-tolerant weighted harmonic summation S(f0) over n = 1..6 (store profile n = 1..8)
-    const partials = this.partialScratchPool[idx];
-    const partialBins = this.binScratchPool[idx];
-    partials.fill(0);
-    partialBins.fill(0);
-
+    const out = destPool[idx];
+    const partials = out.partials;
+    const partialBins = out.partialBins;
     partials[0] = f0Energy;
     partialBins[0] = bExact;
+    for (let k = 1; k < MAX_PROFILE_HARMONICS; k++) {
+      partials[k] = 0;
+      partialBins[k] = 0;
+    }
 
     let weightedSum = HARMONIC_WEIGHTS[0] * f0Energy;
-    let activeWeightSum = HARMONIC_WEIGHTS[0];
+    let activeHarmCount = 1;
     let matchedHarmonics = 1;
     let oddEnergy = f0Energy;
     let evenEnergy = 0;
 
     const maxBin = CQT_NUM_BINS - 2;
+    const offsets = this.harmonicBinOffsets;
     for (let n = 2; n <= MAX_PROFILE_HARMONICS; n++) {
-      const targetBin = bExact + this.harmonicBinOffsets[n - 1];
+      const targetBin = bExact + offsets[n - 1];
       if (targetBin >= maxBin) break;
       const center = Math.round(targetBin);
       // Search ±1 CQT bin (±33¢, covering ±25¢ tolerance Δ_n and B ∈ [0, 0.0004] cleanly)
       let pVal = 0;
       let pBin = center;
-      for (let b = Math.max(1, center - 1); b <= Math.min(maxBin, center + 1); b++) {
-        if (res[b] > pVal) {
-          pVal = res[b];
+      const bLo = center > 1 ? center - 1 : 1;
+      const bHi = center < maxBin ? center + 1 : maxBin;
+      for (let b = bLo; b <= bHi; b++) {
+        const rv = res[b];
+        if (rv > pVal) {
+          pVal = rv;
           pBin = b;
         }
       }
       partials[n - 1] = pVal;
       partialBins[n - 1] = pBin;
 
-      const isPresent = pVal > 0.0006 && cqt.snrDb[pBin] >= 3.5;
+      const isPresent = pVal > 0.0006 && snrDbArr[pBin] >= 3.5;
       if (n <= 6) {
-        const w = HARMONIC_WEIGHTS[n - 1];
-        activeWeightSum += w;
+        activeHarmCount = n;
         if (isPresent) {
-          weightedSum += w * pVal;
+          weightedSum += HARMONIC_WEIGHTS[n - 1] * pVal;
           matchedHarmonics++;
         }
       }
-      if (n % 2 === 1) {
+      if ((n & 1) === 1) {
         oddEnergy += pVal;
       } else {
         evenEnergy += pVal;
@@ -437,8 +525,8 @@ export class AcousticPolyphonicEngine {
     // In open chords (e.g. C3+G3+E4), 5*C3 (= 2*E4) and 5*G3 (= 3*E4) can erase E4's 2f0/3f0 from `res`,
     // so if an uncollided +10 dB fundamental STILL sits untouched in `res`, allow pre-subtraction 2f0/3f0 evidence!
     if (midi < 72 && !isActive) {
-      const has2nd = partials[1] > 0.0008 && cqt.snrDb[Math.round(partialBins[1])] >= 3.5;
-      const has3rd = partials[2] > 0.0008 && cqt.snrDb[Math.round(partialBins[2])] >= 3.5;
+      const has2nd = partials[1] > 0.0008 && snrDbArr[partialBins[1] | 0] >= 3.5;
+      const has3rd = partials[2] > 0.0008 && snrDbArr[partialBins[2] | 0] >= 3.5;
       const preP = this.prePartialPool[idx];
       const hasPreSharedSupport =
         f0SnrDb >= 10.0 &&
@@ -450,7 +538,8 @@ export class AcousticPolyphonicEngine {
       }
     }
     if (midi <= 54 && !isActive) {
-      const oddSupport = oddEnergy / Math.max(1e-6, oddEnergy + evenEnergy);
+      const oddEven = oddEnergy + evenEnergy;
+      const oddSupport = oddEnergy / (oddEven > 1e-6 ? oddEven : 1e-6);
       if (f0SnrDb < 11.0 && oddSupport < 0.16) return null;
     }
 
@@ -461,27 +550,26 @@ export class AcousticPolyphonicEngine {
 
     // Normalize harmonic summation gently so 6-harmonic true fundamentals beat 3-harmonic octaves,
     // while high notes (C5–C6 with 3–4 partials < 6 kHz) remain strong!
-    const salience = weightedSum / Math.pow(activeWeightSum, 0.72);
-    const freqHz = this.a4Hz * Math.pow(2, (midi + centsOffset / 100 - 69) / 12);
-    const fluxDb = Math.max(cqt.fluxDb[bestPeakBin], cqt.fluxDb[c0]);
+    const salience = weightedSum * WEIGHT_SUM_INV_POW[activeHarmCount];
+    const freqHz = this.midiFreqs[idx] * (1 + centsOffset * CENTS_TO_RATIO);
+    const fbBest = cqt.fluxDb[bestPeakBin];
+    const fbC0 = cqt.fluxDb[c0];
+    const fluxDb = fbBest > fbC0 ? fbBest : fbC0;
 
-    return {
-      midi,
-      idx,
-      bExact,
-      freqHz,
-      centsOffset,
-      f0Energy,
-      f0Raw: bestPeakVal,
-      f0SnrDb,
-      fluxDb,
-      salience,
-      matchedHarmonics,
-      oddEnergy,
-      evenEnergy,
-      partials,
-      partialBins,
-    };
+    out.midi = midi;
+    out.idx = idx;
+    out.bExact = bExact;
+    out.freqHz = freqHz;
+    out.centsOffset = centsOffset;
+    out.f0Energy = f0Energy;
+    out.f0Raw = bestPeakVal;
+    out.f0SnrDb = f0SnrDb;
+    out.fluxDb = fluxDb;
+    out.salience = salience;
+    out.matchedHarmonics = matchedHarmonics;
+    out.oddEnergy = oddEnergy;
+    out.evenEnergy = evenEnergy;
+    return out;
   }
 
   /**
@@ -628,7 +716,7 @@ export class AcousticPolyphonicEngine {
         p[3] > 0.003 &&
         (p[5] > p[4] * 1.20 || p[1] > p[0] * 1.40));
 
-    const env = new Float32Array(MAX_PROFILE_HARMONICS);
+    const env = this.envScratch;
     env[0] = p[0];
 
     if (hasOctaveSawtooth) {
@@ -636,28 +724,34 @@ export class AcousticPolyphonicEngine {
       // (NEVER sqrt(env[2]*env[4]), which explodes when G3 sits on 3*C3 and E4 sits on 5*C3!).
       // When preserveOctave is confirmed, also cap env[1] at 0.58 * p[1] so destructive phase interference
       // between 2*L and a staggered 1*H (e.g. C4 struck 28-40ms after C3!) NEVER wipes res[H] to zero!
-      const physCap =
-        cand.midi <= 59
-          ? [1.0, 1.45, 0.72, 0.36, 0.24, 0.16, 0.10, 0.06]
-          : [1.0, 0.85, 0.52, 0.32, 0.22, 0.14, 0.09, 0.05];
+      const physCap = cand.midi <= 59 ? PHYS_CAP_BASS : PHYS_CAP_TREBLE;
+      const invTilt0 = 1 / tilt0;
       for (let n = 1; n < MAX_PROFILE_HARMONICS; n++) {
         const bn = Math.round(bins[n]);
-        const tiltRatio = bn >= 0 && bn < CQT_NUM_BINS ? tiltComp[bn] / tilt0 : 1.0;
+        const tiltRatio = bn >= 0 && bn < CQT_NUM_BINS ? tiltComp[bn] * invTilt0 : 1.0;
         let cap = p[0] * physCap[n] * tiltRatio;
         if (n === 1 && preserveOctave) {
-          cap = Math.min(cap, p[1] * 0.58);
+          const p1Cap = p[1] * 0.58;
+          if (p1Cap < cap) cap = p1Cap;
         }
-        env[n] = Math.min(p[n], cap);
+        env[n] = p[n] < cap ? p[n] : cap;
       }
     } else {
       // Smooth unimodal instrument envelope:
       // Allows bass body boost at 2f0 up to 2.25× 1f0 (+7 dB) & 3f0 up to 1.55× 1f0 (fixes weak-1f0 F3!),
       // and removes tilt-compensated unimodal upper partials cleanly so C6 (2*C5) doesn't ghost in C5-E5-G5.
-      const refBase = Math.max(p[0], 1e-6);
-      env[1] = Math.min(p[1], refBase * (cand.midi <= 60 ? 2.25 : 1.85));
-      env[2] = Math.min(p[2], Math.max(refBase * 1.55, env[1] * 1.35));
+      const refBase = p[0] > 1e-6 ? p[0] : 1e-6;
+      const c1 = refBase * (cand.midi <= 60 ? 2.25 : 1.85);
+      env[1] = p[1] < c1 ? p[1] : c1;
+      const c2a = refBase * 1.55;
+      const c2b = env[1] * 1.35;
+      const c2 = c2a > c2b ? c2a : c2b;
+      env[2] = p[2] < c2 ? p[2] : c2;
       for (let n = 3; n < MAX_PROFILE_HARMONICS; n++) {
-        env[n] = Math.min(p[n], Math.max(env[n - 1] * 1.25, p[n] * 0.98));
+        const prevScaled = env[n - 1] * 1.25;
+        const pScaled = p[n] * 0.98;
+        const lim = prevScaled > pScaled ? prevScaled : pScaled;
+        env[n] = p[n] < lim ? p[n] : lim;
       }
     }
 
@@ -698,15 +792,19 @@ export class AcousticPolyphonicEngine {
       const center = Math.round(bins[n]);
       if (center < 1 || center >= CQT_NUM_BINS - 1) continue;
 
-      res[center] = Math.max(0, res[center] - subAmp * 1.05);
+      const s0 = res[center] - subAmp * 1.05;
+      res[center] = s0 > 0 ? s0 : 0;
       // Narrow ±1 CQT bin (±33¢) full peak removal — strictly zero at ±2 bins (±67¢) so semitones (±3 bins) are untouched!
-      res[center - 1] = Math.max(0, res[center - 1] - subAmp * 1.02);
-      res[center + 1] = Math.max(0, res[center + 1] - subAmp * 1.02);
+      const side = subAmp * 1.02;
+      const sl = res[center - 1] - side;
+      res[center - 1] = sl > 0 ? sl : 0;
+      const sr = res[center + 1] - side;
+      res[center + 1] = sr > 0 ? sr : 0;
     }
   }
 
   /**
-   * Builds normalized 8-harmonic timbre vector for DetectedVoiceEvent.
+   * Builds normalized 8-harmonic timbre vector for DetectedVoiceEvent (zero string allocations).
    */
   private buildHarmonicProfile(
     partials: Float32Array,
@@ -715,15 +813,16 @@ export class AcousticPolyphonicEngine {
     for (let i = 0; i < MAX_PROFILE_HARMONICS; i++) {
       if (partials[i] > maxVal) maxVal = partials[i];
     }
+    const inv = 1000 / maxVal;
     return [
-      Number((partials[0] / maxVal).toFixed(3)),
-      Number((partials[1] / maxVal).toFixed(3)),
-      Number((partials[2] / maxVal).toFixed(3)),
-      Number((partials[3] / maxVal).toFixed(3)),
-      Number((partials[4] / maxVal).toFixed(3)),
-      Number((partials[5] / maxVal).toFixed(3)),
-      Number((partials[6] / maxVal).toFixed(3)),
-      Number((partials[7] / maxVal).toFixed(3)),
+      Math.round(partials[0] * inv) * 0.001,
+      Math.round(partials[1] * inv) * 0.001,
+      Math.round(partials[2] * inv) * 0.001,
+      Math.round(partials[3] * inv) * 0.001,
+      Math.round(partials[4] * inv) * 0.001,
+      Math.round(partials[5] * inv) * 0.001,
+      Math.round(partials[6] * inv) * 0.001,
+      Math.round(partials[7] * inv) * 0.001,
     ];
   }
 
@@ -745,22 +844,38 @@ export class AcousticPolyphonicEngine {
     res.set(cqt.whitened);
 
     // Capture un-subtracted raw f0 energy & flux per MIDI for temporal ATTACK/DECAY & re-strike tracking
-    for (let i = 0; i < this.numNotes; i++) {
-      const c0 = (this.minMidi + i - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
-      this.rawNoteF0[i] = Math.max(cqt.raw[c0 - 1], cqt.raw[c0], cqt.raw[c0 + 1]);
-      this.rawNoteFluxDb[i] = Math.max(cqt.fluxDb[c0 - 1], cqt.fluxDb[c0], cqt.fluxDb[c0 + 1]);
+    const cqtRaw = cqt.raw;
+    const cqtFlux = cqt.fluxDb;
+    const numNotes = this.numNotes;
+    const baseOffset = (this.minMidi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
+    for (let i = 0; i < numNotes; i++) {
+      const c0 = baseOffset + i * CQT_BINS_PER_SEMITONE;
+      const r0 = cqtRaw[c0 - 1];
+      const r1 = cqtRaw[c0];
+      const r2 = cqtRaw[c0 + 1];
+      this.rawNoteF0[i] = r0 > r1 ? (r0 > r2 ? r0 : r2) : (r1 > r2 ? r1 : r2);
+      const f0 = cqtFlux[c0 - 1];
+      const f1 = cqtFlux[c0];
+      const f2 = cqtFlux[c0 + 1];
+      this.rawNoteFluxDb[i] = f0 > f1 ? (f0 > f2 ? f0 : f2) : (f1 > f2 ? f1 : f2);
     }
 
     // Dynamic salience floor scales with room noise & echoGuard
-    const noiseFactor = Math.max(0, Math.min(1, (cqt.noiseFloorDb + 58) / 28));
+    let noiseFactor = (cqt.noiseFloorDb + 58) / 28;
+    if (noiseFactor < 0) noiseFactor = 0;
+    else if (noiseFactor > 1) noiseFactor = 1;
     const baseMinSalience =
       (this.echoGuard === 'strong' ? 0.0095 : 0.0072) * (1 + noiseFactor * 1.15);
 
     this.pickedMask.fill(0);
+    this.pass0Mask.fill(0);
     this.jointActivations.fill(0);
     this.jointUncollided.fill(0);
-    const picked: RawCandidate[] = [];
-    const pickedByIdx: Array<RawCandidate | null> = new Array(this.numNotes).fill(null);
+    const picked = this.pickedList;
+    picked.length = 0;
+    const pickedByIdx = this.pickedByIdx;
+    pickedByIdx.fill(null);
+    const roundCandidates = this.roundCandidates;
     const debugCandidates: AcousticDebugCandidate[] = [];
 
     // Guard against broadband chatter / unpitched noise frames
@@ -773,77 +888,162 @@ export class AcousticPolyphonicEngine {
       // --- Pass 0: Joint KL-Divergence (β = 1) Sparse Harmonic Decomposition (Mauch/Dixon + Dessein/Cont) ---
       // Solves all active chord voices simultaneously BEFORE greedy subtraction so shared partials
       // (2*C3=C4, 3*C3=2*G3=G4, 3*E3=B3) and softer fingers (-8 dB 3rd/7th) are apportioned accurately!
-      const preCands: SolverCandidateInput[] = [];
-      for (let i = 0; i < this.numNotes; i++) {
-        this.prePartialPool[i].fill(0);
-        this.preBinPool[i].fill(0);
+      // Writes directly into pass0CandPool / prePartialPool / preBinPool (zero copies, zero allocations).
+      let pass0Count = 0;
+      const preCandActive = this.preCandActive;
+      const preCandPool = this.preCandPool;
+      const pass0Indices = this.pass0Indices;
+      const pass0CandPool = this.pass0CandPool;
+
+      for (let i = 0; i < numNotes; i++) {
         const midi = this.minMidi + i;
         const tr = this.trackers[i];
-        const cand = this.scoreCandidate(midi, cqt.whitened, cqt, tr.active);
-        if (!cand) continue;
+        const cand = this.scoreCandidate(midi, cqt.whitened, cqt, tr.active, pass0CandPool);
+        if (!cand) {
+          const pp = this.prePartialPool[i];
+          pp[0] = 0;
+          pp[1] = 0;
+          pp[2] = 0;
+          continue;
+        }
         const preMin = tr.active ? baseMinSalience * 0.35 : baseMinSalience * 0.85;
-        if (cand.salience < preMin) continue;
+        if (cand.salience < preMin) {
+          const pp = this.prePartialPool[i];
+          pp[0] = 0;
+          pp[1] = 0;
+          pp[2] = 0;
+          continue;
+        }
 
-        this.prePartialPool[i].set(cand.partials);
-        this.preBinPool[i].set(cand.partialBins);
-        preCands.push({
-          midi,
-          idx: i,
-          initialSalience: cand.salience,
-          partialBins: this.preBinPool[i],
-          partials: this.prePartialPool[i],
-        });
+        this.pass0Mask[i] = 1;
+        pass0Indices[pass0Count] = i;
+        const pc = preCandPool[i];
+        pc.initialSalience = cand.salience;
+        preCandActive[pass0Count] = pc;
+        pass0Count++;
       }
 
-      if (preCands.length > 0) {
-        if (preCands.length > MAX_SOLVER_CANDIDATES) {
-          preCands.sort((a, b) => b.initialSalience - a.initialSalience);
-          preCands.length = MAX_SOLVER_CANDIDATES;
+      if (pass0Count === 1) {
+        const idx0 = preCandActive[0].idx;
+        const a0 = preCandActive[0].initialSalience > 1e-4 ? preCandActive[0].initialSalience : 1e-4;
+        this.jointActivations[idx0] = a0;
+        this.jointUncollided[idx0] = 1;
+        jointMaxAct = a0;
+      } else if (pass0Count >= 2) {
+        let solverCount = pass0Count;
+        if (solverCount > MAX_SOLVER_CANDIDATES) {
+          // Partial selection sort for top MAX_SOLVER_CANDIDATES by initialSalience (zero GC!)
+          for (let a = 0; a < MAX_SOLVER_CANDIDATES; a++) {
+            let maxIdx = a;
+            let maxSal = preCandActive[a].initialSalience;
+            for (let b = a + 1; b < pass0Count; b++) {
+              const sb = preCandActive[b].initialSalience;
+              if (sb > maxSal) {
+                maxSal = sb;
+                maxIdx = b;
+              }
+            }
+            if (maxIdx !== a) {
+              const tmp = preCandActive[a];
+              preCandActive[a] = preCandActive[maxIdx];
+              preCandActive[maxIdx] = tmp;
+            }
+          }
+          solverCount = MAX_SOLVER_CANDIDATES;
         }
-        const solved = this.sparseSolver.solve(cqt.whitened, preCands, 14, 0.05, cqt.tiltComp);
+        const solved = this.sparseSolver.solve(
+          cqt.whitened,
+          preCandActive,
+          12,
+          0.05,
+          cqt.tiltComp,
+          solverCount,
+        );
         jointMaxAct = solved.maxActivation;
-        for (let k = 0; k < preCands.length; k++) {
-          const idx = preCands[k].idx;
+        for (let k = 0; k < solverCount; k++) {
+          const idx = preCandActive[k].idx;
           this.jointActivations[idx] = solved.activations[k];
           this.jointUncollided[idx] = solved.uncollidedRatio[k];
         }
       }
 
+      const recoveryStartIdx = Math.max(0, 55 - this.minMidi);
+      const recoveryEndIdx = Math.min(numNotes - 1, 69 - this.minMidi);
+
       for (let iter = 0; iter < this.maxPolyphony; iter++) {
-        // Score all remaining unpicked MIDI notes on current residual
+        // On iter === 0, res === cqt.whitened so REUSE Pass 0's scored candidates directly!
+        // On iter >= 1, rescore ONLY Pass 0 indices + unpicked 55..69 residual-peak recovery candidates!
         let best: RawCandidate | null = null;
-        const roundCandidates: Array<RawCandidate | null> = new Array(this.numNotes).fill(null);
+        roundCandidates.fill(null);
 
-        for (let i = 0; i < this.numNotes; i++) {
-          if (this.pickedMask[i] !== 0) continue;
-          const midi = this.minMidi + i;
-          const tr = this.trackers[i];
-          const cand = this.scoreCandidate(midi, res, cqt, tr.active);
-          if (!cand) continue;
+        if (iter === 0) {
+          for (let p = 0; p < pass0Count; p++) {
+            const i = pass0Indices[p];
+            const tr = this.trackers[i];
+            const cand = pass0CandPool[i];
+            const reqSal = tr.active ? baseMinSalience * 0.38 : baseMinSalience;
+            if (cand.salience < reqSal) continue;
 
-          // Required salience threshold (hysteresis: lower to sustain active voice!)
-          const reqSal = tr.active ? baseMinSalience * 0.38 : baseMinSalience;
-          if (cand.salience < reqSal) continue;
+            roundCandidates[i] = cand;
+            if (!best || cand.salience > best.salience) {
+              best = cand;
+            }
+          }
+        } else {
+          for (let p = 0; p < pass0Count; p++) {
+            const i = pass0Indices[p];
+            if (this.pickedMask[i] !== 0) continue;
+            const midi = this.minMidi + i;
+            const tr = this.trackers[i];
+            const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool);
+            if (!cand) continue;
 
-          // Polyphony floor relative to strongest voice already picked this frame:
-          // Relax to 0.10 (Benetos & Dixon) when Joint KL-NMF confirms genuine independent support
-          // so softer fingers (-8 dB 3rd / 7th / pinky) survive in 4- and 5-note chords!
-          if (picked.length > 0 && !tr.active) {
-            const hasJointSupport =
-              jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * 0.11;
-            const floorRatio = hasJointSupport
-              ? midi >= 72
-                ? 0.09
-                : 0.10
-              : midi >= 72
-                ? 0.14
-                : 0.18;
-            if (cand.salience < picked[0].salience * floorRatio) continue;
+            const reqSal = tr.active ? baseMinSalience * 0.38 : baseMinSalience;
+            if (cand.salience < reqSal) continue;
+
+            if (picked.length > 0 && !tr.active) {
+              const hasJointSupport =
+                jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * 0.11;
+              const floorRatio = hasJointSupport
+                ? midi >= 72
+                  ? 0.09
+                  : 0.10
+                : midi >= 72
+                  ? 0.14
+                  : 0.18;
+              if (cand.salience < picked[0].salience * floorRatio) continue;
+            }
+
+            roundCandidates[i] = cand;
+            if (!best || cand.salience > best.salience) {
+              best = cand;
+            }
           }
 
-          roundCandidates[i] = cand;
-          if (!best || cand.salience > best.salience) {
-            best = cand;
+          // Check masked residual-peak recovery band (G3..A4, e.g. B3 uncovered after 2*C3 subtracted in Cmaj7)
+          for (let i = recoveryStartIdx; i <= recoveryEndIdx; i++) {
+            if (this.pass0Mask[i] !== 0 || this.pickedMask[i] !== 0) continue;
+            const c0 = baseOffset + i * CQT_BINS_PER_SEMITONE;
+            if (res[c0] <= 0.0020 || cqt.snrDb[c0] < 7.0) continue;
+            const midi = this.minMidi + i;
+            const tr = this.trackers[i];
+            const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool);
+            if (!cand) continue;
+
+            const reqSal = tr.active ? baseMinSalience * 0.38 : baseMinSalience;
+            if (cand.salience < reqSal) continue;
+
+            if (picked.length > 0 && !tr.active) {
+              const hasJointSupport =
+                jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * 0.11;
+              const floorRatio = hasJointSupport ? 0.10 : 0.18;
+              if (cand.salience < picked[0].salience * floorRatio) continue;
+            }
+
+            roundCandidates[i] = cand;
+            if (!best || cand.salience > best.salience) {
+              best = cand;
+            }
           }
         }
 
@@ -853,7 +1053,8 @@ export class AcousticPolyphonicEngine {
         // If a valid lower octave (midi - 12) or twelfth (midi - 19) is ALSO present in this round
         // with real 1f0 SNR >= +6 dB and solid harmonic support, evaluate the lower fundamental FIRST!
         // This guarantees weak-1f0 F3 (+6 dB 2f0!) ALWAYS wins over F4 and strips F4's partials cleanly!
-        for (const subDelta of [12, 19]) {
+        for (let sd = 0; sd < SUB_DELTAS_OCT_TWELFTH.length; sd++) {
+          const subDelta = SUB_DELTAS_OCT_TWELFTH[sd];
           const subIdx = best.idx - subDelta;
           if (subIdx >= 0) {
             const subCand = roundCandidates[subIdx];
@@ -883,7 +1084,7 @@ export class AcousticPolyphonicEngine {
           trBest.prev2RawF0 > 0 ? trBest.prev2RawF0 : best.f0Raw,
         );
         const bestRawJumpDb =
-          bestPrevMinRaw > 1e-6 ? 20 * Math.log10((best.f0Raw + 1e-6) / (bestPrevMinRaw + 1e-6)) : 0;
+          bestPrevMinRaw > 1e-6 ? LOG_TO_DB * Math.log((best.f0Raw + 1e-6) / (bestPrevMinRaw + 1e-6)) : 0;
         let bestFastFluxDb = 0;
         if (best.midi >= 48) {
           const bC0 = (best.midi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
@@ -894,12 +1095,13 @@ export class AcousticPolyphonicEngine {
             this.prevFastPreview[bC0 + 1],
           );
           if (bPrevFast > 1e-5 && bCurFast > 0.0022) {
-            bestFastFluxDb = 20 * Math.log10((bCurFast + 1e-5) / (bPrevFast + 1e-5));
+            bestFastFluxDb = LOG_TO_DB * Math.log((bCurFast + 1e-5) / (bPrevFast + 1e-5));
           }
         }
         const bestFluxDb = Math.max(best.fluxDb, bestRawJumpDb, bestFastFluxDb);
 
-        for (const hDelta of HARMONIC_DELTAS_DOWN) {
+        for (let hd = 0; hd < HARMONIC_DELTAS_DOWN.length; hd++) {
+          const hDelta = HARMONIC_DELTAS_DOWN[hd];
           const pIdx = best.idx - hDelta;
           if (pIdx < 0) continue;
           const pTr = this.trackers[pIdx];
@@ -911,7 +1113,7 @@ export class AcousticPolyphonicEngine {
           const pCurRaw = this.rawNoteF0[pIdx];
           const pPrevRaw = pTr.prevRawF0 > 0 ? pTr.prevRawF0 : pCurRaw;
           let pFluxDb =
-            pPrevRaw > 1e-6 ? 20 * Math.log10((pCurRaw + 1e-6) / (pPrevRaw + 1e-6)) : 0;
+            pPrevRaw > 1e-6 ? LOG_TO_DB * Math.log((pCurRaw + 1e-6) / (pPrevRaw + 1e-6)) : 0;
           if (parentMidi >= 48) {
             const pC0 = (parentMidi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
             const pCurF = Math.max(cqt.fastPreview[pC0 - 1], cqt.fastPreview[pC0], cqt.fastPreview[pC0 + 1]);
@@ -921,7 +1123,7 @@ export class AcousticPolyphonicEngine {
               this.prevFastPreview[pC0 + 1],
             );
             if (pPrevF > 1e-5) {
-              const pFastFlux = 20 * Math.log10((pCurF + 1e-5) / (pPrevF + 1e-5));
+              const pFastFlux = LOG_TO_DB * Math.log((pCurF + 1e-5) / (pPrevF + 1e-5));
               if (pFastFlux > pFluxDb) pFluxDb = pFastFlux;
             }
           }
@@ -988,7 +1190,7 @@ export class AcousticPolyphonicEngine {
           } else if (parentIsDecaying && !isExpected && bestFluxDb < 4.2) {
             // Decaying harmonic tail of L with NO fresh independent onset (>= +4.2 dB) -> suppress!
             suppressedByMidi = parentMidi;
-            suppressReason = `Decaying partial of ${midiToName(parentMidi)} (${bestFluxDb.toFixed(1)}dB)`;
+            suppressReason = `Decaying partial of ${midiToName(parentMidi)}`;
             break;
           } else if (!parentIsDecaying && !isExpected && best.salience < pSal * 0.35) {
             suppressedByMidi = parentMidi;
@@ -1006,9 +1208,9 @@ export class AcousticPolyphonicEngine {
             Math.max(best.partials[1], preP[1]) >= Math.max(best.f0Energy * 0.25, 0.0020) &&
             (best.matchedHarmonics >= 3 ||
               (this.jointActivations[best.idx] > 0.003 && this.jointUncollided[best.idx] >= 0.25));
-          for (const adjDelta of [-1, 1]) {
-            const aIdx = best.idx + adjDelta;
-            if (aIdx < 0 || aIdx >= this.numNotes) continue;
+          for (let ad = 0; ad < ADJ_DELTAS.length; ad++) {
+            const aIdx = best.idx + ADJ_DELTAS[ad];
+            if (aIdx < 0 || aIdx >= numNotes) continue;
             const aCand = pickedByIdx[aIdx] ?? roundCandidates[aIdx];
             if (
               aCand &&
@@ -1029,10 +1231,10 @@ export class AcousticPolyphonicEngine {
             debugCandidates.push({
               midi: best.midi,
               name: midiToName(best.midi),
-              freqHz: Math.round(best.freqHz * 10) / 10,
-              snrDb: Math.round(best.f0SnrDb * 10) / 10,
-              salience: Number(best.salience.toFixed(4)),
-              onsetFluxDb: Number(bestFluxDb.toFixed(1)),
+              freqHz: Math.round(best.freqHz * 10) * 0.1,
+              snrDb: Math.round(best.f0SnrDb * 10) * 0.1,
+              salience: Math.round(best.salience * 10000) * 0.0001,
+              onsetFluxDb: Math.round(bestFluxDb * 10) * 0.1,
               accepted: false,
               suppressedByMidi,
               reason: suppressReason,
@@ -1050,28 +1252,28 @@ export class AcousticPolyphonicEngine {
         // double-octave (24st), fifth's 2f0 (7st), or major-tenth's 2f0 (16st, e.g. 5*C3=2*E4)!
         const upperOctIdx = best.idx + 12;
         const preserveOctave =
-          upperOctIdx < this.numNotes &&
+          upperOctIdx < numNotes &&
           (this.expectedMidiMask[upperOctIdx] === 1 ||
             this.trackers[upperOctIdx].active ||
             this.isConfirmedHarmonicVoice(best.idx, upperOctIdx, 12, cqt));
 
         const upperTwelfthIdx = best.idx + 19;
         const preserveTwelfth =
-          upperTwelfthIdx < this.numNotes &&
+          upperTwelfthIdx < numNotes &&
           (this.expectedMidiMask[upperTwelfthIdx] === 1 ||
             this.trackers[upperTwelfthIdx].active ||
             this.isConfirmedHarmonicVoice(best.idx, upperTwelfthIdx, 19, cqt));
 
         const upperDoubleOctIdx = best.idx + 24;
         const preserveDoubleOctave =
-          upperDoubleOctIdx < this.numNotes &&
+          upperDoubleOctIdx < numNotes &&
           (this.expectedMidiMask[upperDoubleOctIdx] === 1 ||
             this.trackers[upperDoubleOctIdx].active ||
             this.isConfirmedHarmonicVoice(best.idx, upperDoubleOctIdx, 24, cqt));
 
         const upperFifthIdx = best.idx + 7;
         const preserveFifthSecond =
-          upperFifthIdx < this.numNotes &&
+          upperFifthIdx < numNotes &&
           this.prePartialPool[upperFifthIdx][0] > 0.0022 &&
           (this.expectedMidiMask[upperFifthIdx] === 1 ||
             this.trackers[upperFifthIdx].active ||
@@ -1079,7 +1281,7 @@ export class AcousticPolyphonicEngine {
 
         const upperMaj10Idx = best.idx + 16;
         const preserveMajorTenth =
-          upperMaj10Idx < this.numNotes &&
+          upperMaj10Idx < numNotes &&
           this.prePartialPool[upperMaj10Idx][0] > 0.0020 &&
           (this.expectedMidiMask[upperMaj10Idx] === 1 ||
             this.trackers[upperMaj10Idx].active ||
@@ -1101,10 +1303,10 @@ export class AcousticPolyphonicEngine {
           debugCandidates.push({
             midi: best.midi,
             name: midiToName(best.midi),
-            freqHz: Math.round(best.freqHz * 10) / 10,
-            snrDb: Math.round(best.f0SnrDb * 10) / 10,
-            salience: Number(best.salience.toFixed(4)),
-            onsetFluxDb: Number(bestFluxDb.toFixed(1)),
+            freqHz: Math.round(best.freqHz * 10) * 0.1,
+            snrDb: Math.round(best.f0SnrDb * 10) * 0.1,
+            salience: Math.round(best.salience * 10000) * 0.0001,
+            onsetFluxDb: Math.round(bestFluxDb * 10) * 0.1,
             accepted: true,
             reason: trBest.active ? 'Sustain' : 'Detected',
           });
@@ -1157,7 +1359,8 @@ export class AcousticPolyphonicEngine {
         // this upper note as a genuine independent chord voice (or staggered attack)!
         let hasEmergingBassSub = false;
         if (!tr.active && midi >= 48 && this.expectedMidiMask[i] === 0) {
-          for (const subDelta of [12, 19, 24, 28, 31]) {
+          for (let sd = 0; sd < EMERGING_SUB_DELTAS.length; sd++) {
+            const subDelta = EMERGING_SUB_DELTAS[sd];
             const subIdx = i - subDelta;
             if (subIdx < 0) continue;
             if (
@@ -1217,10 +1420,10 @@ export class AcousticPolyphonicEngine {
             // isn't misread as flat while its fast-band 3f0 (C5) jumps ahead of the 8192 window!
             const subFluxDb =
               subTr.prevRawF0 > 1e-6
-                ? 20 * Math.log10((this.rawNoteF0[subIdx] + 1e-6) / (subTr.prevRawF0 + 1e-6))
+                ? LOG_TO_DB * Math.log((this.rawNoteF0[subIdx] + 1e-6) / (subTr.prevRawF0 + 1e-6))
                 : 0;
             const subFastFluxDb =
-              prevFp > 1e-5 ? 20 * Math.log10((fp + 1e-5) / (prevFp + 1e-5)) : 0;
+              prevFp > 1e-5 ? LOG_TO_DB * Math.log((fp + 1e-5) / (prevFp + 1e-5)) : 0;
             const effSubFlux = Math.max(subFluxDb, subFastFluxDb);
             const selfC0Sub = (midi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
             const selfFastCur = Math.max(
@@ -1234,7 +1437,7 @@ export class AcousticPolyphonicEngine {
               this.prevFastPreview[selfC0Sub + 1],
             );
             const selfFastFlux =
-              selfFastPrev > 1e-5 ? 20 * Math.log10((selfFastCur + 1e-5) / (selfFastPrev + 1e-5)) : 0;
+              selfFastPrev > 1e-5 ? LOG_TO_DB * Math.log((selfFastCur + 1e-5) / (selfFastPrev + 1e-5)) : 0;
             const effCandFlux = Math.max(cand.fluxDb, selfFastFlux);
             const isStaggeredAboveSub =
               subTr.active &&
@@ -1253,7 +1456,8 @@ export class AcousticPolyphonicEngine {
         if (!hasEmergingBassSub && !tr.active && midi >= 48 && midi < 70 && cand.f0SnrDb < 14.0 && this.expectedMidiMask[i] === 0) {
           const selfC0 = (midi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
           const selfFp = cqt.fastPreview[selfC0];
-          for (const adjDelta of [-1, 1]) {
+          for (let ad = 0; ad < ADJ_DELTAS.length; ad++) {
+            const adjDelta = ADJ_DELTAS[ad];
             const aIdx = i + adjDelta;
             if (aIdx < 0 || aIdx >= this.numNotes) continue;
             const aTr = this.trackers[aIdx];
@@ -1279,7 +1483,8 @@ export class AcousticPolyphonicEngine {
           // while G4 is still confirming its 2nd frame!
           let hasUnconfirmedLowerParent = false;
           if (midi >= 79) {
-            for (const subDelta of [12, 19, 24]) {
+            for (let ud = 0; ud < UPPER_PARENT_DELTAS.length; ud++) {
+              const subDelta = UPPER_PARENT_DELTAS[ud];
               const pIdx = i - subDelta;
               if (pIdx >= 0 && (pickedByIdx[pIdx] !== null || this.trackers[pIdx].active)) {
                 if (!this.isConfirmedHarmonicVoice(pIdx, i, subDelta, cqt)) {
@@ -1326,7 +1531,7 @@ export class AcousticPolyphonicEngine {
             this.prevFastPreview[c0Echo + 1],
           );
           const echoFastFlux =
-            echoPrevFast > 1e-5 ? 20 * Math.log10((echoCurFast + 1e-5) / (echoPrevFast + 1e-5)) : 0;
+            echoPrevFast > 1e-5 ? LOG_TO_DB * Math.log((echoCurFast + 1e-5) / (echoPrevFast + 1e-5)) : 0;
           const sinceOff = timeMs - tr.lastNoteOffMs;
           const isEchoRebound =
             sinceOff < (this.echoGuard === 'strong' ? 560 : 400) &&
@@ -1406,12 +1611,13 @@ export class AcousticPolyphonicEngine {
               this.prevFastPreview[c0Self + 1],
             );
             const fastJumpDb =
-              prevFast > 1e-5 ? 20 * Math.log10((curFast + 1e-5) / (prevFast + 1e-5)) : 0;
+              prevFast > 1e-5 ? LOG_TO_DB * Math.log((curFast + 1e-5) / (prevFast + 1e-5)) : 0;
 
             // Check if a lower harmonic parent just struck (or a ±1st neighbor is active / attacking!)
             let neighborOrParentJustAttacked = false;
             let hasActiveSemitoneNeighbor = false;
-            for (const hDelta of [12, 19]) {
+            for (let hd = 0; hd < SUB_DELTAS_OCT_TWELFTH.length; hd++) {
+              const hDelta = SUB_DELTAS_OCT_TWELFTH[hd];
               const pIdx = i - hDelta;
               if (pIdx >= 0) {
                 const pTr = this.trackers[pIdx];
@@ -1425,7 +1631,8 @@ export class AcousticPolyphonicEngine {
                 }
               }
             }
-            for (const adjDelta of [-1, 1]) {
+            for (let ad = 0; ad < ADJ_DELTAS.length; ad++) {
+              const adjDelta = ADJ_DELTAS[ad];
               const aIdx = i + adjDelta;
               if (aIdx < 0 || aIdx >= this.numNotes) continue;
               const aTr = this.trackers[aIdx];
@@ -1461,22 +1668,22 @@ export class AcousticPolyphonicEngine {
               tr.prev2Sal > 0 ? tr.prev2Sal : cand.salience,
             );
             const f0JumpDb =
-              prevMinF0 > 1e-6 ? 20 * Math.log10((cand.f0Energy + 1e-6) / (prevMinF0 + 1e-6)) : 0;
+              prevMinF0 > 1e-6 ? LOG_TO_DB * Math.log((cand.f0Energy + 1e-6) / (prevMinF0 + 1e-6)) : 0;
             const rawJumpDb =
-              prevMinRaw > 1e-6 ? 20 * Math.log10((curRawF0 + 1e-6) / (prevMinRaw + 1e-6)) : 0;
+              prevMinRaw > 1e-6 ? LOG_TO_DB * Math.log((curRawF0 + 1e-6) / (prevMinRaw + 1e-6)) : 0;
             const rawValleyJumpDb =
               tr.minRawF0SincePeak > 1e-6
-                ? 20 * Math.log10((curRawF0 + 1e-6) / (tr.minRawF0SincePeak + 1e-6))
+                ? LOG_TO_DB * Math.log((curRawF0 + 1e-6) / (tr.minRawF0SincePeak + 1e-6))
                 : 0;
             const salJumpDb =
-              prevMinSal > 1e-6 ? 20 * Math.log10((cand.salience + 1e-6) / (prevMinSal + 1e-6)) : 0;
+              prevMinSal > 1e-6 ? LOG_TO_DB * Math.log((cand.salience + 1e-6) / (prevMinSal + 1e-6)) : 0;
             const valleyJumpDb =
               tr.minF0SincePeak > 1e-6
-                ? 20 * Math.log10((cand.f0Energy + 1e-6) / (tr.minF0SincePeak + 1e-6))
+                ? LOG_TO_DB * Math.log((cand.f0Energy + 1e-6) / (tr.minF0SincePeak + 1e-6))
                 : 0;
             const salValleyJumpDb =
               tr.minEnergySincePeak > 1e-6
-                ? 20 * Math.log10((cand.salience + 1e-6) / (tr.minEnergySincePeak + 1e-6))
+                ? LOG_TO_DB * Math.log((cand.salience + 1e-6) / (tr.minEnergySincePeak + 1e-6))
                 : 0;
 
             // Require actual physical un-whitened raw energy growth over decay valley AND clean SNR

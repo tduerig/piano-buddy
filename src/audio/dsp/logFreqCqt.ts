@@ -20,7 +20,8 @@ export const CQT_TOP_MIDI = 116; // G#8 (~6645 Hz) — covers partials up to >6 
 export const CQT_NUM_BINS = (CQT_TOP_MIDI - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE; // 243 bins
 
 const LOW_WINDOW_SIZE = 8192;
-const LOW_FFT_SIZE = 8192;
+const LOW_DECIM = 4;
+const LOW_FFT_SIZE = LOW_WINDOW_SIZE / LOW_DECIM; // 2048-pt FFT at sampleRate/4 -> identical 5.86 Hz/bin!
 const HIGH_WINDOW_SIZE = 2048;
 const HIGH_FFT_SIZE = 4096;
 // Clean crossover sitting strictly between A4 (440.0 Hz) and A#4 (466.2 Hz) so NO MIDI pitch
@@ -57,6 +58,8 @@ export interface CqtAnalysisResult {
   tiltComp: Float32Array;
 }
 
+const LOG_TO_DB = 20 / Math.LN10;
+
 export class LogFreqCqtAnalyzer {
   public readonly sampleRate: number;
   public readonly a4Hz: number;
@@ -77,7 +80,7 @@ export class LogFreqCqtAnalyzer {
   private readonly binFreqs: Float32Array;
   private readonly lowBinPos: Float32Array;
   private readonly highBinPos: Float32Array;
-  private readonly highBlend: Float32Array; // 0 = pure 8192 lowFft, 1 = pure 2048/4096 highFft
+  private readonly highBlend: Float32Array; // 0 = pure decimated 2048 lowFft, 1 = pure 2048/4096 highFft
   private readonly tiltComp: Float32Array; // gentle speaker roll-off compensation
 
   // Per-frame reusable output & state buffers (zero GC per hop!)
@@ -90,26 +93,36 @@ export class LogFreqCqtAnalyzer {
   private readonly fluxDbCqt: Float32Array;
   private readonly noiseFloorCqt: Float32Array;
   private readonly medianScratch: Float32Array;
+  private readonly resultObj: CqtAnalysisResult;
 
   private emaNoiseRms = 0.0025;
   private emaFlux = 0;
   private frameCount = 0;
   private readonly hopScale: number;
+  private readonly fluxAlpha: number;
+  private readonly noiseAlphaFast: number;
+  private readonly noiseAlphaSlow: number;
+  private readonly nyquistLimit: number;
 
   constructor(sampleRate: number, a4Hz = 440, hopSize = 512) {
     this.sampleRate = sampleRate;
     this.a4Hz = a4Hz;
     this.hopScale = Math.max(0.25, hopSize / 512);
+    this.fluxAlpha = 1 - Math.pow(1 - 0.18, this.hopScale);
+    this.noiseAlphaFast = 1 - Math.pow(1 - 0.06, this.hopScale);
+    this.noiseAlphaSlow = 1 - Math.pow(1 - 0.004, this.hopScale);
+    this.nyquistLimit = sampleRate * 0.48;
 
     this.lowFft = new RealFFT(LOW_FFT_SIZE);
     this.highFft = new RealFFT(HIGH_FFT_SIZE);
 
     // Hann windows normalized so a unit-amplitude sine produces identical magnitude in BOTH FFTs!
-    this.lowWindow = new Float32Array(LOW_WINDOW_SIZE);
-    const lowNorm = LOW_FFT_SIZE / LOW_WINDOW_SIZE; // 1.0 for pure 8192 Hann
-    for (let i = 0; i < LOW_WINDOW_SIZE; i++) {
+    // Pre-fold the 1/16 anti-aliasing filter scale into lowWindow for zero extra multiplies per sample.
+    this.lowWindow = new Float32Array(LOW_FFT_SIZE);
+    const lowScale = 1 / 16;
+    for (let i = 0; i < LOW_FFT_SIZE; i++) {
       this.lowWindow[i] =
-        lowNorm * 0.5 * (1 - Math.cos((2 * Math.PI * i) / (LOW_WINDOW_SIZE - 1)));
+        lowScale * 0.5 * (1 - Math.cos((2 * Math.PI * i) / (LOW_FFT_SIZE - 1)));
     }
     this.highWindow = new Float32Array(HIGH_WINDOW_SIZE);
     const highNorm = HIGH_FFT_SIZE / HIGH_WINDOW_SIZE; // 2.0 compensating 2x zero-padding
@@ -123,7 +136,8 @@ export class LogFreqCqtAnalyzer {
     this.lowMag = new Float32Array(LOW_FFT_SIZE / 2);
     this.highMag = new Float32Array(HIGH_FFT_SIZE / 2);
 
-    const lowBinHz = sampleRate / LOW_FFT_SIZE;
+    // Decimated low FFT bin width: (sampleRate / 4) / 2048 === sampleRate / 8192 (exact 5.86 Hz/bin @ 48kHz!)
+    const lowBinHz = sampleRate / LOW_WINDOW_SIZE;
     const highBinHz = sampleRate / HIGH_FFT_SIZE;
     this.lowSpecLimit = Math.min(LOW_FFT_SIZE / 2 - 2, Math.ceil(750 / lowBinHz) + 4);
     this.highSpecLimit = Math.min(HIGH_FFT_SIZE / 2 - 2, Math.ceil(7200 / highBinHz) + 4);
@@ -168,11 +182,27 @@ export class LogFreqCqtAnalyzer {
     this.fluxDbCqt = new Float32Array(CQT_NUM_BINS);
     this.noiseFloorCqt = new Float32Array(CQT_NUM_BINS);
     this.noiseFloorCqt.fill(0.0006);
-    this.medianScratch = new Float32Array(ONE_OCTAVE_HALF * 2 + 1);
+    this.medianScratch = new Float32Array(8);
+
+    this.resultObj = {
+      raw: this.rawCqt,
+      localMedian: this.localMedianCqt,
+      whitened: this.whitenedCqt,
+      snrDb: this.snrDbCqt,
+      fluxDb: this.fluxDbCqt,
+      fastPreview: this.fastPreviewCqt,
+      rms: 0,
+      rmsDb: -120,
+      noiseFloorDb: -65,
+      tonalityScore: 0,
+      globalFluxRatio: 1,
+      binFreqs: this.binFreqs,
+      tiltComp: this.tiltComp,
+    };
   }
 
   public get requiredLowSamples(): number {
-    return LOW_FFT_SIZE;
+    return LOW_WINDOW_SIZE;
   }
 
   public get requiredHighSamples(): number {
@@ -194,17 +224,6 @@ export class LogFreqCqtAnalyzer {
   }
 
   /**
-   * Samples a magnitude spectrum at fractional bin `pos` using monotonic linear interpolation
-   * on the oversampled FFT grid (log-parabolic peak refinement runs cleanly in scoreCandidate).
-   */
-  private sampleSpectrum(mag: Float32Array, pos: number, limit: number): number {
-    if (pos < 1 || pos >= limit - 2) return 0;
-    const k0 = Math.floor(pos);
-    const frac = pos - k0;
-    return mag[k0] + frac * (mag[k0 + 1] - mag[k0]);
-  }
-
-  /**
    * Analyzes the latest 8192-sample contiguous audio buffer (oldest -> newest) and returns
    * the whitened 36-bin/octave Constant-Q representation.
    */
@@ -212,23 +231,63 @@ export class LogFreqCqtAnalyzer {
     this.frameCount++;
 
     // 1. Compute fast recent RMS over the latest 2048 samples (~42.7 ms @ 48 kHz)
-    const highStart = LOW_FFT_SIZE - HIGH_WINDOW_SIZE;
+    const highStart = LOW_WINDOW_SIZE - HIGH_WINDOW_SIZE;
     let sumSq = 0;
-    for (let i = highStart; i < LOW_FFT_SIZE; i++) {
+    for (let i = highStart; i < LOW_WINDOW_SIZE; i++) {
       const s = ringLinear8192[i];
       sumSq += s * s;
     }
     const rms = Math.sqrt(sumSq / HIGH_WINDOW_SIZE);
-    const rmsDb = 20 * Math.log10(Math.max(rms, 1e-6));
+    const rmsDb = LOG_TO_DB * Math.log(rms > 1e-6 ? rms : 1e-6);
 
-    // 2. Apply Hann windows & compute dual-rate FFT magnitudes
-    const lowStart = LOW_FFT_SIZE - LOW_WINDOW_SIZE;
+    // Fast silence short-circuit: if recent 2048 samples AND strided check of older 6144 samples
+    // are both below -68 dB, skip BOTH FFTs and median whitening (keeps idle iPad CPU near 0%!).
+    if (rms < 0.0004) {
+      let hasOldAudio = false;
+      for (let i = 0; i < highStart; i += 16) {
+        const s = ringLinear8192[i];
+        if (s > 0.0005 || s < -0.0005) {
+          hasOldAudio = true;
+          break;
+        }
+      }
+      if (!hasOldAudio) {
+        this.rawCqt.fill(0);
+        this.fastPreviewCqt.fill(0);
+        this.prevRawCqt.fill(0);
+        this.whitenedCqt.fill(0);
+        this.fluxDbCqt.fill(0);
+        this.snrDbCqt.fill(-20);
+        this.localMedianCqt.fill(0.00045);
+        this.emaNoiseRms = this.emaNoiseRms * (1 - this.noiseAlphaFast) + rms * this.noiseAlphaFast;
+        const res = this.resultObj;
+        res.rms = rms;
+        res.rmsDb = rmsDb;
+        res.noiseFloorDb = -66.9;
+        res.tonalityScore = 0;
+        res.globalFluxRatio = 1.0;
+        return res;
+      }
+    }
+
+    // 2. Decimate 8192 -> 2048 with 7-tap sinc² anti-aliasing kernel ([1,2,3,4,3,2,1]/16,
+    //    double zeros at fs/4 & fs/2 -> >50 dB alias rejection, -0.08 dB at 450 Hz) + compute 2048-pt FFT!
     const lowW = this.lowWindow;
     const lowF = this.lowFrame;
-    for (let i = 0; i < LOW_WINDOW_SIZE; i++) {
-      lowF[i] = ringLinear8192[lowStart + i] * lowW[i];
+    // Boundary sample 0 (lowW[0] === 0 so strictly 0)
+    lowF[0] = 0;
+    const lastDecim = LOW_FFT_SIZE - 1;
+    for (let k = 1; k < lastDecim; k++) {
+      const p = k << 2;
+      const filtered =
+        ringLinear8192[p - 3] +
+        ringLinear8192[p + 3] +
+        2 * (ringLinear8192[p - 2] + ringLinear8192[p + 2]) +
+        3 * (ringLinear8192[p - 1] + ringLinear8192[p + 1]) +
+        4 * ringLinear8192[p];
+      lowF[k] = filtered * lowW[k];
     }
-    lowF.fill(0, LOW_WINDOW_SIZE, LOW_FFT_SIZE);
+    lowF[lastDecim] = 0;
     this.lowFft.computeMagnitude(lowF, this.lowMag, this.lowSpecLimit);
 
     const highW = this.highWindow;
@@ -239,58 +298,74 @@ export class LogFreqCqtAnalyzer {
     highF.fill(0, HIGH_WINDOW_SIZE, HIGH_FFT_SIZE);
     this.highFft.computeMagnitude(highF, this.highMag, this.highSpecLimit);
 
-    // 3. Resample dual-rate FFTs onto the 36-bin/octave Constant-Q log-frequency grid
+    // 3. Resample dual-rate FFTs onto the 36-bin/octave Constant-Q log-frequency grid (inlined)
     const raw = this.rawCqt;
     const fastPrev = this.fastPreviewCqt;
+    const prevRaw = this.prevRawCqt;
+    const fluxDbArr = this.fluxDbCqt;
     const lowMag = this.lowMag;
     const highMag = this.highMag;
     const lowPos = this.lowBinPos;
     const highPos = this.highBinPos;
     const blendArr = this.highBlend;
     const tilt = this.tiltComp;
-    const nyquist = this.sampleRate * 0.48;
+    const binFreqs = this.binFreqs;
+    const nyquist = this.nyquistLimit;
+    const lowLim = this.lowSpecLimit - 2;
+    const highLim = this.highSpecLimit - 2;
+    const hasPrevFrame = this.frameCount > 1;
 
     let posFluxSum = 0;
     for (let b = 0; b < CQT_NUM_BINS; b++) {
-      if (this.binFreqs[b] >= nyquist) {
+      if (binFreqs[b] >= nyquist) {
         raw[b] = 0;
         fastPrev[b] = 0;
+        fluxDbArr[b] = 0;
         continue;
       }
       const hb = blendArr[b];
-      const fastVal = this.sampleSpectrum(highMag, highPos[b], this.highSpecLimit) * tilt[b];
+      const tb = tilt[b];
+
+      const hp = highPos[b];
+      let fastVal = 0;
+      if (hp >= 1 && hp < highLim) {
+        const hk0 = hp | 0;
+        fastVal = (highMag[hk0] + (hp - hk0) * (highMag[hk0 + 1] - highMag[hk0])) * tb;
+      }
       fastPrev[b] = fastVal;
 
       let val: number;
-      if (hb <= 0) {
-        val = this.sampleSpectrum(lowMag, lowPos[b], this.lowSpecLimit) * tilt[b];
-      } else if (hb >= 1) {
+      if (hb >= 1) {
         val = fastVal;
       } else {
-        const lowVal = this.sampleSpectrum(lowMag, lowPos[b], this.lowSpecLimit) * tilt[b];
-        val = lowVal * (1 - hb) + fastVal * hb;
+        const lp = lowPos[b];
+        let lowVal = 0;
+        if (lp >= 1 && lp < lowLim) {
+          const lk0 = lp | 0;
+          lowVal = (lowMag[lk0] + (lp - lk0) * (lowMag[lk0 + 1] - lowMag[lk0])) * tb;
+        }
+        val = hb <= 0 ? lowVal : lowVal * (1 - hb) + fastVal * hb;
       }
       raw[b] = val;
 
       // Positive spectral flux in dB and linear
-      const prev = this.prevRawCqt[b];
+      const prev = prevRaw[b];
       if (b >= 3 && b <= 210) {
         const diff = val - prev;
         if (diff > 0) posFluxSum += diff;
       }
-      const eps = 1e-5;
-      this.fluxDbCqt[b] =
-        this.frameCount > 1 ? 20 * Math.log10((val + eps) / (prev + eps)) : 0;
+      fluxDbArr[b] = hasPrevFrame ? LOG_TO_DB * Math.log((val + 1e-5) / (prev + 1e-5)) : 0;
     }
 
     // Update global flux ratio
     const globalFluxRatio = this.emaFlux > 1e-5 ? posFluxSum / this.emaFlux : 1.0;
-    const fluxAlpha = 1 - Math.pow(1 - 0.18, this.hopScale);
+    const fluxAlpha = this.fluxAlpha;
     this.emaFlux =
       this.emaFlux === 0 ? posFluxSum : this.emaFlux * (1 - fluxAlpha) + posFluxSum * fluxAlpha;
 
-    // 4. Local 1-octave median whitening (±18 CQT bins = 36 bins = 1 octave)
-    //    Flattens speaker/room resonances AND estimates broadband local noise/chatter floor!
+    // 4. Local 1-octave 15th-percentile whitening (±18 CQT bins = 37 bins = 1 octave)
+    //    Uses exact O(n*k) partial insertion selection (k = floor(n * 0.15) <= 5) — 100% bit-identical
+    //    to full sorting while skipping ~85% of elements in a single float comparison!
     const scratch = this.medianScratch;
     const locMed = this.localMedianCqt;
     const whitened = this.whitenedCqt;
@@ -299,19 +374,19 @@ export class LogFreqCqtAnalyzer {
 
     // Adaptive quiet-frame noise floor tracking
     if (rms < this.emaNoiseRms * 2.2) {
-      const a = 1 - Math.pow(1 - 0.06, this.hopScale);
-      this.emaNoiseRms = this.emaNoiseRms * (1 - a) + rms * a;
+      const a = this.noiseAlphaFast;
+      const oneMinusA = 1 - a;
+      this.emaNoiseRms = this.emaNoiseRms * oneMinusA + rms * a;
       for (let b = 0; b < CQT_NUM_BINS; b++) {
-        nf[b] = nf[b] * (1 - a) + raw[b] * a;
+        nf[b] = nf[b] * oneMinusA + raw[b] * a;
       }
     } else {
-      const aSlow = 1 - Math.pow(1 - 0.004, this.hopScale);
+      const aSlow = this.noiseAlphaSlow;
+      const oneMinusSlow = 1 - aSlow;
       for (let b = 0; b < CQT_NUM_BINS; b++) {
-        if (raw[b] < nf[b]) {
-          nf[b] = nf[b] * 0.92 + raw[b] * 0.08;
-        } else {
-          nf[b] = nf[b] * (1 - aSlow) + raw[b] * aSlow;
-        }
+        const rv = raw[b];
+        const nfb = nf[b];
+        nf[b] = rv < nfb ? nfb * 0.92 + rv * 0.08 : nfb * oneMinusSlow + rv * aSlow;
       }
     }
 
@@ -323,60 +398,67 @@ export class LogFreqCqtAnalyzer {
     for (let b = 0; b < CQT_NUM_BINS; b++) {
       const lo = b > ONE_OCTAVE_HALF ? b - ONE_OCTAVE_HALF : 0;
       const hi = b + ONE_OCTAVE_HALF < CQT_NUM_BINS ? b + ONE_OCTAVE_HALF : CQT_NUM_BINS - 1;
-      let n = 0;
-      for (let k = lo; k <= hi; k++) {
-        scratch[n++] = raw[k];
-      }
-      // Insertion sort on <= 37 elements (ultra-fast & zero allocation in Hermes/V8)
-      for (let i = 1; i < n; i++) {
-        const key = scratch[i];
-        let j = i - 1;
+      const n = hi - lo + 1;
+      const targetRank = (n * 0.15) | 0; // 2..5
+
+      // Seed first (targetRank + 1) elements in sorted ascending order
+      scratch[0] = raw[lo];
+      for (let m = 1; m <= targetRank; m++) {
+        const key = raw[lo + m];
+        let j = m - 1;
         while (j >= 0 && scratch[j] > key) {
           scratch[j + 1] = scratch[j];
           j--;
         }
         scratch[j + 1] = key;
       }
-      // 15th-percentile of 1-octave window tracks the true inter-harmonic noise/reverb valley
-      // even when dense 4- and 5-note close chords (G7, Cmaj7, add9) fill >55% of the octave!
-      const medianVal = scratch[Math.floor(n * 0.15)];
-      const baseline = Math.max(medianVal, nf[b] * 1.15, minAbsFloor);
+      // Scan remaining elements: ~85% reject on 1 float comparison against scratch[targetRank]
+      let worst = scratch[targetRank];
+      for (let k = lo + targetRank + 1; k <= hi; k++) {
+        const key = raw[k];
+        if (key >= worst) continue;
+        let j = targetRank - 1;
+        while (j >= 0 && scratch[j] > key) {
+          scratch[j + 1] = scratch[j];
+          j--;
+        }
+        scratch[j + 1] = key;
+        worst = scratch[targetRank];
+      }
+
+      const nfScaled = nf[b] * 1.15;
+      let baseline = worst > nfScaled ? worst : nfScaled;
+      if (baseline < minAbsFloor) baseline = minAbsFloor;
       locMed[b] = baseline;
 
       const v = raw[b];
       const excess = v > baseline ? v - baseline : 0;
       whitened[b] = excess;
-      snrDb[b] = 20 * Math.log10((v + 1e-6) / (baseline + 1e-6));
+      const binSnr = LOG_TO_DB * Math.log((v + 1e-6) / (baseline + 1e-6));
+      snrDb[b] = binSnr;
 
       if (b >= 3 && b <= 195) {
         totalEnergy += v;
-        if (snrDb[b] >= 6.0) {
+        if (binSnr >= 6.0) {
           tonalEnergy += excess;
         }
         avgFloor += baseline;
       }
     }
 
-    const noiseFloorDb = 20 * Math.log10(Math.max(avgFloor / 193, 1e-6));
+    const avgFloorNorm = avgFloor / 193;
+    const noiseFloorDb = LOG_TO_DB * Math.log(avgFloorNorm > 1e-6 ? avgFloorNorm : 1e-6);
     const tonalityScore = totalEnergy > 1e-5 ? Math.min(1, tonalEnergy / totalEnergy) : 0;
 
     // Save raw CQT for next frame's flux calculation
-    this.prevRawCqt.set(raw);
+    prevRaw.set(raw);
 
-    return {
-      raw,
-      localMedian: locMed,
-      whitened,
-      snrDb,
-      fluxDb: this.fluxDbCqt,
-      fastPreview: fastPrev,
-      rms,
-      rmsDb,
-      noiseFloorDb,
-      tonalityScore,
-      globalFluxRatio,
-      binFreqs: this.binFreqs,
-      tiltComp: this.tiltComp,
-    };
+    const res = this.resultObj;
+    res.rms = rms;
+    res.rmsDb = rmsDb;
+    res.noiseFloorDb = noiseFloorDb;
+    res.tonalityScore = tonalityScore;
+    res.globalFluxRatio = globalFluxRatio;
+    return res;
   }
 }

@@ -5,15 +5,24 @@ import {
   buildSessionSummary,
   comboMultiplierForStreak,
   comboTierLabel,
+  computeFlowStartBeat,
   computeHonestAccuracyPct,
+  computeLeadInStatus,
   computeSessionGrade,
   gradeNoteDuration,
   groupSongByBeat,
+  leadInLabel,
   measureNumberForBeat,
   scoreForNoteHit,
   totalSystemsForSong,
 } from '../src/engine/practiceEngine';
-import { SONG_CHORD_PROGRESSION, SONG_ODE_TO_JOY, SONG_TWINKLE } from '../src/songs/library';
+import {
+  SONG_CHORD_PROGRESSION,
+  SONG_JINGLE_BELLS,
+  SONG_LIBRARY,
+  SONG_ODE_TO_JOY,
+  SONG_TWINKLE,
+} from '../src/songs/library';
 
 describe('Practice Engine & Static Sheet Paging', () => {
   it('groups simultaneous two-hand notes and chords into unified Wait Mode steps', () => {
@@ -319,5 +328,88 @@ describe('Duration & Wrong-Note Coaching Tips', () => {
 
     expect(summary.wrongNoteCount).toBe(3);
     expect(summary.tips.some((t) => t.id === 'slip-general' && t.title.includes('3 wrong-key slips'))).toBe(true);
+  });
+});
+
+describe('Flow Mode Lead-In Count-In', () => {
+  it('computes start beats cleanly for 0, 1, and 2 lead-in bars across 4/4, 3/4, and mid-song anchors', () => {
+    expect(computeFlowStartBeat(0, 0, 4)).toBe(0);
+    expect(computeFlowStartBeat(0, 1, 4)).toBe(-4);
+    expect(computeFlowStartBeat(0, 2, 4)).toBe(-8);
+    expect(computeFlowStartBeat(0, 1, 3)).toBe(-3);
+    expect(computeFlowStartBeat(0, 2, 3)).toBe(-6);
+    expect(computeFlowStartBeat(8, 1, 4)).toBe(4);
+    expect(computeFlowStartBeat(12, 2, 4)).toBe(4);
+  });
+
+  it('tracks bar number, beat-in-bar, and remaining beats accurately during count-in and returns null once Beat 1 arrives', () => {
+    // 1-bar count-in in 4/4 starting at beat -4 toward anchor 0
+    const b1 = computeLeadInStatus(-4.0, 0, 1, 4);
+    expect(b1).toEqual({
+      isDownbeat: true,
+      barNumber: 1,
+      totalBars: 1,
+      beatInBar: 1,
+      beatsPerBar: 4,
+      beatsRemaining: 4,
+    });
+    const b4 = computeLeadInStatus(-0.4, 0, 1, 4);
+    expect(b4?.beatInBar).toBe(4);
+    expect(b4?.barNumber).toBe(1);
+    expect(b4?.isDownbeat).toBe(false);
+    expect(computeLeadInStatus(0, 0, 1, 4)).toBeNull();
+    expect(computeLeadInStatus(1.2, 0, 1, 4)).toBeNull();
+    expect(computeLeadInStatus(-2.0, 0, 0, 4)).toBeNull();
+
+    // 2-bar count-in in 3/4 starting at beat -6 toward anchor 0
+    const waltzBar1 = computeLeadInStatus(-5.5, 0, 2, 3);
+    expect(waltzBar1?.barNumber).toBe(1);
+    expect(waltzBar1?.beatInBar).toBe(1);
+    const waltzBar2Beat3 = computeLeadInStatus(-0.2, 0, 2, 3);
+    expect(waltzBar2Beat3?.barNumber).toBe(2);
+    expect(waltzBar2Beat3?.beatInBar).toBe(3);
+
+    // Mid-song anchor (Measure 3 = beat 8) with 1-bar lead-in (starts at beat 4)
+    const midStart = computeLeadInStatus(4.1, 8, 1, 4);
+    expect(midStart?.barNumber).toBe(1);
+    expect(midStart?.beatInBar).toBe(1);
+    const midBeat3 = computeLeadInStatus(6.5, 8, 1, 4);
+    expect(midBeat3?.beatInBar).toBe(3);
+    expect(computeLeadInStatus(8.0, 8, 1, 4)).toBeNull();
+  });
+
+  it('formats full and compact lead-in labels clearly', () => {
+    expect(leadInLabel(0, false)).toBe('Lead-in: Off');
+    expect(leadInLabel(1, false)).toBe('Lead-in: 1 Bar');
+    expect(leadInLabel(2, false)).toBe('Lead-in: 2 Bars');
+    expect(leadInLabel(0, true)).toBe('Lead: Off');
+    expect(leadInLabel(1, true)).toBe('Lead: 1 Bar');
+    expect(leadInLabel(2, true)).toBe('Lead: 2 Bars');
+  });
+});
+
+describe('Jingle Bells (Simplified) Song Library Entry', () => {
+  it('registers a complete 16-measure two-hand C-position arrangement in SONG_LIBRARY', () => {
+    expect(SONG_LIBRARY.some((s) => s.id === 'jingle-bells-simple')).toBe(true);
+    expect(SONG_JINGLE_BELLS.timeSignature).toEqual([4, 4]);
+    expect(SONG_JINGLE_BELLS.keySignatureFifths).toBe(0);
+    expect(SONG_JINGLE_BELLS.notes.length).toBeGreaterThanOrEqual(60);
+
+    const rhNotes = SONG_JINGLE_BELLS.notes.filter((n) => n.hand === 'treble');
+    const lhNotes = SONG_JINGLE_BELLS.notes.filter((n) => n.hand === 'bass');
+    expect(rhNotes.length).toBeGreaterThanOrEqual(40);
+    expect(lhNotes.length).toBeGreaterThanOrEqual(20);
+
+    // Every note is in valid playable piano range with valid beat/duration and fingering
+    let maxEndBeat = 0;
+    for (const n of SONG_JINGLE_BELLS.notes) {
+      expect(n.midi).toBeGreaterThanOrEqual(48); // C3+
+      expect(n.midi).toBeLessThanOrEqual(72); // C5
+      expect(n.beat).toBeGreaterThanOrEqual(0);
+      expect(n.durationBeats).toBeGreaterThan(0);
+      expect(n.finger).toBeDefined();
+      maxEndBeat = Math.max(maxEndBeat, n.beat + n.durationBeats);
+    }
+    expect(maxEndBeat).toBe(64); // 16 measures * 4 beats
   });
 });

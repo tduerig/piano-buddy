@@ -21,40 +21,37 @@ public final class PianoMidiModule: Module {
     Events("onMidiMessage", "onDevicesChanged")
 
     AsyncFunction("startListening") { () -> [String] in
-      return self.runOnMain { self.startCoreMidi() }
-    }
+      return self.startCoreMidi()
+    }.runOnQueue(.main)
 
     AsyncFunction("stopListening") { () -> Void in
-      self.runOnMain { self.stopCoreMidi() }
-    }
+      self.stopCoreMidi()
+    }.runOnQueue(.main)
 
     AsyncFunction("getConnectedDevices") { () -> [String] in
-      return self.runOnMain { self.currentDeviceNames() }
-    }
+      return self.currentDeviceNames()
+    }.runOnQueue(.main)
 
     AsyncFunction("rescanDevices") { () -> [String] in
-      return self.runOnMain {
-        if !self.isListening {
-          return self.startCoreMidi()
-        }
-        return self.refreshSources(emitChange: true)
+      if !self.isListening {
+        return self.startCoreMidi()
       }
-    }
+      return self.refreshSources(emitChange: true)
+    }.runOnQueue(.main)
 
     AsyncFunction("getDiagnostics") { () -> [String: Any] in
-      return self.runOnMain { self.collectDiagnostics() }
-    }
+      return self.collectDiagnostics()
+    }.runOnQueue(.main)
 
     OnDestroy {
-      self.runOnMain { self.stopCoreMidi() }
+      if Thread.isMainThread {
+        self.stopCoreMidi()
+      } else {
+        DispatchQueue.main.async { [weak self] in
+          self?.stopCoreMidi()
+        }
+      }
     }
-  }
-
-  private func runOnMain<T>(_ block: () -> T) -> T {
-    if Thread.isMainThread {
-      return block()
-    }
-    return DispatchQueue.main.sync(execute: block)
   }
 
   private func startCoreMidi() -> [String] {

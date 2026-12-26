@@ -972,3 +972,69 @@ export function songBpmAtScale(song: SheetSong, tempoScale: number): number {
 export function songBeatToMs(beat: number, bpm: number): number {
   return beatToSeconds(beat, bpm) * 1000;
 }
+
+export type LeadInMeasures = 0 | 1 | 2;
+
+export interface LeadInStatus {
+  /** 1-based bar index inside the count-in (1..leadInMeasures) */
+  barNumber: number;
+  /** Total lead-in bars (1 or 2) */
+  totalBars: number;
+  /** 1-based beat index within the current bar (1..beatsPerBar) */
+  beatInBar: number;
+  /** Beats per measure from song time signature (e.g. 4 for 4/4, 3 for 3/4) */
+  beatsPerBar: number;
+  /** Fractional beats remaining until the anchor start beat */
+  beatsRemaining: number;
+  /** True on the first beat of each count-in bar (accented click) */
+  isDownbeat: boolean;
+}
+
+/**
+ * Returns the Flow Mode playhead start beat given a target anchor beat (typically 0 or a loop/measure start)
+ * and a lead-in count-in length of 0, 1, or 2 measures.
+ */
+export function computeFlowStartBeat(
+  anchorBeat: number,
+  leadInMeasures: LeadInMeasures,
+  beatsPerBar: number,
+): number {
+  if (leadInMeasures <= 0 || beatsPerBar <= 0) return anchorBeat;
+  return anchorBeat - leadInMeasures * beatsPerBar;
+}
+
+/**
+ * Computes the live rhythmic count-in readout while `currentBeat < anchorBeat`.
+ * Returns `null` once the playhead reaches `anchorBeat` or when `leadInMeasures === 0`.
+ */
+export function computeLeadInStatus(
+  currentBeat: number,
+  anchorBeat: number,
+  leadInMeasures: LeadInMeasures,
+  beatsPerBar: number,
+): LeadInStatus | null {
+  if (leadInMeasures <= 0 || beatsPerBar <= 0) return null;
+  const beatsRemaining = anchorBeat - currentBeat;
+  if (beatsRemaining <= 0.0001) return null;
+
+  const totalLeadBeats = leadInMeasures * beatsPerBar;
+  const elapsed = Math.max(0, Math.min(totalLeadBeats - 0.0001, totalLeadBeats - beatsRemaining));
+  const elapsedWhole = Math.floor(elapsed);
+  const barNumber = Math.min(leadInMeasures, Math.floor(elapsedWhole / beatsPerBar) + 1);
+  const beatInBar = (elapsedWhole % beatsPerBar) + 1;
+
+  return {
+    barNumber,
+    totalBars: leadInMeasures,
+    beatInBar,
+    beatsPerBar,
+    beatsRemaining,
+    isDownbeat: beatInBar === 1,
+  };
+}
+
+export function leadInLabel(measures: LeadInMeasures, compact = false): string {
+  if (measures === 0) return compact ? 'Lead: Off' : 'Lead-in: Off';
+  if (measures === 1) return compact ? 'Lead: 1 Bar' : 'Lead-in: 1 Bar';
+  return compact ? 'Lead: 2 Bars' : 'Lead-in: 2 Bars';
+}

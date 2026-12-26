@@ -47,26 +47,45 @@ export class SparseHarmonicSolver {
   private readonly uncollidedRatio = new Float32Array(MAX_SOLVER_CANDIDATES);
   private readonly yHat = new Float32Array(CQT_NUM_BINS);
   private readonly obsBins = new Int16Array(MAX_SOLVER_CANDIDATES * MAX_HARMONICS);
+  private readonly obsY = new Float32Array(MAX_SOLVER_CANDIDATES * MAX_HARMONICS);
   private readonly weights = new Float32Array(MAX_SOLVER_CANDIDATES * MAX_HARMONICS);
   private readonly colSums = new Float32Array(MAX_SOLVER_CANDIDATES);
   private readonly lowerEnergyAtBin = new Float32Array(CQT_NUM_BINS);
+  private readonly resultObj: SparseSolverResult = {
+    activations: this.activations,
+    uncollidedRatio: this.uncollidedRatio,
+    maxActivation: 0,
+  };
 
   public solve(
     whitenedSpectrum: Float32Array,
     candidates: SolverCandidateInput[],
-    iterations = 14,
+    iterations = 12,
     sparsityLambda = 0.06,
     tiltComp?: Float32Array,
+    candidateCount?: number,
   ): SparseSolverResult {
-    const K = Math.min(candidates.length, MAX_SOLVER_CANDIDATES);
-    this.activations.fill(0);
-    this.uncollidedRatio.fill(0);
+    const rawCount = candidateCount !== undefined ? candidateCount : candidates.length;
+    const K = rawCount < MAX_SOLVER_CANDIDATES ? rawCount : MAX_SOLVER_CANDIDATES;
+    for (let k = 0; k < K; k++) {
+      this.activations[k] = 0;
+      this.uncollidedRatio[k] = 0;
+    }
     if (K === 0) {
-      return { activations: this.activations, uncollidedRatio: this.uncollidedRatio, maxActivation: 0 };
+      this.resultObj.maxActivation = 0;
+      return this.resultObj;
+    }
+    if (K === 1) {
+      const a0 = candidates[0].initialSalience > 1e-4 ? candidates[0].initialSalience : 1e-4;
+      this.activations[0] = a0;
+      this.uncollidedRatio[0] = 1;
+      this.resultObj.maxActivation = a0;
+      return this.resultObj;
     }
 
-    // 1. Build sparse dictionary entries (bin index + tilt-consistent template weight) & initialize activations
+    // 1. Build sparse dictionary entries (bin index + pre-sampled yObs + tilt-consistent weight)
     const obsBins = this.obsBins;
+    const obsY = this.obsY;
     const weights = this.weights;
     const colSums = this.colSums;
 
@@ -76,28 +95,34 @@ export class SparseHarmonicSolver {
       const b0 = Math.round(c.partialBins[0]);
       const tilt0 =
         tiltComp && b0 >= 0 && b0 < CQT_NUM_BINS ? Math.max(1e-6, tiltComp[b0]) : 1.0;
+      const invTilt0 = 1 / tilt0;
       let sumW = 0;
       const base = k * MAX_HARMONICS;
       for (let n = 0; n < MAX_HARMONICS; n++) {
         const b = Math.round(c.partialBins[n]);
         if (b >= 1 && b < CQT_NUM_BINS - 1) {
           obsBins[base + n] = b;
-          const tiltRatio = tiltComp ? tiltComp[b] / tilt0 : 1.0;
-          const w = tmpl[n] * tiltRatio;
+          const y0 = whitenedSpectrum[b - 1];
+          const y1 = whitenedSpectrum[b];
+          const y2 = whitenedSpectrum[b + 1];
+          obsY[base + n] = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+          const w = tiltComp ? tmpl[n] * tiltComp[b] * invTilt0 : tmpl[n];
           weights[base + n] = w;
           sumW += w;
         } else {
           obsBins[base + n] = -1;
+          obsY[base + n] = 0;
           weights[base + n] = 0;
         }
       }
-      colSums[k] = sumW + sparsityLambda;
-      this.activations[k] = Math.max(1e-4, c.initialSalience);
+      colSums[k] = 1 / (sumW + sparsityLambda);
+      this.activations[k] = c.initialSalience > 1e-4 ? c.initialSalience : 1e-4;
     }
 
     // 2. Run KL-divergence (β = 1) multiplicative updates with L1 sparsity
     const yHat = this.yHat;
     const eps = 1e-7;
+    const activations = this.activations;
 
     for (let it = 0; it < iterations; it++) {
       // Zero only the bins touched by our K candidates
@@ -111,7 +136,7 @@ export class SparseHarmonicSolver {
 
       // Forward pass: Y_hat = W * a
       for (let k = 0; k < K; k++) {
-        const ak = this.activations[k];
+        const ak = activations[k];
         if (ak <= 1e-7) continue;
         const base = k * MAX_HARMONICS;
         for (let n = 0; n < MAX_HARMONICS; n++) {
@@ -122,60 +147,50 @@ export class SparseHarmonicSolver {
         }
       }
 
-      // Multiplicative KL update: a_k *= (sum_n W_{k,n} * Y[b] / Y_hat[b]) / (sum_n W_{k,n} + lambda)
+      // Multiplicative KL update: a_k *= (sum_n W_{k,n} * Y[b] / Y_hat[b]) * invColSum[k]
       for (let k = 0; k < K; k++) {
-        const ak = this.activations[k];
+        const ak = activations[k];
         if (ak <= 1e-7) continue;
         const base = k * MAX_HARMONICS;
         let num = 0;
         for (let n = 0; n < MAX_HARMONICS; n++) {
           const b = obsBins[base + n];
           if (b >= 0) {
-            // Take local peak within ±1 bin (handles slight ±25¢ inharmonicity spread cleanly)
-            const yObs = Math.max(
-              whitenedSpectrum[b - 1],
-              whitenedSpectrum[b],
-              whitenedSpectrum[b + 1],
-            );
-            num += weights[base + n] * (yObs / yHat[b]);
+            num += weights[base + n] * (obsY[base + n] / yHat[b]);
           }
         }
-        const nextAk = ak * (num / colSums[k]);
-        this.activations[k] = nextAk > 1e-7 ? nextAk : 0;
+        const nextAk = ak * (num * colSums[k]);
+        activations[k] = nextAk > 1e-7 ? nextAk : 0;
       }
     }
 
     // 3. Compute max activation & uncollided-partial support ratio for each candidate
     let maxAct = 0;
     for (let k = 0; k < K; k++) {
-      if (this.activations[k] > maxAct) maxAct = this.activations[k];
+      if (activations[k] > maxAct) maxAct = activations[k];
     }
 
-    // Measure how much of candidate k's observed partial energy sits on bins NOT explained
-    // by strictly lower-pitch candidates (Benetos & Dixon uncollided-partial evidence!)
+    const lowerAtBin = this.lowerEnergyAtBin;
     for (let k = 0; k < K; k++) {
-      const c = candidates[k];
+      const cMidi = candidates[k].midi;
       const base = k * MAX_HARMONICS;
-      // Clear bins for this candidate
       for (let n = 0; n < MAX_HARMONICS; n++) {
         const b = obsBins[base + n];
         if (b >= 0) {
-          this.lowerEnergyAtBin[b] = 0;
-          if (b > 0) this.lowerEnergyAtBin[b - 1] = 0;
-          if (b + 1 < CQT_NUM_BINS) this.lowerEnergyAtBin[b + 1] = 0;
+          lowerAtBin[b] = 0;
+          lowerAtBin[b - 1] = 0;
+          lowerAtBin[b + 1] = 0;
         }
       }
-      // Accumulate predicted partial energy from all strictly lower-pitch candidates
       for (let j = 0; j < K; j++) {
-        if (candidates[j].midi >= c.midi) continue;
-        const aj = this.activations[j];
+        if (candidates[j].midi >= cMidi) continue;
+        const aj = activations[j];
         if (aj <= 1e-5) continue;
         const jBase = j * MAX_HARMONICS;
         for (let m = 0; m < MAX_HARMONICS; m++) {
           const jb = obsBins[jBase + m];
           if (jb >= 0) {
-            const contrib = weights[jBase + m] * aj;
-            this.lowerEnergyAtBin[jb] += contrib;
+            lowerAtBin[jb] += weights[jBase + m] * aj;
           }
         }
       }
@@ -184,16 +199,11 @@ export class SparseHarmonicSolver {
       for (let n = 0; n < MAX_HARMONICS; n++) {
         const b = obsBins[base + n];
         if (b < 0) continue;
-        const yObs = Math.max(
-          whitenedSpectrum[b - 1],
-          whitenedSpectrum[b],
-          whitenedSpectrum[b + 1],
-        );
-        const lowExplained = Math.max(
-          this.lowerEnergyAtBin[b - 1],
-          this.lowerEnergyAtBin[b],
-          this.lowerEnergyAtBin[b + 1],
-        );
+        const yObs = obsY[base + n];
+        const l0 = lowerAtBin[b - 1];
+        const l1 = lowerAtBin[b];
+        const l2 = lowerAtBin[b + 1];
+        const lowExplained = l0 > l1 ? (l0 > l2 ? l0 : l2) : (l1 > l2 ? l1 : l2);
         totalSum += yObs;
         if (yObs > lowExplained * 1.15) {
           uncollidedSum += yObs - lowExplained;
@@ -202,10 +212,7 @@ export class SparseHarmonicSolver {
       this.uncollidedRatio[k] = totalSum > 1e-6 ? Math.min(1, uncollidedSum / totalSum) : 0;
     }
 
-    return {
-      activations: this.activations,
-      uncollidedRatio: this.uncollidedRatio,
-      maxActivation: maxAct,
-    };
+    this.resultObj.maxActivation = maxAct;
+    return this.resultObj;
   }
 }
