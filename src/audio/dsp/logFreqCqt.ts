@@ -53,6 +53,8 @@ export interface CqtAnalysisResult {
   globalFluxRatio: number;
   /** Center frequency (Hz) of each CQT bin */
   binFreqs: Float32Array;
+  /** Pre-emphasis / tilt compensation gain per CQT bin */
+  tiltComp: Float32Array;
 }
 
 export class LogFreqCqtAnalyzer {
@@ -335,9 +337,9 @@ export class LogFreqCqtAnalyzer {
         }
         scratch[j + 1] = key;
       }
-      // 25th-percentile (lower-quartile) of 1-octave window tracks the true local noise/reverb valley
-      // even when 3-note bass triads (C3-E3-G3, D3-F3-A3, G2-B2-D3) or C2 fill >45% of the octave!
-      const medianVal = scratch[Math.floor(n * 0.25)];
+      // 15th-percentile of 1-octave window tracks the true inter-harmonic noise/reverb valley
+      // even when dense 4- and 5-note close chords (G7, Cmaj7, add9) fill >55% of the octave!
+      const medianVal = scratch[Math.floor(n * 0.15)];
       const baseline = Math.max(medianVal, nf[b] * 1.15, minAbsFloor);
       locMed[b] = baseline;
 
@@ -374,6 +376,7 @@ export class LogFreqCqtAnalyzer {
       tonalityScore,
       globalFluxRatio,
       binFreqs: this.binFreqs,
+      tiltComp: this.tiltComp,
     };
   }
 }

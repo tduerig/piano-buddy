@@ -8,6 +8,8 @@ export {
   LogFreqCqtAnalyzer,
 } from './logFreqCqt';
 export type { CqtAnalysisResult } from './logFreqCqt';
+export { MAX_SOLVER_CANDIDATES, SparseHarmonicSolver } from './sparseHarmonicSolver';
+export type { SolverCandidateInput, SparseSolverResult } from './sparseHarmonicSolver';
 export type {
   AcousticDebugCandidate,
   AcousticDebugFrame,
