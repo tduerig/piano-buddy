@@ -11,6 +11,8 @@ private struct SynthVoice {
   var phase2: Double = 0.0
   var phase3: Double = 0.0
   var phase4: Double = 0.0
+  var phase5: Double = 0.0
+  var phase6: Double = 0.0
   var velocity: Double = 0.75
   var ageSamples: Int64 = 0
   var durationSamples: Int64 = 44100
@@ -29,8 +31,52 @@ private final class PianoSynthEngine {
   private var sourceNode: AVAudioSourceNode?
   private var sampleRate: Double = 44100.0
 
+  // Learned / active instrument timbre parameters (protected by voiceLock)
+  private var h1: Double = 1.0
+  private var h2: Double = 0.44
+  private var h3: Double = 0.20
+  private var h4: Double = 0.08
+  private var h5: Double = 0.04
+  private var h6: Double = 0.02
+  private var harmonicNorm: Double = 0.62
+  private var attackSec: Double = 0.006
+  private var decayScale: Double = 1.0
+  private var brightnessDecay: Double = 1.0
+  private var a4Hz: Double = 440.0
+
   init() {
     self.voices = Array(repeating: SynthVoice(), count: maxVoices)
+  }
+
+  func setTimbreProfile(
+    harmonics: [Double],
+    attackSec: Double,
+    decayScale: Double,
+    brightnessDecay: Double,
+    a4Hz: Double
+  ) {
+    let p1 = harmonics.count > 0 ? max(0.2, min(1.5, harmonics[0])) : 1.0
+    let p2 = harmonics.count > 1 ? max(0.0, min(1.0, harmonics[1])) : 0.44
+    let p3 = harmonics.count > 2 ? max(0.0, min(0.75, harmonics[2])) : 0.20
+    let p4 = harmonics.count > 3 ? max(0.0, min(0.50, harmonics[3])) : 0.08
+    let p5 = harmonics.count > 4 ? max(0.0, min(0.35, harmonics[4])) : 0.04
+    let p6 = harmonics.count > 5 ? max(0.0, min(0.25, harmonics[5])) : 0.02
+    let sum = max(1.0, p1 + p2 * 0.85 + p3 * 0.72 + p4 * 0.6 + p5 * 0.5 + p6 * 0.4)
+    let norm = min(0.95, 1.08 / sum)
+
+    os_unfair_lock_lock(&voiceLock)
+    self.h1 = p1
+    self.h2 = p2
+    self.h3 = p3
+    self.h4 = p4
+    self.h5 = p5
+    self.h6 = p6
+    self.harmonicNorm = norm
+    self.attackSec = max(0.004, min(0.08, attackSec))
+    self.decayScale = max(0.4, min(2.4, decayScale))
+    self.brightnessDecay = max(0.3, min(2.4, brightnessDecay))
+    self.a4Hz = max(420.0, min(462.0, a4Hz))
+    os_unfair_lock_unlock(&voiceLock)
   }
 
   private func ensureEngineRunning() {
@@ -93,11 +139,12 @@ private final class PianoSynthEngine {
     let sr = self.sampleRate
     let clampedVel = max(0.08, min(1.0, velocity))
     let clampedDur = max(0.16, min(6.0, durationSec))
-    let freq = 440.0 * pow(2.0, (Double(midi) - 69.0) / 12.0)
     let durSamples = Int64(clampedDur * sr)
 
     os_unfair_lock_lock(&voiceLock)
     defer { os_unfair_lock_unlock(&voiceLock) }
+
+    let freq = self.a4Hz * pow(2.0, (Double(midi) - 69.0) / 12.0)
 
     // Retrigger same pitch cleanly or steal oldest voice if full
     var slot = -1
@@ -127,6 +174,8 @@ private final class PianoSynthEngine {
       phase2: 0.0,
       phase3: 0.0,
       phase4: 0.0,
+      phase5: 0.0,
+      phase6: 0.0,
       velocity: clampedVel,
       ageSamples: 0,
       durationSamples: durSamples,
@@ -181,6 +230,8 @@ private final class PianoSynthEngine {
       phase2: 0.0,
       phase3: 0.0,
       phase4: 0.0,
+      phase5: 0.0,
+      phase6: 0.0,
       velocity: isDownbeat ? 0.5 : 0.34,
       ageSamples: 0,
       durationSamples: Int64(0.05 * sr),
@@ -211,8 +262,8 @@ private final class PianoSynthEngine {
 
   private func render(into output: UnsafeMutablePointer<Float>, frameCount: Int) {
     let sr = self.sampleRate
-    let twoPiOverSr = (2.0 * Double.pi) / sr
-    let attackSamples = max(1.0, 0.006 * sr)
+    let twoPi = 2.0 * Double.pi
+    let twoPiOverSr = twoPi / sr
     let releaseLenSamples = max(1.0, 0.065 * sr)
     let nyquistLimit = sr * 0.44
 
@@ -221,6 +272,18 @@ private final class PianoSynthEngine {
     }
 
     os_unfair_lock_lock(&voiceLock)
+    let p1Amp = self.h1
+    let p2Amp = self.h2
+    let p3Amp = self.h3
+    let p4Amp = self.h4
+    let p5Amp = self.h5
+    let p6Amp = self.h6
+    let hNorm = self.harmonicNorm
+    let attackSamples = max(1.0, self.attackSec * sr)
+    let clickAttackSamples = max(1.0, 0.002 * sr)
+    let dScale = self.decayScale
+    let bDecay = self.brightnessDecay
+
     for vIdx in 0..<maxVoices {
       if !voices[vIdx].active { continue }
       var v = voices[vIdx]
@@ -228,16 +291,22 @@ private final class PianoSynthEngine {
       let inc2 = inc1 * 2.0
       let inc3 = inc1 * 3.0
       let inc4 = inc1 * 4.0
-      let hasH2 = (v.freq * 2.0) < nyquistLimit
-      let hasH3 = (v.freq * 3.0) < nyquistLimit
-      let hasH4 = (v.freq * 4.0) < nyquistLimit
-      let decayTauSec = v.isClick ? 0.016 : max(0.32, 1.45 - Double(max(0, v.midi - 48)) * 0.022)
+      let inc5 = inc1 * 5.0
+      let inc6 = inc1 * 6.0
+      let hasH2 = p2Amp > 0.005 && (v.freq * 2.0) < nyquistLimit
+      let hasH3 = p3Amp > 0.005 && (v.freq * 3.0) < nyquistLimit
+      let hasH4 = p4Amp > 0.005 && (v.freq * 4.0) < nyquistLimit
+      let hasH5 = p5Amp > 0.005 && (v.freq * 5.0) < nyquistLimit
+      let hasH6 = p6Amp > 0.005 && (v.freq * 6.0) < nyquistLimit
+      let baseTau = max(0.32, 1.45 - Double(max(0, v.midi - 48)) * 0.022)
+      let decayTauSec = v.isClick ? 0.016 : max(0.18, min(3.8, baseTau * dScale))
       let decayRate = 1.0 / (decayTauSec * sr)
       let gainScale = v.isClick ? (0.24 * v.velocity) : (0.26 * v.velocity)
+      let voiceAttack = v.isClick ? clickAttackSamples : attackSamples
 
       for n in 0..<frameCount {
         let age = Double(v.ageSamples)
-        let attackEnv = age < attackSamples ? (age / attackSamples) : 1.0
+        let attackEnv = age < voiceAttack ? (age / voiceAttack) : 1.0
         let decayEnv = exp(-age * decayRate)
         var relEnv = 1.0
         if v.releasing {
@@ -256,25 +325,42 @@ private final class PianoSynthEngine {
         if v.isClick {
           sample = sin(v.phase1) * attackEnv * decayEnv * relEnv * gainScale
         } else {
-          // Warm acoustic piano additive profile (higher partials decay faster)
-          let p1 = sin(v.phase1)
-          let p2 = hasH2 ? 0.44 * sin(v.phase2) * exp(-age * decayRate * 0.6) : 0.0
-          let p3 = hasH3 ? 0.20 * sin(v.phase3) * exp(-age * decayRate * 1.4) : 0.0
-          let p4 = hasH4 ? 0.08 * sin(v.phase4) * exp(-age * decayRate * 2.4) : 0.0
-          sample = (p1 + p2 + p3 + p4) * 0.62 * attackEnv * decayEnv * relEnv * gainScale
+          // Adaptive 6-harmonic additive re-synthesis matching the player's learned instrument!
+          let dr = age * decayRate * bDecay
+          let p1 = p1Amp * sin(v.phase1)
+          let p2 = hasH2 ? p2Amp * sin(v.phase2) * exp(-dr * 0.55) : 0.0
+          let p3 = hasH3 ? p3Amp * sin(v.phase3) * exp(-dr * 1.15) : 0.0
+          let p4 = hasH4 ? p4Amp * sin(v.phase4) * exp(-dr * 1.85) : 0.0
+          let p5 = hasH5 ? p5Amp * sin(v.phase5) * exp(-dr * 2.55) : 0.0
+          let p6 = hasH6 ? p6Amp * sin(v.phase6) * exp(-dr * 3.25) : 0.0
+          sample = (p1 + p2 + p3 + p4 + p5 + p6) * hNorm * attackEnv * decayEnv * relEnv * gainScale
         }
 
         output[n] += Float(sample)
 
         v.phase1 += inc1
-        if v.phase1 >= 2.0 * Double.pi { v.phase1 -= 2.0 * Double.pi }
+        if v.phase1 >= twoPi { v.phase1 -= twoPi }
         if !v.isClick {
-          v.phase2 += inc2
-          if v.phase2 >= 2.0 * Double.pi { v.phase2 -= 2.0 * Double.pi }
-          v.phase3 += inc3
-          if v.phase3 >= 2.0 * Double.pi { v.phase3 -= 2.0 * Double.pi }
-          v.phase4 += inc4
-          if v.phase4 >= 2.0 * Double.pi { v.phase4 -= 2.0 * Double.pi }
+          if hasH2 {
+            v.phase2 += inc2
+            if v.phase2 >= twoPi { v.phase2 -= twoPi }
+          }
+          if hasH3 {
+            v.phase3 += inc3
+            if v.phase3 >= twoPi { v.phase3 -= twoPi }
+          }
+          if hasH4 {
+            v.phase4 += inc4
+            if v.phase4 >= twoPi { v.phase4 -= twoPi }
+          }
+          if hasH5 {
+            v.phase5 += inc5
+            if v.phase5 >= twoPi { v.phase5 -= twoPi }
+          }
+          if hasH6 {
+            v.phase6 += inc6
+            if v.phase6 >= twoPi { v.phase6 -= twoPi }
+          }
         }
         v.ageSamples += 1
 
@@ -317,6 +403,16 @@ public final class PianoSynthModule: Module {
 
     Function("playMetronomeClick") { (isDownbeat: Bool) in
       self.synth.playMetronomeClick(isDownbeat: isDownbeat)
+    }
+
+    Function("setTimbreProfile") { (harmonics: [Double], attackSec: Double, decayScale: Double, brightnessDecay: Double, a4Hz: Double) in
+      self.synth.setTimbreProfile(
+        harmonics: harmonics,
+        attackSec: attackSec,
+        decayScale: decayScale,
+        brightnessDecay: brightnessDecay,
+        a4Hz: a4Hz
+      )
     }
 
     OnDestroy {

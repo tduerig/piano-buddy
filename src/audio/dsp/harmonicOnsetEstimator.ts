@@ -306,6 +306,17 @@ export class AcousticPolyphonicEngine {
     }
   }
 
+  /**
+   * Adapts the KL-NMF chord dictionary gently toward the live instrument's measured harmonic profile.
+   */
+  public setLearnedTemplates(
+    bass: readonly number[] | null,
+    treble: readonly number[] | null,
+    blend = 0.28,
+  ): void {
+    this.sparseSolver.setLearnedTemplates(bass, treble, blend);
+  }
+
   public reset(): void {
     this.ringBuf.fill(0);
     this.linearBuf.fill(0);

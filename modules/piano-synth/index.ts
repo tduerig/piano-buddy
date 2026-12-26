@@ -5,12 +5,41 @@ interface PianoSynthNativeModule {
   stopNote: (midi: number) => void;
   stopAll: () => void;
   playMetronomeClick: (isDownbeat: boolean) => void;
+  setTimbreProfile?: (
+    harmonics: number[],
+    attackSec: number,
+    decayScale: number,
+    brightnessDecay: number,
+    a4Hz: number,
+  ) => void;
 }
 
 const nativeSynth = requireOptionalNativeModule<PianoSynthNativeModule>('PianoSynth');
 
 export function isNativePianoSynthAvailable(): boolean {
   return nativeSynth !== null;
+}
+
+export function setNativePianoTimbre(
+  harmonics: readonly number[],
+  attackSec: number,
+  decayScale: number,
+  brightnessDecay: number,
+  a4Hz: number,
+): boolean {
+  if (!nativeSynth || typeof nativeSynth.setTimbreProfile !== 'function') return false;
+  try {
+    nativeSynth.setTimbreProfile(
+      Array.from(harmonics.slice(0, 6)),
+      attackSec,
+      decayScale,
+      brightnessDecay,
+      a4Hz,
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function playNativePianoNote(midi: number, velocity = 0.75, durationSec = 0.7): boolean {

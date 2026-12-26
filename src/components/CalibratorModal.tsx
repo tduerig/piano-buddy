@@ -17,6 +17,7 @@ import {
   TelemetryListener,
   useAudioTelemetry,
 } from '../audio/useAudioInput';
+import { webPianoSynth } from '../audio/pianoSynth';
 
 interface CalibratorModalProps {
   visible: boolean;
@@ -28,10 +29,15 @@ interface CalibratorModalProps {
   getTelemetry: () => AudioTelemetry;
   subscribeTelemetry: (listener: TelemetryListener) => () => void;
   inputGain: number;
+  autoGainEnabled: boolean;
+  matchInstrumentPlayback: boolean;
   echoGuard: EchoGuardLevel;
   activeMidis: number[];
   onStartMic: () => Promise<void>;
   onSetInputGain: (gain: number) => void;
+  onSetAutoGainEnabled: (enabled: boolean) => void;
+  onSetMatchInstrumentPlayback: (enabled: boolean) => void;
+  onResetInstrumentProfile: () => void;
   onSetEchoGuard: (level: EchoGuardLevel) => void;
   onApplyCalibration: (settings: Partial<AudioCalibrationSettings>) => void;
   onResetCalibration: () => void;
@@ -51,10 +57,15 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
   getTelemetry,
   subscribeTelemetry,
   inputGain,
+  autoGainEnabled,
+  matchInstrumentPlayback,
   echoGuard,
   activeMidis,
   onStartMic,
   onSetInputGain,
+  onSetAutoGainEnabled,
+  onSetMatchInstrumentPlayback,
+  onResetInstrumentProfile,
   onSetEchoGuard,
   onApplyCalibration,
   onResetCalibration,
@@ -64,7 +75,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
 
   // Live 30fps telemetry subscription active ONLY while CalibratorModal is open
   const telemetry = useAudioTelemetry(getTelemetry, subscribeTelemetry, visible);
-  const { rmsDb, rawRmsDb, rawPeak, chunksReceived, estimatedA4Hz } = telemetry;
+  const { rmsDb, rawRmsDb, rawPeak, chunksReceived, estimatedA4Hz, instrumentProfile } = telemetry;
 
   const [phase, setPhase] = useState<CalPhase>('idle');
   const [countdownSec, setCountdownSec] = useState<number>(0);
@@ -81,6 +92,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
   chunksRef.current = chunksReceived;
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const previewTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const didAutoStartRef = useRef<boolean>(false);
 
   const clearWizardTimer = () => {
@@ -90,10 +102,27 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
     }
   };
 
+  const clearPreviewTimers = () => {
+    for (const t of previewTimersRef.current) clearTimeout(t);
+    previewTimersRef.current = [];
+  };
+
+  const playInstrumentPreview = () => {
+    clearPreviewTimers();
+    const arpeggio = [60, 64, 67, 72]; // C4 - E4 - G4 - C5
+    arpeggio.forEach((midi, idx) => {
+      const t = setTimeout(() => {
+        webPianoSynth.playNote(midi, 0.78, idx === arpeggio.length - 1 ? 1.15 : 0.65);
+      }, idx * 170);
+      previewTimersRef.current.push(t);
+    });
+  };
+
   // Auto-enable live mic ONCE when opening the calibrator so meters respond immediately
   useEffect(() => {
     if (!visible) {
       clearWizardTimer();
+      clearPreviewTimers();
       setPhase('idle');
       didAutoStartRef.current = false;
       return;
@@ -104,7 +133,13 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
     }
   }, [visible, sourceMode, onStartMic]);
 
-  useEffect(() => () => clearWizardTimer(), []);
+  useEffect(
+    () => () => {
+      clearWizardTimer();
+      clearPreviewTimers();
+    },
+    [],
+  );
 
   const startAutoCalibrate = async () => {
     clearWizardTimer();
@@ -208,9 +243,9 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
           {/* Header */}
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.eyebrow}>MIC & PIANO CALIBRATOR</Text>
+              <Text style={styles.eyebrow}>MIC & INSTRUMENT CALIBRATOR</Text>
               <Text style={[styles.title, isCompact && styles.titleCompact]}>
-                Quick Note & Gain Setup
+                Auto-Gain & Live Instrument Voice
               </Text>
             </View>
             <Pressable onPress={onClose} style={styles.doneBtn}>
@@ -262,7 +297,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
 
               <View style={styles.meterRow}>
                 <Text style={[styles.meterLbl, { color: levelColor }]}>
-                  BOOSTED {inputGain.toFixed(1)}× ({levelZone})
+                  BOOSTED {inputGain.toFixed(1)}× ({levelZone}){autoGainEnabled ? ' · AUTO' : ''}
                 </Text>
                 <View style={styles.meterTrack}>
                   <View
@@ -275,17 +310,37 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
               </View>
             </View>
 
-            {/* 1-Tap Auto-Calibrate Card */}
+            {/* 1. Background Auto-Gain + 6-Second Quick Auto-Calibrate */}
             <View style={styles.wizardBox}>
               <View style={styles.wizardHeader}>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.sectionTitle}>1. 6-Second Auto-Calibrate</Text>
+                  <Text style={styles.sectionTitle}>1. Continuous Background Auto-Gain</Text>
+                  <Text style={styles.sectionSub}>
+                    {autoGainEnabled
+                      ? 'Active — quietly balances loud & quiet playing in the background as you play.'
+                      : 'Paused — using your fixed manual gain below.'}
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={() => onSetAutoGainEnabled(!autoGainEnabled)}
+                  style={[styles.togglePill, autoGainEnabled && styles.togglePillOn]}
+                >
+                  <Text style={[styles.togglePillText, autoGainEnabled && styles.togglePillTextOn]}>
+                    {autoGainEnabled ? 'Auto ON' : 'Auto OFF'}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <View style={styles.divider} />
+
+              <View style={styles.wizardHeader}>
+                <View style={{ flex: 1 }}>
                   <Text style={styles.sectionSub}>
                     {phase === 'floor'
                       ? `Hold quiet for ${countdownSec}s — measuring room noise floor…`
                       : phase === 'notes'
                         ? `Play Middle C (C4) or 3 keys firmly (${countdownSec}s left • ${notesHeardCount} heard)`
-                        : 'Automatically dials mic gain for your iPad/phone & locks your piano tuning.'}
+                        : 'Or run a 6-second instant calibration right now:'}
                   </Text>
                 </View>
                 <Pressable
@@ -301,7 +356,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
                       ? `Quiet (${countdownSec}s)`
                       : phase === 'notes'
                         ? `Play Notes (${countdownSec}s)`
-                        : '▶ Auto-Calibrate'}
+                        : '▶ Instant Calibrate'}
                   </Text>
                 </Pressable>
               </View>
@@ -325,10 +380,78 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
               )}
             </View>
 
-            {/* Manual Mic Gain Controls */}
+            {/* 2. Live Learned Instrument Fingerprint & Playback Re-Synthesis */}
+            <View style={styles.timbreBox}>
+              <View style={styles.wizardHeader}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.sectionTitle}>
+                    2. Learned Instrument Voice · {instrumentProfile.label}
+                  </Text>
+                  <Text style={styles.sectionSub}>
+                    {instrumentProfile.sampleCount >= 3
+                      ? `Learned from ${instrumentProfile.sampleCount} solo notes • Attack ${Math.round(
+                          instrumentProfile.attackSec * 1000,
+                        )}ms • Sustain ${instrumentProfile.decayScale.toFixed(2)}× • A4 ${instrumentProfile.a4Hz.toFixed(1)}Hz`
+                      : 'Play a few single notes on any piano, guitar, or wind instrument — we learn its overtones for better detection & matching playback!'}
+                  </Text>
+                </View>
+              </View>
+
+              {/* 6-Harmonic Overtone Bar Chart (H1..H6) */}
+              <View style={styles.harmRow}>
+                {instrumentProfile.synthHarmonics.map((amp, idx) => {
+                  const pct = Math.max(6, Math.min(100, Math.round(amp * 100)));
+                  return (
+                    <View key={idx} style={styles.harmCol}>
+                      <View style={styles.harmBarTrack}>
+                        <View
+                          style={[
+                            styles.harmBarFill,
+                            {
+                              height: `${pct}%`,
+                              backgroundColor: idx === 0 ? '#38BDF8' : idx % 2 === 1 ? '#34D399' : '#F59E0B',
+                            },
+                          ]}
+                        />
+                      </View>
+                      <Text style={styles.harmLbl}>H{idx + 1}</Text>
+                    </View>
+                  );
+                })}
+
+                <View style={styles.timbreActions}>
+                  <Pressable onPress={playInstrumentPreview} style={styles.previewBtn}>
+                    <Text style={styles.previewBtnText}>▶ Preview Sound</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => onSetMatchInstrumentPlayback(!matchInstrumentPlayback)}
+                    style={[
+                      styles.matchBtn,
+                      matchInstrumentPlayback && styles.matchBtnOn,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.matchBtnText,
+                        matchInstrumentPlayback && styles.matchBtnTextOn,
+                      ]}
+                    >
+                      {matchInstrumentPlayback ? '🎙 Match My Instrument' : '🎹 Classic Piano'}
+                    </Text>
+                  </Pressable>
+                  {instrumentProfile.sampleCount > 0 && (
+                    <Pressable onPress={onResetInstrumentProfile} style={styles.clearTimbreBtn}>
+                      <Text style={styles.clearTimbreText}>Clear Learned Voice</Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            </View>
+
+            {/* 3. Manual Mic Gain Controls */}
             <View style={styles.controlBox}>
               <View style={styles.controlHeader}>
-                <Text style={styles.sectionTitle}>2. Mic Input Gain ({inputGain.toFixed(1)}×)</Text>
+                <Text style={styles.sectionTitle}>3. Mic Input Gain ({inputGain.toFixed(1)}×)</Text>
                 <View style={styles.stepperRow}>
                   <Pressable
                     onPress={() => onSetInputGain(inputGain - 0.5)}
@@ -363,10 +486,10 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
               </View>
             </View>
 
-            {/* Echo Guard & Reset Row */}
+            {/* 4. Echo Guard & Reset Row */}
             <View style={styles.bottomControlRow}>
               <View style={styles.echoBox}>
-                <Text style={styles.sectionTitle}>3. Room Echo Guard</Text>
+                <Text style={styles.sectionTitle}>4. Room Echo Guard</Text>
                 <View style={styles.echoSeg}>
                   {(
                     [
@@ -574,6 +697,10 @@ const styles = StyleSheet.create({
     padding: 11,
     gap: 8,
   },
+  divider: {
+    height: 1,
+    backgroundColor: '#1E293B',
+  },
   wizardHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -589,10 +716,30 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     marginTop: 2,
   },
+  togglePill: {
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#475569',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 9,
+  },
+  togglePillOn: {
+    backgroundColor: '#065F46',
+    borderColor: '#34D399',
+  },
+  togglePillText: {
+    color: '#94A3B8',
+    fontWeight: '800',
+    fontSize: 12,
+  },
+  togglePillTextOn: {
+    color: '#ECFDF5',
+  },
   autoBtn: {
     backgroundColor: '#F59E0B',
     paddingHorizontal: 14,
-    paddingVertical: 9,
+    paddingVertical: 8,
     borderRadius: 10,
   },
   autoBtnActive: {
@@ -601,7 +748,7 @@ const styles = StyleSheet.create({
   autoBtnText: {
     color: '#0F172A',
     fontWeight: '900',
-    fontSize: 12.5,
+    fontSize: 12,
   },
   resultBanner: {
     borderRadius: 8,
@@ -623,6 +770,90 @@ const styles = StyleSheet.create({
   },
   resultTextOk: { color: '#A7F3D0' },
   resultTextWarn: { color: '#FDE68A' },
+  timbreBox: {
+    backgroundColor: '#131B2E',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#2B3E5E',
+    padding: 11,
+    gap: 10,
+  },
+  harmRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 8,
+  },
+  harmCol: {
+    alignItems: 'center',
+    gap: 4,
+    width: 26,
+  },
+  harmBarTrack: {
+    width: 18,
+    height: 54,
+    borderRadius: 5,
+    backgroundColor: '#0B1120',
+    borderWidth: 1,
+    borderColor: '#1E293B',
+    justifyContent: 'flex-end',
+    overflow: 'hidden',
+  },
+  harmBarFill: {
+    width: '100%',
+    borderRadius: 4,
+  },
+  harmLbl: {
+    color: '#94A3B8',
+    fontSize: 9.5,
+    fontWeight: '800',
+  },
+  timbreActions: {
+    flex: 1,
+    gap: 6,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  previewBtn: {
+    backgroundColor: '#0284C7',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  previewBtnText: {
+    color: '#F8FAFC',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  matchBtn: {
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#475569',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  matchBtnOn: {
+    backgroundColor: '#312E81',
+    borderColor: '#818CF8',
+  },
+  matchBtnText: {
+    color: '#CBD5E1',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  matchBtnTextOn: {
+    color: '#E0E7FF',
+  },
+  clearTimbreBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  clearTimbreText: {
+    color: '#94A3B8',
+    fontSize: 10.5,
+    fontWeight: '700',
+    textDecorationLine: 'underline',
+  },
   controlBox: {
     backgroundColor: '#151C2C',
     borderRadius: 12,

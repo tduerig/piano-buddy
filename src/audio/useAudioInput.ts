@@ -7,9 +7,14 @@ import { DetectedChord, identifyChord, midiToName } from '../dsp/musicTheory';
 import {
   AcousticDebugFrame,
   AcousticPolyphonicEngine,
+  BackgroundAutoGainController,
   CqtFrameSnapshot,
+  DEFAULT_CLASSIC_PIANO_SYNTH,
   EchoGuardLevel,
+  InstrumentProfileLearner,
+  LearnedInstrumentProfile,
   MidiNoteEvent,
+  createDefaultInstrumentProfile,
 } from './dsp';
 import {
   AcousticEnvironmentPreset,
@@ -34,6 +39,7 @@ export type InputSourceMode = 'idle' | 'mic' | 'sim' | 'midi' | 'dual';
 export type InputPreference = 'mic' | 'midi' | 'dual';
 
 const STORAGE_KEY_AUDIO_CAL = 'piano_remora_audio_cal_v2';
+const STORAGE_KEY_INSTRUMENT_PROFILE = 'piano_remora_instrument_profile_v1';
 const DEFAULT_GAIN_BY_PLATFORM = Platform.OS === 'ios' ? 4.0 : 1.0;
 
 /**
@@ -48,6 +54,8 @@ export interface AudioCalibrationSettings {
   inputGain: number; // 0.5 .. 12.0
   echoGuard: EchoGuardLevel;
   a4Hz: number; // 420 .. 462
+  autoGainEnabled?: boolean;
+  matchInstrumentPlayback?: boolean;
 }
 
 /**
@@ -118,6 +126,7 @@ export interface AudioTelemetry {
   debugFrame: AcousticDebugFrame | null;
   shadowStats: ShadowBenchmarkStats;
   midiDiag: MidiDiagnosticsSnapshot;
+  instrumentProfile: LearnedInstrumentProfile;
 }
 
 export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
@@ -132,6 +141,7 @@ export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
   debugFrame: null,
   shadowStats: { ...EMPTY_SHADOW_STATS },
   midiDiag: { ...INITIAL_MIDI_DIAGNOSTICS },
+  instrumentProfile: createDefaultInstrumentProfile(440),
 };
 
 export type TelemetryListener = (telemetry: AudioTelemetry) => void;
@@ -149,6 +159,9 @@ export interface AudioInputState {
   micError: string | null;
   sampleRate: number;
   inputGain: number;
+  autoGainEnabled: boolean;
+  matchInstrumentPlayback: boolean;
+  instrumentProfile: LearnedInstrumentProfile;
   echoGuard: EchoGuardLevel;
   activeMidis: number[];
   activeConfidences: Record<number, number>;
@@ -163,6 +176,9 @@ export interface AudioInputState {
   rescanMidi: () => Promise<void>;
   resetShadowBenchmark: () => void;
   setInputGain: (gain: number) => void;
+  setAutoGainEnabled: (enabled: boolean) => void;
+  setMatchInstrumentPlayback: (enabled: boolean) => void;
+  resetInstrumentProfile: () => void;
   setEchoGuard: (level: EchoGuardLevel) => void;
   setExpectedMidis: (midis: Iterable<number>) => void;
   applyCalibration: (settings: Partial<AudioCalibrationSettings>) => void;
@@ -373,6 +389,11 @@ export function useAudioInput({
   const [micError, setMicError] = useState<string | null>(null);
   const [sampleRate, setSampleRate] = useState<number>(48000);
   const [inputGain, setInputGainState] = useState<number>(DEFAULT_GAIN_BY_PLATFORM);
+  const [autoGainEnabled, setAutoGainEnabledState] = useState<boolean>(true);
+  const [matchInstrumentPlayback, setMatchInstrumentPlaybackState] = useState<boolean>(true);
+  const [instrumentProfile, setInstrumentProfileState] = useState<LearnedInstrumentProfile>(() =>
+    createDefaultInstrumentProfile(440),
+  );
   const [echoGuard, setEchoGuardState] = useState<EchoGuardLevel>('standard');
   const [activeMidis, setActiveMidis] = useState<number[]>([]);
   const [activeConfidences, setActiveConfidences] = useState<Record<number, number>>({});
@@ -384,6 +405,8 @@ export function useAudioInput({
   const onNoteOffRef = useRef(onNoteOff);
   const onFrameRef = useRef(onFrame);
   const inputGainRef = useRef(inputGain);
+  const autoGainEnabledRef = useRef<boolean>(autoGainEnabled);
+  const matchInstrumentPlaybackRef = useRef<boolean>(matchInstrumentPlayback);
   const echoGuardRef = useRef<EchoGuardLevel>(echoGuard);
   const calibratedA4Ref = useRef<number>(440);
   const midiDeviceNameRef = useRef<string | null>(midiDeviceName);
@@ -401,6 +424,11 @@ export function useAudioInput({
   });
 
   const detectorRef = useRef<AcousticPolyphonicEngine | null>(null);
+  const autoGainRef = useRef<BackgroundAutoGainController>(new BackgroundAutoGainController());
+  const instrumentLearnerRef = useRef<InstrumentProfileLearner>(new InstrumentProfileLearner());
+  const lastAutoPersistWallRef = useRef<number>(0);
+  const lastProfilePersistWallRef = useRef<number>(0);
+  const lastProfileLabelRef = useRef<string>('Listening…');
   const webCleanupRef = useRef<(() => void) | null>(null);
   const nativeSubRef = useRef<EventSubscription | null>(null);
   const isNativeRecordingRef = useRef<boolean>(false);
@@ -589,7 +617,33 @@ export function useAudioInput({
     AsyncStorage.setItem(STORAGE_KEY_AUDIO_CAL, JSON.stringify(next)).catch(() => {});
   }, []);
 
-  // Load saved device mic gain / echo guard / A4 calibration on mount
+  const syncSynthTimbre = useCallback((useLearned: boolean) => {
+    if (useLearned) {
+      webPianoSynth.setTimbreProfile(instrumentLearnerRef.current.toSynthParams());
+    } else {
+      webPianoSynth.setTimbreProfile({
+        ...DEFAULT_CLASSIC_PIANO_SYNTH,
+        a4Hz: calibratedA4Ref.current,
+      });
+    }
+  }, []);
+
+  const syncDetectorTemplates = useCallback((det: AcousticPolyphonicEngine | null) => {
+    if (!det) return;
+    const p = instrumentLearnerRef.current.getProfile();
+    if (p.sampleCount >= 4) {
+      const blend = Math.min(0.28, (p.sampleCount - 3) * 0.045);
+      det.setLearnedTemplates(
+        p.bassSamples >= 2 ? p.bassHarmonics : null,
+        p.trebleSamples >= 2 ? p.trebleHarmonics : null,
+        blend,
+      );
+    } else {
+      det.setLearnedTemplates(null, null, 0);
+    }
+  }, []);
+
+  // Load saved device mic gain / echo guard / A4 / auto-gain / learned instrument profile on mount
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY_AUDIO_CAL)
       .then((raw) => {
@@ -598,29 +652,57 @@ export function useAudioInput({
         const g = clampGain(parsed.inputGain ?? DEFAULT_GAIN_BY_PLATFORM);
         const eg: EchoGuardLevel = parsed.echoGuard === 'strong' ? 'strong' : 'standard';
         const a4 = clampA4(parsed.a4Hz ?? 440);
+        const autoG = parsed.autoGainEnabled !== false;
+        const matchInst = parsed.matchInstrumentPlayback !== false;
         inputGainRef.current = g;
         echoGuardRef.current = eg;
         calibratedA4Ref.current = a4;
+        autoGainEnabledRef.current = autoG;
+        matchInstrumentPlaybackRef.current = matchInst;
         telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
         setInputGainState(g);
         setEchoGuardState(eg);
+        setAutoGainEnabledState(autoG);
+        setMatchInstrumentPlaybackState(matchInst);
         emitTelemetry(true);
       })
       .catch(() => {});
-  }, [emitTelemetry]);
 
-  const createDetector = useCallback((sr: number, useCalibratedEchoGuard = true) => {
-    const det = new AcousticPolyphonicEngine({
-      sampleRate: sr,
-      hopSize: useCalibratedEchoGuard ? LIVE_HOP_SIZE : 512,
-      echoGuard: useCalibratedEchoGuard ? echoGuardRef.current : 'standard',
-      a4Hz: useCalibratedEchoGuard ? calibratedA4Ref.current : 440,
-    });
-    if (expectedMidisRef.current.length > 0) {
-      det.setExpectedMidis(expectedMidisRef.current);
-    }
-    return det;
-  }, []);
+    AsyncStorage.getItem(STORAGE_KEY_INSTRUMENT_PROFILE)
+      .then((raw) => {
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as Partial<LearnedInstrumentProfile>;
+        if (!parsed || typeof parsed.sampleCount !== 'number') return;
+        instrumentLearnerRef.current = new InstrumentProfileLearner(parsed);
+        const loaded = instrumentLearnerRef.current.getProfile();
+        lastProfileLabelRef.current = loaded.label;
+        setInstrumentProfileState(loaded);
+        telemetryRef.current = { ...telemetryRef.current, instrumentProfile: loaded };
+        syncSynthTimbre(matchInstrumentPlaybackRef.current);
+        syncDetectorTemplates(detectorRef.current);
+        emitTelemetry(true);
+      })
+      .catch(() => {});
+  }, [emitTelemetry, syncDetectorTemplates, syncSynthTimbre]);
+
+  const createDetector = useCallback(
+    (sr: number, useCalibratedEchoGuard = true) => {
+      const det = new AcousticPolyphonicEngine({
+        sampleRate: sr,
+        hopSize: useCalibratedEchoGuard ? LIVE_HOP_SIZE : 512,
+        echoGuard: useCalibratedEchoGuard ? echoGuardRef.current : 'standard',
+        a4Hz: useCalibratedEchoGuard ? calibratedA4Ref.current : 440,
+      });
+      if (expectedMidisRef.current.length > 0) {
+        det.setExpectedMidis(expectedMidisRef.current);
+      }
+      if (useCalibratedEchoGuard) {
+        syncDetectorTemplates(det);
+      }
+      return det;
+    },
+    [syncDetectorTemplates],
+  );
 
   const setExpectedMidis = useCallback((midis: Iterable<number>) => {
     const list = Array.from(midis);
@@ -633,14 +715,63 @@ export function useAudioInput({
       const next = clampGain(gain);
       inputGainRef.current = next;
       setInputGainState(next);
+      // Respect manual user gain adjustments for 25s before background auto-gain resumes
+      autoGainRef.current.pauseForManualOverride(Date.now(), 25000);
       persistCalibration({
         inputGain: next,
         echoGuard: echoGuardRef.current,
         a4Hz: calibratedA4Ref.current,
+        autoGainEnabled: autoGainEnabledRef.current,
+        matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
       });
     },
     [persistCalibration],
   );
+
+  const setAutoGainEnabled = useCallback(
+    (enabled: boolean) => {
+      autoGainEnabledRef.current = enabled;
+      setAutoGainEnabledState(enabled);
+      if (enabled) {
+        autoGainRef.current.reset();
+      }
+      persistCalibration({
+        inputGain: inputGainRef.current,
+        echoGuard: echoGuardRef.current,
+        a4Hz: calibratedA4Ref.current,
+        autoGainEnabled: enabled,
+        matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
+      });
+    },
+    [persistCalibration],
+  );
+
+  const setMatchInstrumentPlayback = useCallback(
+    (enabled: boolean) => {
+      matchInstrumentPlaybackRef.current = enabled;
+      setMatchInstrumentPlaybackState(enabled);
+      syncSynthTimbre(enabled);
+      persistCalibration({
+        inputGain: inputGainRef.current,
+        echoGuard: echoGuardRef.current,
+        a4Hz: calibratedA4Ref.current,
+        autoGainEnabled: autoGainEnabledRef.current,
+        matchInstrumentPlayback: enabled,
+      });
+    },
+    [persistCalibration, syncSynthTimbre],
+  );
+
+  const resetInstrumentProfile = useCallback(() => {
+    const fresh = instrumentLearnerRef.current.reset(calibratedA4Ref.current);
+    lastProfileLabelRef.current = fresh.label;
+    setInstrumentProfileState(fresh);
+    telemetryRef.current = { ...telemetryRef.current, instrumentProfile: fresh };
+    syncSynthTimbre(matchInstrumentPlaybackRef.current);
+    syncDetectorTemplates(detectorRef.current);
+    AsyncStorage.removeItem(STORAGE_KEY_INSTRUMENT_PROFILE).catch(() => {});
+    emitTelemetry(true);
+  }, [emitTelemetry, syncDetectorTemplates, syncSynthTimbre]);
 
   const setEchoGuard = useCallback(
     (level: EchoGuardLevel) => {
@@ -653,6 +784,8 @@ export function useAudioInput({
         inputGain: inputGainRef.current,
         echoGuard: level,
         a4Hz: calibratedA4Ref.current,
+        autoGainEnabled: autoGainEnabledRef.current,
+        matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
       });
     },
     [createDetector, persistCalibration],
@@ -664,11 +797,23 @@ export function useAudioInput({
         settings.inputGain !== undefined ? clampGain(settings.inputGain) : inputGainRef.current;
       const eg = settings.echoGuard ?? echoGuardRef.current;
       const a4 = settings.a4Hz !== undefined ? clampA4(settings.a4Hz) : calibratedA4Ref.current;
+      const autoG =
+        settings.autoGainEnabled !== undefined
+          ? settings.autoGainEnabled
+          : autoGainEnabledRef.current;
+      const matchInst =
+        settings.matchInstrumentPlayback !== undefined
+          ? settings.matchInstrumentPlayback
+          : matchInstrumentPlaybackRef.current;
       inputGainRef.current = g;
       echoGuardRef.current = eg;
       calibratedA4Ref.current = a4;
+      autoGainEnabledRef.current = autoG;
+      matchInstrumentPlaybackRef.current = matchInst;
       setInputGainState(g);
       setEchoGuardState(eg);
+      setAutoGainEnabledState(autoG);
+      setMatchInstrumentPlaybackState(matchInst);
       telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
       emitTelemetry(true);
       if (detectorRef.current) {
@@ -681,20 +826,32 @@ export function useAudioInput({
         if (expectedMidisRef.current.length > 0) {
           det.setExpectedMidis(expectedMidisRef.current);
         }
+        syncDetectorTemplates(det);
         detectorRef.current = det;
       }
-      persistCalibration({ inputGain: g, echoGuard: eg, a4Hz: a4 });
+      syncSynthTimbre(matchInst);
+      persistCalibration({
+        inputGain: g,
+        echoGuard: eg,
+        a4Hz: a4,
+        autoGainEnabled: autoG,
+        matchInstrumentPlayback: matchInst,
+      });
     },
-    [emitTelemetry, persistCalibration],
+    [emitTelemetry, persistCalibration, syncDetectorTemplates, syncSynthTimbre],
   );
 
   const resetCalibration = useCallback(() => {
+    autoGainRef.current.reset();
+    resetInstrumentProfile();
     applyCalibration({
       inputGain: DEFAULT_GAIN_BY_PLATFORM,
       echoGuard: 'standard',
       a4Hz: 440,
+      autoGainEnabled: true,
+      matchInstrumentPlayback: true,
     });
-  }, [applyCalibration]);
+  }, [applyCalibration, resetInstrumentProfile]);
 
   const syncCombinedActive = useCallback(() => {
     const pref = inputPrefRef.current;
@@ -793,14 +950,30 @@ export function useAudioInput({
       const routeMicToScore = !applyMicGain || inputPrefRef.current === 'mic';
 
       let hadEvent = false;
+      let hadNoteOn = false;
+      let profileChanged = false;
       for (let fi = 0; fi < frames.length; fi++) {
         const frame = frames[fi];
+        const activeCount = frame.activeNotes.length;
         for (let ei = 0; ei < frame.events.length; ei++) {
           const ev = frame.events[ei];
           hadEvent = true;
           if (ev.type === 'noteOn') {
+            hadNoteOn = true;
             dspMidisRef.current.add(ev.midi);
             confidenceByMidiRef.current[ev.midi] = ev.confidence;
+            if (applyMicGain && ev.voice) {
+              if (
+                instrumentLearnerRef.current.observeSoloNoteOn(
+                  ev.voice,
+                  ev.centsOffset,
+                  ev.timeMs,
+                  activeCount,
+                )
+              ) {
+                profileChanged = true;
+              }
+            }
             if (isDualShadow) {
               recordShadowMicOn(ev.midi, nowWall);
             }
@@ -810,15 +983,82 @@ export function useAudioInput({
           } else {
             dspMidisRef.current.delete(ev.midi);
             delete confidenceByMidiRef.current[ev.midi];
+            if (applyMicGain) {
+              if (instrumentLearnerRef.current.observeSoloNoteOff(ev.midi, ev.durationMs)) {
+                profileChanged = true;
+              }
+            }
             if (routeMicToScore) {
               onNoteOffRef.current(ev);
             }
+          }
+        }
+        // Sample clean solo sustain frames (~100ms settled timbre + ~270ms brightness decay)
+        if (applyMicGain && frame.voices.length === 1 && activeCount === 1) {
+          if (
+            instrumentLearnerRef.current.observeSoloSustain(frame.voices[0], frame.timeMs, activeCount)
+          ) {
+            profileChanged = true;
           }
         }
         onFrameRef.current?.(frame);
       }
 
       const latest = frames[frames.length - 1];
+
+      // Background Auto-Gain: continuously balances loud/quiet rooms & instruments during normal play
+      if (applyMicGain && autoGainEnabledRef.current) {
+        const decision = autoGainRef.current.observeChunk({
+          rawPeak: peak,
+          currentGain: inputGainRef.current,
+          hasActiveNotes: latest.activeNotes.length > 0,
+          hadNoteOn,
+          tonalityScore: latest.tonalityScore,
+          nowWallMs: nowWall,
+        });
+        if (decision.nextGain !== null && decision.nextGain !== inputGainRef.current) {
+          inputGainRef.current = decision.nextGain;
+          setInputGainState(decision.nextGain);
+          if (nowWall - lastAutoPersistWallRef.current >= 5000) {
+            lastAutoPersistWallRef.current = nowWall;
+            persistCalibration({
+              inputGain: decision.nextGain,
+              echoGuard: echoGuardRef.current,
+              a4Hz: calibratedA4Ref.current,
+              autoGainEnabled: autoGainEnabledRef.current,
+              matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
+            });
+          }
+        }
+      }
+
+      let nextProfile = curTel.instrumentProfile;
+      if (profileChanged) {
+        nextProfile = instrumentLearnerRef.current.getProfile();
+        // Feed learned overtone fingerprint gently back into KL-NMF & live re-synthesis playback!
+        syncDetectorTemplates(detectorRef.current);
+        if (matchInstrumentPlaybackRef.current) {
+          syncSynthTimbre(true);
+        }
+        const n = nextProfile.sampleCount;
+        const hitMilestone =
+          nextProfile.label !== lastProfileLabelRef.current ||
+          n <= 4 ||
+          n === 6 ||
+          n === 10 ||
+          n % 10 === 0;
+        if (hitMilestone) {
+          lastProfileLabelRef.current = nextProfile.label;
+          setInstrumentProfileState(nextProfile);
+        }
+        if (nowWall - lastProfilePersistWallRef.current >= 6000) {
+          lastProfilePersistWallRef.current = nowWall;
+          AsyncStorage.setItem(STORAGE_KEY_INSTRUMENT_PROFILE, JSON.stringify(nextProfile)).catch(
+            () => {},
+          );
+        }
+      }
+
       telemetryRef.current = {
         ...curTel,
         rmsDb: latest.rmsDb,
@@ -830,8 +1070,9 @@ export function useAudioInput({
         dspLoadPct: smoothedLoad,
         peakConfidence: latest.debug.peakConfidence,
         debugFrame: latest.debug,
+        instrumentProfile: nextProfile,
       };
-      emitTelemetry(hadEvent);
+      emitTelemetry(hadEvent || profileChanged);
 
       if (routeMicToScore) {
         const activeNotes = latest.activeNotes;
@@ -855,7 +1096,16 @@ export function useAudioInput({
         }
       }
     },
-    [createDetector, emitTelemetry, flushShadowWindow, recordShadowMicOn, syncCombinedActive],
+    [
+      createDetector,
+      emitTelemetry,
+      flushShadowWindow,
+      persistCalibration,
+      recordShadowMicOn,
+      syncCombinedActive,
+      syncDetectorTemplates,
+      syncSynthTimbre,
+    ],
   );
 
   const stopSim = useCallback(() => {
@@ -1523,6 +1773,9 @@ export function useAudioInput({
     micError,
     sampleRate,
     inputGain,
+    autoGainEnabled,
+    matchInstrumentPlayback,
+    instrumentProfile,
     echoGuard,
     activeMidis,
     activeConfidences,
@@ -1537,6 +1790,9 @@ export function useAudioInput({
     rescanMidi,
     resetShadowBenchmark,
     setInputGain,
+    setAutoGainEnabled,
+    setMatchInstrumentPlayback,
+    resetInstrumentProfile,
     setEchoGuard,
     setExpectedMidis,
     applyCalibration,

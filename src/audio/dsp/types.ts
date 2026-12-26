@@ -56,6 +56,7 @@ export interface CqtHarmonicConfig {
 }
 
 export interface CqtFrameSnapshot extends DspFrameSnapshot {
+  events: CqtVoiceNoteEvent[];
   voices: DetectedVoiceEvent[];
   debug: AcousticDebugFrame;
 }

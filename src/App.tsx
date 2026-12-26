@@ -1404,6 +1404,40 @@ export default function PianoBuddyApp() {
     setCoachBanner(`Loaded "${nextSong.title}" (${nextSong.keyName}). Tap Start or Listen!`);
   };
 
+  const startPracticeRun = (
+    targetSong: SheetSong,
+    anchorBeat: number,
+    targetMode: PracticeMode,
+  ) => {
+    if (audio.sourceMode === 'idle') {
+      audio.startMic().catch(() => {});
+    }
+    if (targetMode === 'flow') {
+      flowAnchorBeatRef.current = anchorBeat;
+      const bpmMeasure = beatsPerMeasure(targetSong);
+      if (leadInMeasures > 0) {
+        const leadStart = computeFlowStartBeat(anchorBeat, leadInMeasures, bpmMeasure);
+        currentBeatRef.current = leadStart;
+        setCurrentBeat(leadStart);
+        lastMetronomeBeatRef.current = Math.floor(leadStart);
+        webPianoSynth.playMetronomeClick(true);
+        setIsPlaying(true);
+        setCoachBanner(
+          `Count-in (${leadInMeasures} ${leadInMeasures === 1 ? 'bar' : 'bars'} at ${effectiveBpm} BPM) — get ready for Beat 1!`,
+        );
+        return;
+      }
+      setIsPlaying(true);
+      setCoachBanner(`Flow Mode at ${effectiveBpm} BPM — follow the moving golden bar!`);
+      return;
+    }
+
+    setIsPlaying(true);
+    const target = chordGroups[waitGroupIdxRef.current];
+    const names = target ? target.notes.map((n) => n.name).join(' + ') : '';
+    setCoachBanner(`Wait Mode active — play ${names} to advance the bar.`);
+  };
+
   const handleTogglePlay = async () => {
     if (mode === 'freeplay') {
       if (isReplayingBookRef.current) {
@@ -1438,33 +1472,7 @@ export default function PianoBuddyApp() {
       } else if (showReviewStamps) {
         setShowReviewStamps(false);
       }
-      if (audio.sourceMode === 'idle') {
-        audio.startMic().catch(() => {});
-      }
-      if (mode === 'flow') {
-        flowAnchorBeatRef.current = anchorBeat;
-        const bpmMeasure = beatsPerMeasure(song);
-        if (leadInMeasures > 0) {
-          const leadStart = computeFlowStartBeat(anchorBeat, leadInMeasures, bpmMeasure);
-          currentBeatRef.current = leadStart;
-          setCurrentBeat(leadStart);
-          lastMetronomeBeatRef.current = Math.floor(leadStart);
-          webPianoSynth.playMetronomeClick(true);
-          setIsPlaying(true);
-          setCoachBanner(
-            `Count-in (${leadInMeasures} ${leadInMeasures === 1 ? 'bar' : 'bars'} at ${effectiveBpm} BPM) — get ready for Beat 1!`,
-          );
-          return;
-        }
-      }
-      setIsPlaying(true);
-      if (mode === 'wait') {
-        const target = chordGroups[waitGroupIdxRef.current];
-        const names = target ? target.notes.map((n) => n.name).join(' + ') : '';
-        setCoachBanner(`Wait Mode active — play ${names} to advance the bar.`);
-      } else {
-        setCoachBanner(`Flow Mode at ${effectiveBpm} BPM — follow the moving golden bar!`);
-      }
+      startPracticeRun(song, anchorBeat, mode);
     }
   };
 
@@ -2341,6 +2349,39 @@ export default function PianoBuddyApp() {
                   </Text>
                 </Pressable>
               )}
+
+              {audio.instrumentProfile.sampleCount >= 3 && (
+                <Pressable
+                  onPress={() => {
+                    const next = !audio.matchInstrumentPlayback;
+                    audio.setMatchInstrumentPlayback(next);
+                    setCoachBanner(
+                      next
+                        ? `🎙 Playback matched to your ${audio.instrumentProfile.label}!`
+                        : '🎹 Playback switched to Classic Piano voice.',
+                    );
+                  }}
+                  style={[
+                    styles.toggleChip,
+                    isPhoneCompact && styles.toggleChipCompact,
+                    audio.matchInstrumentPlayback && styles.bookSaveChip,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.toggleText,
+                      isPhoneCompact && styles.toggleTextCompact,
+                      audio.matchInstrumentPlayback && styles.bookSaveChipText,
+                    ]}
+                  >
+                    {audio.matchInstrumentPlayback
+                      ? isPhoneCompact
+                        ? '🎙 My Sound'
+                        : `🎙 ${audio.instrumentProfile.label}`
+                      : '🎹 Classic'}
+                  </Text>
+                </Pressable>
+              )}
             </>
           )}
 
@@ -2578,10 +2619,15 @@ export default function PianoBuddyApp() {
         getTelemetry={audio.getTelemetry}
         subscribeTelemetry={audio.subscribeTelemetry}
         inputGain={audio.inputGain}
+        autoGainEnabled={audio.autoGainEnabled}
+        matchInstrumentPlayback={audio.matchInstrumentPlayback}
         echoGuard={audio.echoGuard}
         activeMidis={audio.activeMidis}
         onStartMic={audio.startMic}
         onSetInputGain={audio.setInputGain}
+        onSetAutoGainEnabled={audio.setAutoGainEnabled}
+        onSetMatchInstrumentPlayback={audio.setMatchInstrumentPlayback}
+        onResetInstrumentProfile={audio.resetInstrumentProfile}
         onSetEchoGuard={audio.setEchoGuard}
         onApplyCalibration={audio.applyCalibration}
         onResetCalibration={audio.resetCalibration}
@@ -2608,14 +2654,17 @@ export default function PianoBuddyApp() {
         onClose={() => setSessionSummary(null)}
         onReplay={() => {
           setSessionSummary(null);
-          resetPracticeState(song, 0);
-          setIsPlaying(true);
+          const replayStartBeat = loopMeasureRange
+            ? loopMeasureRange[0] * beatsPerMeasure(song)
+            : 0;
+          resetPracticeState(song, replayStartBeat);
+          startPracticeRun(song, replayStartBeat, mode);
         }}
         onSwitchWaitMode={() => {
           setSessionSummary(null);
           setMode('wait');
           resetPracticeState(song, 0);
-          setIsPlaying(true);
+          startPracticeRun(song, 0, 'wait');
         }}
         onReviewOnSheet={handleReviewOnSheet}
       />

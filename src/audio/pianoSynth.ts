@@ -1,21 +1,56 @@
 import { Platform } from 'react-native';
 import { midiToFreq } from '../dsp/musicTheory';
+import { DEFAULT_CLASSIC_PIANO_SYNTH, SynthTimbreParams } from './dsp/instrumentProfile';
 import {
   playNativeMetronomeClick,
   playNativePianoNote,
+  setNativePianoTimbre,
   stopAllNativePianoNotes,
   stopNativePianoNote,
 } from '../../modules/piano-synth';
 
 /**
- * Universal polyphonic piano synthesizer for touch-keyboard feedback,
+ * Universal polyphonic adaptive instrument synthesizer for touch-keyboard feedback,
  * metronome ticks, and Free Play Music Book replay:
- * - Native iOS/iPadOS & Android: low-latency 16-voice additive synth (`modules/piano-synth`)
- * - Web: Web Audio API additive synthesizer
+ * - Native iOS/iPadOS & Android: low-latency 16-voice 6-harmonic additive synth (`modules/piano-synth`)
+ * - Web: Web Audio API 6-harmonic additive synthesizer
+ *
+ * Automatically re-synthesizes playback using the player's learned live instrument timbre
+ * (harmonics h1..h6, attack time, decay scale, brightness decay, and concert A4 tuning)!
  */
 class WebPianoSynth {
   private ctx: AudioContext | null = null;
   private activeVoices = new Map<number, { gain: GainNode; oscs: OscillatorNode[] }>();
+  private timbre: SynthTimbreParams = {
+    ...DEFAULT_CLASSIC_PIANO_SYNTH,
+    harmonics: [...DEFAULT_CLASSIC_PIANO_SYNTH.harmonics],
+  };
+
+  public setTimbreProfile(params: SynthTimbreParams): void {
+    this.timbre = {
+      harmonics: [...params.harmonics],
+      attackSec: params.attackSec,
+      decayScale: params.decayScale,
+      brightnessDecay: params.brightnessDecay,
+      a4Hz: params.a4Hz,
+    };
+    if (Platform.OS !== 'web') {
+      setNativePianoTimbre(
+        params.harmonics,
+        params.attackSec,
+        params.decayScale,
+        params.brightnessDecay,
+        params.a4Hz,
+      );
+    }
+  }
+
+  public getTimbreProfile(): SynthTimbreParams {
+    return {
+      ...this.timbre,
+      harmonics: [...this.timbre.harmonics],
+    };
+  }
 
   private ensureContext(): AudioContext | null {
     if (Platform.OS !== 'web' || typeof window === 'undefined') return null;
@@ -41,31 +76,42 @@ class WebPianoSynth {
 
     this.stopNote(midi);
     const now = ctx.currentTime;
-    const f0 = midiToFreq(midi);
+    const t = this.timbre;
+    const f0 = midiToFreq(midi, t.a4Hz);
+    const effDur = Math.max(0.2, Math.min(5.0, durationSec * t.decayScale));
+    const attack = Math.max(0.004, Math.min(0.08, t.attackSec));
+
+    const h = t.harmonics;
+    const hSum = Math.max(1.0, h[0] + h[1] * 0.85 + h[2] * 0.72 + h[3] * 0.6 + h[4] * 0.5 + h[5] * 0.4);
+    const norm = Math.min(0.95, 1.08 / hSum);
+
     const master = ctx.createGain();
     master.gain.setValueAtTime(0.0001, now);
-    master.gain.linearRampToValueAtTime(Math.min(0.24, velocity * 0.22), now + 0.008);
-    master.gain.exponentialRampToValueAtTime(0.0008, now + Math.max(0.2, durationSec));
+    master.gain.linearRampToValueAtTime(Math.min(0.26, velocity * 0.24 * norm), now + attack);
+    master.gain.exponentialRampToValueAtTime(0.0008, now + effDur);
     master.connect(ctx.destination);
 
     const oscs: OscillatorNode[] = [];
-    const partials: Array<[number, number, OscillatorType]> = [
-      [1, 1.0, 'triangle'],
-      [2, 0.42, 'sine'],
-      [3, 0.18, 'sine'],
-    ];
+    const partialDecayMult = [1.0, 0.75, 0.58, 0.44, 0.34, 0.27];
 
-    for (const [mult, amp, type] of partials) {
-      if (f0 * mult >= ctx.sampleRate * 0.45) continue;
+    for (let k = 0; k < 6; k++) {
+      const amp = h[k];
+      if (amp <= 0.005) continue;
+      const freq = f0 * (k + 1);
+      if (freq >= ctx.sampleRate * 0.45) continue;
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(f0 * mult, now);
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
       g.gain.setValueAtTime(amp, now);
+      if (k > 0) {
+        const partialDur = Math.max(0.08, (effDur * partialDecayMult[k]) / Math.max(0.35, t.brightnessDecay));
+        g.gain.exponentialRampToValueAtTime(Math.max(0.0005, amp * 0.04), now + partialDur);
+      }
       osc.connect(g);
       g.connect(master);
       osc.start(now);
-      osc.stop(now + Math.max(0.25, durationSec + 0.15));
+      osc.stop(now + Math.max(0.25, effDur + 0.15));
       oscs.push(osc);
     }
 

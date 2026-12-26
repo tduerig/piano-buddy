@@ -43,6 +43,8 @@ export interface SparseSolverResult {
  * Runtime cost: <= 16 candidates × 8 partials × 14 iters ≈ 1,800 FLOPs (< 0.06 ms/hop).
  */
 export class SparseHarmonicSolver {
+  private readonly bassTemplate = new Float32Array(BASS_TEMPLATE);
+  private readonly trebleTemplate = new Float32Array(TREBLE_TEMPLATE);
   private readonly activations = new Float32Array(MAX_SOLVER_CANDIDATES);
   private readonly uncollidedRatio = new Float32Array(MAX_SOLVER_CANDIDATES);
   private readonly yHat = new Float32Array(CQT_NUM_BINS);
@@ -56,6 +58,32 @@ export class SparseHarmonicSolver {
     uncollidedRatio: this.uncollidedRatio,
     maxActivation: 0,
   };
+
+  /**
+   * Gently adapts the NMF spectral dictionary toward a player's measured instrument overtones
+   * (capped at <= 32% blend so detection remains rock-solid even if they switch instruments).
+   */
+  public setLearnedTemplates(
+    bass: readonly number[] | null,
+    treble: readonly number[] | null,
+    blend = 0.28,
+  ): void {
+    const b = Math.max(0, Math.min(0.32, blend));
+    for (let n = 0; n < MAX_HARMONICS; n++) {
+      if (bass && bass.length > n && Number.isFinite(bass[n])) {
+        const clamped = n === 0 ? 1.0 : Math.max(0.02, Math.min(1.9, bass[n]));
+        this.bassTemplate[n] = BASS_TEMPLATE[n] * (1 - b) + clamped * b;
+      } else {
+        this.bassTemplate[n] = BASS_TEMPLATE[n];
+      }
+      if (treble && treble.length > n && Number.isFinite(treble[n])) {
+        const clamped = n === 0 ? 1.0 : Math.max(0.01, Math.min(1.3, treble[n]));
+        this.trebleTemplate[n] = TREBLE_TEMPLATE[n] * (1 - b) + clamped * b;
+      } else {
+        this.trebleTemplate[n] = TREBLE_TEMPLATE[n];
+      }
+    }
+  }
 
   public solve(
     whitenedSpectrum: Float32Array,
@@ -91,7 +119,7 @@ export class SparseHarmonicSolver {
 
     for (let k = 0; k < K; k++) {
       const c = candidates[k];
-      const tmpl = c.midi <= 59 ? BASS_TEMPLATE : TREBLE_TEMPLATE;
+      const tmpl = c.midi <= 59 ? this.bassTemplate : this.trebleTemplate;
       const b0 = Math.round(c.partialBins[0]);
       const tilt0 =
         tiltComp && b0 >= 0 && b0 < CQT_NUM_BINS ? Math.max(1e-6, tiltComp[b0]) : 1.0;

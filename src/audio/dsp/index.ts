@@ -10,6 +10,20 @@ export {
 export type { CqtAnalysisResult } from './logFreqCqt';
 export { MAX_SOLVER_CANDIDATES, SparseHarmonicSolver } from './sparseHarmonicSolver';
 export type { SolverCandidateInput, SparseSolverResult } from './sparseHarmonicSolver';
+export {
+  BackgroundAutoGainController,
+  DEFAULT_CLASSIC_PIANO_SYNTH,
+  InstrumentProfileLearner,
+  classifyInstrumentTimbre,
+  createDefaultInstrumentProfile,
+} from './instrumentProfile';
+export type {
+  BackgroundAutoGainDecision,
+  LearnedInstrumentProfile,
+  SynthTimbreParams,
+  TimbreHarmonics6,
+  TimbreHarmonics8,
+} from './instrumentProfile';
 export type {
   AcousticDebugCandidate,
   AcousticDebugFrame,
