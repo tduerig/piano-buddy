@@ -9,44 +9,82 @@ public final class PianoMidiModule: Module {
   private var connectedSources: [MIDIEndpointRef: String] = [:]
   private var isListening = false
 
+  private var lastClientStatus: OSStatus = noErr
+  private var lastPortStatus: OSStatus = noErr
+  private var lastNotifyEvent: String = "none"
+  private var notifyCount: Int = 0
+  private var messageCount: Int = 0
+
   public func definition() -> ModuleDefinition {
     Name("PianoMidi")
 
     Events("onMidiMessage", "onDevicesChanged")
 
     AsyncFunction("startListening") { () -> [String] in
-      return self.startCoreMidi()
+      return self.runOnMain { self.startCoreMidi() }
     }
 
     AsyncFunction("stopListening") { () -> Void in
-      self.stopCoreMidi()
+      self.runOnMain { self.stopCoreMidi() }
     }
 
     AsyncFunction("getConnectedDevices") { () -> [String] in
-      return self.currentDeviceNames()
+      return self.runOnMain { self.currentDeviceNames() }
+    }
+
+    AsyncFunction("rescanDevices") { () -> [String] in
+      return self.runOnMain {
+        if !self.isListening {
+          return self.startCoreMidi()
+        }
+        return self.refreshSources(emitChange: true)
+      }
+    }
+
+    AsyncFunction("getDiagnostics") { () -> [String: Any] in
+      return self.runOnMain { self.collectDiagnostics() }
     }
 
     OnDestroy {
-      self.stopCoreMidi()
+      self.runOnMain { self.stopCoreMidi() }
     }
+  }
+
+  private func runOnMain<T>(_ block: () -> T) -> T {
+    if Thread.isMainThread {
+      return block()
+    }
+    return DispatchQueue.main.sync(execute: block)
   }
 
   private func startCoreMidi() -> [String] {
     stateLock.lock()
     if isListening {
-      let names = Array(Set(connectedSources.values)).sorted()
       stateLock.unlock()
-      return names
+      return refreshSources(emitChange: true)
     }
     stateLock.unlock()
 
+    // CoreMIDI delivers MIDINotifyBlock callbacks on the creating thread's CFRunLoop.
+    // Creating on DispatchQueue.main guarantees hot-plug USB-C / USB-B / BLE notifications fire!
     var client: MIDIClientRef = 0
     let clientStatus = MIDIClientCreateWithBlock("PianoRemoraCoreMIDI" as CFString, &client) { [weak self] notificationPtr in
+      guard let self = self else { return }
       let msgId = notificationPtr.pointee.messageID
-      if msgId == .msgSetupChanged || msgId == .msgObjectAdded || msgId == .msgObjectRemoved {
-        self?.refreshSources(emitChange: true)
+      self.stateLock.lock()
+      self.notifyCount += 1
+      self.lastNotifyEvent = Self.notifyName(msgId)
+      self.stateLock.unlock()
+      if msgId == .msgSetupChanged ||
+         msgId == .msgObjectAdded ||
+         msgId == .msgObjectRemoved ||
+         msgId == .msgPropertyChanged {
+        self.refreshSources(emitChange: true)
       }
     }
+    stateLock.lock()
+    self.lastClientStatus = clientStatus
+    stateLock.unlock()
     guard clientStatus == noErr else {
       return []
     }
@@ -60,6 +98,9 @@ public final class PianoMidiModule: Module {
     ) { [weak self] eventListPtr, srcConnRefCon in
       self?.handleEventList(eventListPtr, srcConnRefCon: srcConnRefCon)
     }
+    stateLock.lock()
+    self.lastPortStatus = portStatus
+    stateLock.unlock()
     guard portStatus == noErr else {
       MIDIClientDispose(client)
       return []
@@ -142,11 +183,10 @@ public final class PianoMidiModule: Module {
   private func currentDeviceNames() -> [String] {
     stateLock.lock()
     let listening = self.isListening
-    let cached = Array(Set(self.connectedSources.values)).sorted()
     stateLock.unlock()
 
     if listening {
-      return cached
+      return refreshSources(emitChange: false)
     }
     let count = MIDIGetNumberOfSources()
     var names: Set<String> = []
@@ -159,12 +199,63 @@ public final class PianoMidiModule: Module {
     return Array(names).sorted()
   }
 
+  private func collectDiagnostics() -> [String: Any] {
+    let sourceCount = MIDIGetNumberOfSources()
+    var allEndpoints: [String] = []
+    for idx in 0..<sourceCount {
+      let ep = MIDIGetSource(idx)
+      guard ep != 0 else { continue }
+      let offline = Self.isEndpointOffline(ep)
+      let name = Self.endpointName(ep)
+      allEndpoints.append(offline ? "\(name) (offline)" : "\(name) (online)")
+    }
+    stateLock.lock()
+    let listening = self.isListening
+    let connected = Array(Set(self.connectedSources.values)).sorted()
+    let clientStatus = Int(self.lastClientStatus)
+    let portStatus = Int(self.lastPortStatus)
+    let notifies = self.notifyCount
+    let lastNotify = self.lastNotifyEvent
+    let msgs = self.messageCount
+    stateLock.unlock()
+
+    return [
+      "platform": "ios-coremidi",
+      "listening": listening,
+      "sourceCount": sourceCount,
+      "connectedDevices": connected,
+      "allEndpoints": allEndpoints,
+      "clientStatus": clientStatus,
+      "portStatus": portStatus,
+      "notifyCount": notifies,
+      "lastNotify": lastNotify,
+      "messageCount": msgs
+    ]
+  }
+
+  private static func notifyName(_ id: MIDINotificationMessageID) -> String {
+    switch id {
+    case .msgSetupChanged: return "setupChanged"
+    case .msgObjectAdded: return "objectAdded"
+    case .msgObjectRemoved: return "objectRemoved"
+    case .msgPropertyChanged: return "propertyChanged"
+    case .msgThruConnectionsChanged: return "thruChanged"
+    case .msgSerialPortOwnerChanged: return "serialChanged"
+    case .msgIOError: return "ioError"
+    @unknown default: return "id(\(id.rawValue))"
+    }
+  }
+
   private func emitChannelVoice(status: Int, data1: Int, data2: Int, deviceName: String) {
     let cmd = status & 0xF0
     // Emit Note-On (0x90), Note-Off (0x80), and CC 64 Sustain Pedal (0xB0, data1 == 64)
     let isNote = cmd == 0x90 || cmd == 0x80
     let isSustainCc = cmd == 0xB0 && data1 == 64
     guard isNote || isSustainCc else { return }
+
+    stateLock.lock()
+    self.messageCount += 1
+    stateLock.unlock()
 
     DispatchQueue.main.async { [weak self] in
       self?.sendEvent("onMidiMessage", [

@@ -12,10 +12,25 @@ export interface NativeMidiDevicesEvent {
   devices: string[];
 }
 
+export interface NativeMidiDiagnostics {
+  platform: string;
+  listening: boolean;
+  sourceCount: number;
+  connectedDevices: string[];
+  allEndpoints: string[];
+  clientStatus: number;
+  portStatus: number;
+  notifyCount: number;
+  lastNotify: string;
+  messageCount: number;
+}
+
 interface PianoMidiNativeModule {
   startListening: () => Promise<string[]>;
   stopListening: () => Promise<void>;
   getConnectedDevices: () => Promise<string[]>;
+  rescanDevices?: () => Promise<string[]>;
+  getDiagnostics?: () => Promise<NativeMidiDiagnostics>;
   addListener: <T>(eventName: string, listener: (event: T) => void) => EventSubscription;
 }
 
@@ -49,6 +64,27 @@ export async function getConnectedMidiDevices(): Promise<string[]> {
     return await nativeMod.getConnectedDevices();
   } catch {
     return [];
+  }
+}
+
+export async function rescanNativeMidiDevices(): Promise<string[]> {
+  if (!nativeMod) return [];
+  try {
+    if (typeof nativeMod.rescanDevices === 'function') {
+      return await nativeMod.rescanDevices();
+    }
+    return await nativeMod.getConnectedDevices();
+  } catch {
+    return [];
+  }
+}
+
+export async function getNativeMidiDiagnostics(): Promise<NativeMidiDiagnostics | null> {
+  if (!nativeMod || typeof nativeMod.getDiagnostics !== 'function') return null;
+  try {
+    return await nativeMod.getDiagnostics();
+  } catch {
+    return null;
   }
 }
 

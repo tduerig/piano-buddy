@@ -14,14 +14,15 @@ export interface AcousticDebugOverlayProps {
   midiDeviceName: string | null;
   getTelemetry: () => AudioTelemetry;
   subscribeTelemetry: (listener: TelemetryListener) => () => void;
+  onRescanMidi: () => void;
   onResetShadow: () => void;
   onClose: () => void;
 }
 
 /**
  * Expandable dev overlay showing live Log-Freq CQT f0 candidates, SNR (dB),
- * suppressed harmonics, DSP CPU load, and live Mic-vs-MIDI Shadow Benchmark F1
- * when running in Dual Calibrate mode.
+ * suppressed harmonics, DSP CPU load, live CoreMIDI/USB/BLE endpoint diagnostics,
+ * and live Mic-vs-MIDI Shadow Benchmark F1 when running in Dual Calibrate mode.
  */
 export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.memo(({
   visible,
@@ -30,6 +31,7 @@ export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.m
   midiDeviceName,
   getTelemetry,
   subscribeTelemetry,
+  onRescanMidi,
   onResetShadow,
   onClose,
 }) => {
@@ -39,7 +41,12 @@ export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.m
 
   const debug = tel.debugFrame;
   const sh = tel.shadowStats;
+  const midi = tel.midiDiag;
   const confPct = Math.round(tel.peakConfidence * 100);
+  const endpointSummary =
+    midi.allEndpoints.length > 0
+      ? midi.allEndpoints.join(', ')
+      : '0 endpoints (use square USB-B "USB TO HOST" port or BLE MIDI)';
 
   return (
     <View style={styles.card}>
@@ -56,6 +63,25 @@ export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.m
             <Text style={styles.closeText}>✕</Text>
           </Pressable>
         </View>
+      </View>
+
+      {/* Live USB / BLE MIDI Diagnostics Strip (CoreMIDI / Android MidiManager / Web MIDI) */}
+      <View style={styles.midiStrip}>
+        <View style={styles.midiLeft}>
+          <Text style={styles.midiTitle}>
+            🎹 MIDI ({midi.platform}): {midi.listening ? 'Listening' : midi.available ? 'Idle' : 'Unavailable'}
+          </Text>
+          <Text style={styles.midiMeta} numberOfLines={1}>
+            {endpointSummary}
+          </Text>
+          <Text style={styles.midiStat}>
+            Events: {midi.notifyCount} ({midi.lastNotify}) · Msgs: {midi.messageCount}
+            {midi.lastPacket ? ` · Last: ${midi.lastPacket}` : ''}
+          </Text>
+        </View>
+        <Pressable onPress={onRescanMidi} style={styles.rescanBtn} accessibilityLabel="Rescan MIDI devices">
+          <Text style={styles.rescanText}>Rescan MIDI</Text>
+        </Pressable>
       </View>
 
       {/* Live Mic-vs-MIDI Shadow Benchmark Strip (active during Dual Calibrate) */}
@@ -156,6 +182,48 @@ const styles = StyleSheet.create({
   closeText: {
     color: '#94A3B8',
     fontSize: 11,
+    fontWeight: '800',
+  },
+  midiStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: 'rgba(15, 36, 56, 0.92)',
+    borderColor: '#0284C7',
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    gap: 8,
+  },
+  midiLeft: {
+    flex: 1,
+    gap: 2,
+  },
+  midiTitle: {
+    color: '#7DD3FC',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  midiMeta: {
+    color: '#E2E8F0',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  midiStat: {
+    color: '#94A3B8',
+    fontSize: 9.5,
+    fontWeight: '600',
+  },
+  rescanBtn: {
+    backgroundColor: '#0369A1',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  rescanText: {
+    color: '#F0F9FF',
+    fontSize: 10,
     fontWeight: '800',
   },
   shadowStrip: {

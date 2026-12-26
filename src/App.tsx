@@ -2054,6 +2054,7 @@ export default function PianoBuddyApp() {
         midiDeviceName={audio.midiDeviceName}
         getTelemetry={audio.getTelemetry}
         subscribeTelemetry={audio.subscribeTelemetry}
+        onRescanMidi={audio.rescanMidi}
         onResetShadow={audio.resetShadowBenchmark}
         onClose={() => setShowDebugOverlay(false)}
       />

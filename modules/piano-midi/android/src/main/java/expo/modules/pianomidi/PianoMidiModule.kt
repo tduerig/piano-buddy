@@ -20,6 +20,7 @@ class PianoMidiModule : Module() {
   private var midiManager: MidiManager? = null
   private var deviceCallback: MidiManager.DeviceCallback? = null
   private var isListening = false
+  @Volatile private var messageCount = 0
 
   override fun definition() = ModuleDefinition {
     Name("PianoMidi")
@@ -38,14 +39,64 @@ class PianoMidiModule : Module() {
       deviceNames.values.distinct().sorted()
     }
 
+    AsyncFunction("rescanDevices") {
+      rescanAndroidMidi()
+    }
+
+    AsyncFunction("getDiagnostics") {
+      collectDiagnostics()
+    }
+
     OnDestroy {
       stopAndroidMidi()
     }
   }
 
+  private fun rescanAndroidMidi(): List<String> {
+    if (!isListening) {
+      return startAndroidMidi()
+    }
+    val manager = midiManager ?: return emptyList()
+    @Suppress("DEPRECATION")
+    val existing = manager.devices
+    for (info in existing) {
+      connectDevice(manager, info)
+    }
+    emitDevicesChanged()
+    return deviceNames.values.distinct().sorted()
+  }
+
+  private fun collectDiagnostics(): Map<String, Any> {
+    val manager = midiManager
+    val allEndpoints = mutableListOf<String>()
+    if (manager != null) {
+      @Suppress("DEPRECATION")
+      for (info in manager.devices) {
+        val props = info.properties
+        val name = props.getString(MidiDeviceInfo.PROPERTY_NAME)
+          ?: props.getString(MidiDeviceInfo.PROPERTY_PRODUCT)
+          ?: "USB MIDI #${info.id}"
+        allEndpoints.add("$name (out:${info.outputPortCount})")
+      }
+    }
+    val connected = deviceNames.values.distinct().sorted()
+    return mapOf(
+      "platform" to "android-midi",
+      "listening" to isListening,
+      "sourceCount" to allEndpoints.size,
+      "connectedDevices" to connected,
+      "allEndpoints" to allEndpoints,
+      "clientStatus" to 0,
+      "portStatus" to 0,
+      "notifyCount" to connected.size,
+      "lastNotify" to if (connected.isNotEmpty()) "connected" else "none",
+      "messageCount" to messageCount
+    )
+  }
+
   private fun startAndroidMidi(): List<String> {
     if (isListening) {
-      return deviceNames.values.distinct().sorted()
+      return rescanAndroidMidi()
     }
     val context = appContext.reactContext ?: return emptyList()
     val manager = context.getSystemService(Context.MIDI_SERVICE) as? MidiManager ?: return emptyList()
@@ -176,6 +227,7 @@ class PianoMidiModule : Module() {
           i += 2
           // Forward Note-On, Note-Off, and CC 64 Sustain Pedal
           if (cmd == 0x90 || cmd == 0x80 || data1 == 64) {
+            messageCount++
             sendEvent("onMidiMessage", mapOf(
               "status" to status,
               "data1" to data1,

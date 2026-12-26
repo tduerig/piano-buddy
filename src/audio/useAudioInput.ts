@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AudioStudioModule } from '@siteed/audio-studio';
 import { LegacyEventEmitter, type EventSubscription } from 'expo-modules-core';
@@ -20,9 +20,12 @@ import { SheetSong } from '../songs/types';
 import { webPianoSynth } from './pianoSynth';
 import {
   MidiSustainState,
+  NativeMidiDiagnostics,
   addNativeMidiDevicesListener,
   addNativeMidiMessageListener,
+  getNativeMidiDiagnostics,
   isNativePianoMidiAvailable,
+  rescanNativeMidiDevices,
   startNativeMidiListening,
   stopNativeMidiListening,
 } from '../../modules/piano-midi';
@@ -73,6 +76,32 @@ export const EMPTY_SHADOW_STATS: ShadowBenchmarkStats = {
   recentFalsePositives: [],
 };
 
+export interface MidiDiagnosticsSnapshot {
+  platform: string;
+  available: boolean;
+  listening: boolean;
+  connectedDevices: string[];
+  allEndpoints: string[];
+  notifyCount: number;
+  lastNotify: string;
+  messageCount: number;
+  lastPacket: string | null;
+  lastScanAt: number;
+}
+
+export const INITIAL_MIDI_DIAGNOSTICS: MidiDiagnosticsSnapshot = {
+  platform: Platform.OS === 'web' ? 'web-midi' : Platform.OS === 'ios' ? 'ios-coremidi' : 'android-midi',
+  available: Platform.OS === 'web' || isNativePianoMidiAvailable(),
+  listening: false,
+  connectedDevices: [],
+  allEndpoints: [],
+  notifyCount: 0,
+  lastNotify: 'none',
+  messageCount: 0,
+  lastPacket: null,
+  lastScanAt: 0,
+};
+
 /**
  * High-frequency live audio meter, confidence, debug & shadow benchmark telemetry.
  * Delivered via imperative pub/sub so 30fps VU meters & Debug Overlay NEVER re-render the Grand Staff!
@@ -88,6 +117,7 @@ export interface AudioTelemetry {
   peakConfidence: number; // 0..1
   debugFrame: AcousticDebugFrame | null;
   shadowStats: ShadowBenchmarkStats;
+  midiDiag: MidiDiagnosticsSnapshot;
 }
 
 export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
@@ -101,6 +131,7 @@ export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
   peakConfidence: 0,
   debugFrame: null,
   shadowStats: { ...EMPTY_SHADOW_STATS },
+  midiDiag: { ...INITIAL_MIDI_DIAGNOSTICS },
 };
 
 export type TelemetryListener = (telemetry: AudioTelemetry) => void;
@@ -129,6 +160,7 @@ export interface AudioInputState {
   startMic: () => Promise<void>;
   stopAll: () => Promise<void>;
   setInputPreference: (pref: InputPreference) => Promise<void>;
+  rescanMidi: () => Promise<void>;
   resetShadowBenchmark: () => void;
   setInputGain: (gain: number) => void;
   setEchoGuard: (level: EchoGuardLevel) => void;
@@ -1074,11 +1106,59 @@ export function useAudioInput({
     [resetShadowBenchmark, sampleRate, startMic, stopMicStreamOnly, syncCombinedActive],
   );
 
+  const applyNativeDiag = useCallback(
+    (diag: NativeMidiDiagnostics | null, fallbackDevices?: string[]) => {
+      const prev = telemetryRef.current.midiDiag;
+      const next: MidiDiagnosticsSnapshot = diag
+        ? {
+            platform: diag.platform,
+            available: true,
+            listening: diag.listening,
+            connectedDevices: diag.connectedDevices ?? [],
+            allEndpoints: diag.allEndpoints ?? [],
+            notifyCount: diag.notifyCount ?? 0,
+            lastNotify: diag.lastNotify ?? 'none',
+            messageCount: Math.max(prev.messageCount, diag.messageCount ?? 0),
+            lastPacket: prev.lastPacket,
+            lastScanAt: Date.now(),
+          }
+        : {
+            ...prev,
+            connectedDevices: fallbackDevices ?? prev.connectedDevices,
+            lastScanAt: Date.now(),
+          };
+      telemetryRef.current = { ...telemetryRef.current, midiDiag: next };
+      emitTelemetry(true);
+    },
+    [emitTelemetry],
+  );
+
   // Shared handler for incoming MIDI bytes (iOS CoreMIDI, Android MidiManager, Web MIDI)
   const handleRawMidiBytes = useCallback(
     (status: number, data1: number, data2: number, deviceName: string) => {
       const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const nowWall = Date.now();
+      const cmd = status & 0xF0;
+      const packetLabel =
+        cmd === 0x90 && data2 > 0
+          ? `NoteOn ${midiToName(data1)} v${data2}`
+          : cmd === 0x80 || (cmd === 0x90 && data2 === 0)
+            ? `NoteOff ${midiToName(data1)}`
+            : cmd === 0xB0 && data1 === 64
+              ? `CC64 Sustain ${data2 >= 64 ? 'DN' : 'UP'}`
+              : `0x${status.toString(16)} ${data1} ${data2}`;
+      const prevDiag = telemetryRef.current.midiDiag;
+      telemetryRef.current = {
+        ...telemetryRef.current,
+        midiDiag: {
+          ...prevDiag,
+          listening: true,
+          messageCount: prevDiag.messageCount + 1,
+          lastPacket: packetLabel,
+        },
+      };
+      emitTelemetry(false);
+
       const parsedEvents = midiSustainRef.current.processMessage(status, data1, data2);
       setSustainPedalDown(midiSustainRef.current.isSustainPedalDown());
 
@@ -1124,8 +1204,35 @@ export function useAudioInput({
         }
       }
     },
-    [recordShadowMidiOn, syncCombinedActive],
+    [emitTelemetry, recordShadowMidiOn, syncCombinedActive],
   );
+
+  const webMidiRescanRef = useRef<(() => void) | null>(null);
+
+  const rescanMidi = useCallback(async () => {
+    if (Platform.OS === 'web') {
+      webMidiRescanRef.current?.();
+      return;
+    }
+    if (!isNativePianoMidiAvailable()) {
+      telemetryRef.current = {
+        ...telemetryRef.current,
+        midiDiag: {
+          ...telemetryRef.current.midiDiag,
+          available: false,
+          listening: false,
+          lastScanAt: Date.now(),
+        },
+      };
+      emitTelemetry(true);
+      return;
+    }
+    const devices = await rescanNativeMidiDevices();
+    const first = devices.length > 0 ? devices[0] : null;
+    setMidiDeviceName(first);
+    const diag = await getNativeMidiDiagnostics();
+    applyNativeDiag(diag, devices);
+  }, [applyNativeDiag, emitTelemetry]);
 
   const startLiveSim = useCallback(
     (
@@ -1186,13 +1293,21 @@ export function useAudioInput({
           string,
           {
             name?: string;
+            state?: string;
             onmidimessage: ((msg: { data: Uint8Array }) => void) | null;
           }
         >;
         onstatechange: (() => void) | null;
       }>;
     };
-    if (!nav.requestMIDIAccess) return;
+    if (!nav.requestMIDIAccess) {
+      telemetryRef.current = {
+        ...telemetryRef.current,
+        midiDiag: { ...INITIAL_MIDI_DIAGNOSTICS, platform: 'web-midi', available: false },
+      };
+      emitTelemetry(true);
+      return;
+    }
 
     let cancelled = false;
     nav
@@ -1201,19 +1316,37 @@ export function useAudioInput({
         if (cancelled) return;
         const bindInputs = () => {
           let firstName: string | null = null;
+          const names: string[] = [];
           access.inputs.forEach((input) => {
-            if (!firstName) firstName = input.name ?? 'MIDI Piano';
+            const label = input.name ?? 'MIDI Piano';
+            names.push(`${label} (${input.state ?? 'connected'})`);
+            if (!firstName) firstName = label;
             input.onmidimessage = (msg) => {
               if (!msg.data || msg.data.length < 3) return;
               handleRawMidiBytes(
                 msg.data[0],
                 msg.data[1],
                 msg.data[2],
-                input.name ?? 'MIDI Piano',
+                label,
               );
             };
           });
           setMidiDeviceName(firstName);
+          telemetryRef.current = {
+            ...telemetryRef.current,
+            midiDiag: {
+              ...telemetryRef.current.midiDiag,
+              platform: 'web-midi',
+              available: true,
+              listening: true,
+              connectedDevices: firstName ? names.map((n) => n.split(' (')[0]) : [],
+              allEndpoints: names,
+              notifyCount: telemetryRef.current.midiDiag.notifyCount + 1,
+              lastNotify: 'statechange',
+              lastScanAt: Date.now(),
+            },
+          };
+          emitTelemetry(true);
           if (!firstName && (inputPrefRef.current === 'midi' || inputPrefRef.current === 'dual')) {
             midiSustainRef.current.reset();
             midiMidisRef.current.clear();
@@ -1223,6 +1356,7 @@ export function useAudioInput({
             syncCombinedActive();
           }
         };
+        webMidiRescanRef.current = bindInputs;
         bindInputs();
         access.onstatechange = bindInputs;
       })
@@ -1232,8 +1366,9 @@ export function useAudioInput({
 
     return () => {
       cancelled = true;
+      webMidiRescanRef.current = null;
     };
-  }, [handleRawMidiBytes, syncCombinedActive]);
+  }, [emitTelemetry, handleRawMidiBytes, syncCombinedActive]);
 
   // Automatic Native PianoMidi listener (iOS CoreMIDI USB-C/BLE + Android MidiManager)
   useEffect(() => {
@@ -1249,6 +1384,9 @@ export function useAudioInput({
       if (cancelled) return;
       const first = devices.length > 0 ? devices[0] : null;
       setMidiDeviceName(first);
+      getNativeMidiDiagnostics().then((diag) => {
+        if (!cancelled) applyNativeDiag(diag, devices);
+      });
       if (!first) {
         midiSustainRef.current.reset();
         midiMidisRef.current.clear();
@@ -1273,15 +1411,32 @@ export function useAudioInput({
       if (cancelled) return;
       const first = devices.length > 0 ? devices[0] : null;
       setMidiDeviceName(first);
+      getNativeMidiDiagnostics().then((diag) => {
+        if (!cancelled) applyNativeDiag(diag, devices);
+      });
+    });
+
+    // Rescan CoreMIDI/Android MIDI whenever returning to foreground (catches cables plugged in while locked)
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (cancelled || nextState !== 'active') return;
+      rescanNativeMidiDevices().then((devices) => {
+        if (cancelled) return;
+        const first = devices.length > 0 ? devices[0] : null;
+        setMidiDeviceName(first);
+        getNativeMidiDiagnostics().then((diag) => {
+          if (!cancelled) applyNativeDiag(diag, devices);
+        });
+      });
     });
 
     return () => {
       cancelled = true;
+      appStateSub.remove();
       msgSub?.remove();
       devSub?.remove();
       stopNativeMidiListening();
     };
-  }, [handleRawMidiBytes, syncCombinedActive]);
+  }, [applyNativeDiag, handleRawMidiBytes, syncCombinedActive]);
 
   useEffect(() => {
     return () => {
@@ -1351,6 +1506,7 @@ export function useAudioInput({
     startMic,
     stopAll,
     setInputPreference,
+    rescanMidi,
     resetShadowBenchmark,
     setInputGain,
     setEchoGuard,
