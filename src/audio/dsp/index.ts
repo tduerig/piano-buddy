@@ -25,6 +25,34 @@ export type {
   TimbreHarmonics6,
   TimbreHarmonics8,
 } from './instrumentProfile';
+export {
+  NeuralPolyphonicHead,
+} from './neuralPolyphonicHead';
+export type {
+  LinearInputAdapterSnapshot,
+  NativeNeuralRunner,
+  NeuralAdapterTelemetry,
+  NeuralInferenceOutput,
+  OnlineAdaptationResult,
+} from './neuralPolyphonicHead';
+export {
+  NEURAL_H1_DIM,
+  NEURAL_H2_DIM,
+  NEURAL_IN_DIM,
+  NEURAL_LAT_OFFSETS,
+  NEURAL_LAT_TAPS,
+  NEURAL_MIN_MIDI,
+  NEURAL_NUM_PITCHES,
+  NEURAL_OUT_DIM,
+  PRETRAINED_NEURAL_WEIGHTS,
+} from './neuralWeights';
+export type { TrainedNeuralWeights } from './neuralWeights';
+export { QaSessionRecorder, encodePcm16Wav } from './qaSessionRecorder';
+export type {
+  QaBundleMetadata,
+  QaClipExportOutcome,
+  QaLoggedEvent,
+} from './qaSessionRecorder';
 export type {
   AcousticDebugCandidate,
   AcousticDebugFrame,

@@ -46,6 +46,13 @@ export interface SettingsDrawerModalProps {
   instrumentSamples: number;
   instrumentLocked: boolean;
   onResetInstrumentProfile: () => void;
+  neuralAssistEnabled?: boolean;
+  onToggleNeuralAssist?: () => void;
+  cableAutoTuneEnabled?: boolean;
+  onToggleCableAutoTune?: () => void;
+  onResetNeuralAdapter?: () => void;
+  onSaveQaClip?: () => void;
+  lastQaExportStatus?: string | null;
 
   // Advanced Tools (hidden out of top bar!)
   showAcousticDebug: boolean;
@@ -89,6 +96,13 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
   instrumentSamples,
   instrumentLocked,
   onResetInstrumentProfile,
+  neuralAssistEnabled = true,
+  onToggleNeuralAssist,
+  cableAutoTuneEnabled = true,
+  onToggleCableAutoTune,
+  onResetNeuralAdapter,
+  onSaveQaClip,
+  lastQaExportStatus = null,
   showAcousticDebug,
   onToggleAcousticDebug,
   onOpenCalibrator,
@@ -362,6 +376,57 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
                   <Text style={styles.secondaryBtnText}>Re-Learn</Text>
                 </Pressable>
               </View>
+
+              {onToggleNeuralAssist && (
+                <>
+                  <View style={styles.divider} />
+                  <View style={styles.row}>
+                    <View style={styles.rowText}>
+                      <Text style={styles.rowLabel}>🧠 Neural Polyphonic Head</Text>
+                      <Text style={styles.rowHint}>
+                        Hardware-accelerated CQT + pitch-context net for dense chords & talker rejection
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={onToggleNeuralAssist}
+                      style={[styles.togglePill, neuralAssistEnabled && styles.togglePillOn]}
+                    >
+                      <Text style={[styles.toggleText, neuralAssistEnabled && styles.toggleTextOn]}>
+                        {neuralAssistEnabled ? 'ON' : 'OFF'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </>
+              )}
+
+              {onToggleCableAutoTune && (
+                <>
+                  <View style={styles.divider} />
+                  <View style={styles.row}>
+                    <View style={styles.rowText}>
+                      <Text style={styles.rowLabel}>🎚️ Cable Linear Input-Layer Tune</Text>
+                      <Text style={styles.rowHint}>
+                        Live room/piano EQ adaptation during 🔬 Dual mode (USB-MIDI + Mic)
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      {onResetNeuralAdapter && (
+                        <Pressable onPress={onResetNeuralAdapter} style={styles.secondaryBtn}>
+                          <Text style={styles.secondaryBtnText}>Reset</Text>
+                        </Pressable>
+                      )}
+                      <Pressable
+                        onPress={onToggleCableAutoTune}
+                        style={[styles.togglePill, cableAutoTuneEnabled && styles.togglePillOn]}
+                      >
+                        <Text style={[styles.toggleText, cableAutoTuneEnabled && styles.toggleTextOn]}>
+                          {cableAutoTuneEnabled ? 'ON' : 'OFF'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                </>
+              )}
             </View>
 
             {/* Section 4: Advanced Studio Tools (previously cluttering Top Bar) */}
@@ -400,8 +465,18 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
                   <Text style={styles.toolTitle}>
                     Debug Overlay {showAcousticDebug ? 'ON' : 'OFF'}
                   </Text>
-                  <Text style={styles.toolHint}>Live f0, SNR & speech gate</Text>
+                  <Text style={styles.toolHint}>Live f0, vDSP & Dual EQ</Text>
                 </Pressable>
+
+                {onSaveQaClip && (
+                  <Pressable onPress={onSaveQaClip} style={styles.toolBtn}>
+                    <Text style={styles.toolIcon}>🎙️</Text>
+                    <Text style={styles.toolTitle}>Save 12s QA Clip</Text>
+                    <Text style={styles.toolHint}>
+                      {lastQaExportStatus ?? 'Export WAV + MIDI log'}
+                    </Text>
+                  </Pressable>
+                )}
               </View>
             </View>
           </ScrollView>

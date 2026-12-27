@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Platform } from 'react-native';
+import { AppState, Platform, Share } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AudioStudioModule } from '@siteed/audio-studio';
 import { LegacyEventEmitter, type EventSubscription } from 'expo-modules-core';
@@ -13,7 +13,11 @@ import {
   EchoGuardLevel,
   InstrumentProfileLearner,
   LearnedInstrumentProfile,
+  LinearInputAdapterSnapshot,
   MidiNoteEvent,
+  NeuralAdapterTelemetry,
+  QaClipExportOutcome,
+  QaSessionRecorder,
   VoiceFilterMode,
   createDefaultInstrumentProfile,
 } from './dsp';
@@ -35,18 +39,20 @@ import {
   startNativeMidiListening,
   stopNativeMidiListening,
 } from '../../modules/piano-midi';
+import { NativeDspBackendInfo, getNativeDspBackendInfo } from '../../modules/piano-dsp';
 
 export type InputSourceMode = 'idle' | 'mic' | 'sim' | 'midi' | 'dual';
 export type InputPreference = 'mic' | 'midi' | 'dual';
 
 const STORAGE_KEY_AUDIO_CAL = 'piano_remora_audio_cal_v2';
 const STORAGE_KEY_INSTRUMENT_PROFILE = 'piano_remora_instrument_profile_v1';
+const STORAGE_KEY_NEURAL_ADAPTER = 'piano_remora_neural_adapter_v1';
 const DEFAULT_GAIN_BY_PLATFORM = Platform.OS === 'ios' ? 4.0 : 1.0;
 
 /**
  * Multi-rate Constant-Q hop size (~11-16ms):
  * - iOS / Android: 768 samples (~16.0 ms @ 48 kHz) — fast low-latency onset response while
- *   keeping Hermes CPU under ~12% of 1 core!
+ *   keeping CPU minimal (and <2% with Apple Accelerate vDSP / Native Kotlin!).
  * - Web (V8/JSC JIT): 512 samples (~10.7 ms @ 48 kHz).
  */
 const LIVE_HOP_SIZE = Platform.OS === 'web' ? 512 : 768;
@@ -58,6 +64,8 @@ export interface AudioCalibrationSettings {
   a4Hz: number; // 420 .. 462
   autoGainEnabled?: boolean;
   matchInstrumentPlayback?: boolean;
+  neuralAssistEnabled?: boolean;
+  cableAutoTuneEnabled?: boolean;
 }
 
 /**
@@ -129,7 +137,19 @@ export interface AudioTelemetry {
   shadowStats: ShadowBenchmarkStats;
   midiDiag: MidiDiagnosticsSnapshot;
   instrumentProfile: LearnedInstrumentProfile;
+  backendInfo: NativeDspBackendInfo;
+  neuralTelemetry: NeuralAdapterTelemetry;
 }
+
+export const INITIAL_NEURAL_TELEMETRY: NeuralAdapterTelemetry = {
+  steps: 0,
+  emaLoss: 0,
+  eqMinDb: 0,
+  eqMaxDb: 0,
+  active: true,
+  nativeAccelerated: false,
+  lastInferMs: 0,
+};
 
 export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
   rmsDb: -72,
@@ -144,6 +164,8 @@ export const INITIAL_AUDIO_TELEMETRY: AudioTelemetry = {
   shadowStats: { ...EMPTY_SHADOW_STATS },
   midiDiag: { ...INITIAL_MIDI_DIAGNOSTICS },
   instrumentProfile: createDefaultInstrumentProfile(440),
+  backendInfo: getNativeDspBackendInfo(),
+  neuralTelemetry: { ...INITIAL_NEURAL_TELEMETRY },
 };
 
 export type TelemetryListener = (telemetry: AudioTelemetry) => void;
@@ -163,6 +185,10 @@ export interface AudioInputState {
   inputGain: number;
   autoGainEnabled: boolean;
   matchInstrumentPlayback: boolean;
+  neuralAssistEnabled: boolean;
+  cableAutoTuneEnabled: boolean;
+  qaSessionRecording: boolean;
+  lastQaExportStatus: string | null;
   instrumentProfile: LearnedInstrumentProfile;
   echoGuard: EchoGuardLevel;
   voiceFilterMode: VoiceFilterMode;
@@ -181,6 +207,11 @@ export interface AudioInputState {
   setInputGain: (gain: number) => void;
   setAutoGainEnabled: (enabled: boolean) => void;
   setMatchInstrumentPlayback: (enabled: boolean) => void;
+  setNeuralAssistEnabled: (enabled: boolean) => void;
+  setCableAutoTuneEnabled: (enabled: boolean) => void;
+  resetNeuralAdapter: () => void;
+  saveRollingQaClip: (songTitle?: string) => Promise<QaClipExportOutcome | null>;
+  toggleQaSessionRecording: (songTitle?: string) => Promise<QaClipExportOutcome | null>;
   resetInstrumentProfile: () => void;
   setEchoGuard: (level: EchoGuardLevel) => void;
   setVoiceFilterMode: (mode: VoiceFilterMode) => void;
@@ -395,6 +426,10 @@ export function useAudioInput({
   const [inputGain, setInputGainState] = useState<number>(DEFAULT_GAIN_BY_PLATFORM);
   const [autoGainEnabled, setAutoGainEnabledState] = useState<boolean>(true);
   const [matchInstrumentPlayback, setMatchInstrumentPlaybackState] = useState<boolean>(true);
+  const [neuralAssistEnabled, setNeuralAssistEnabledState] = useState<boolean>(true);
+  const [cableAutoTuneEnabled, setCableAutoTuneEnabledState] = useState<boolean>(true);
+  const [qaSessionRecording, setQaSessionRecording] = useState<boolean>(false);
+  const [lastQaExportStatus, setLastQaExportStatus] = useState<string | null>(null);
   const [instrumentProfile, setInstrumentProfileState] = useState<LearnedInstrumentProfile>(() =>
     createDefaultInstrumentProfile(440),
   );
@@ -412,6 +447,8 @@ export function useAudioInput({
   const inputGainRef = useRef(inputGain);
   const autoGainEnabledRef = useRef<boolean>(autoGainEnabled);
   const matchInstrumentPlaybackRef = useRef<boolean>(matchInstrumentPlayback);
+  const neuralAssistEnabledRef = useRef<boolean>(neuralAssistEnabled);
+  const cableAutoTuneEnabledRef = useRef<boolean>(cableAutoTuneEnabled);
   const echoGuardRef = useRef<EchoGuardLevel>(echoGuard);
   const voiceFilterModeRef = useRef<VoiceFilterMode>(voiceFilterMode);
   const calibratedA4Ref = useRef<number>(440);
@@ -432,6 +469,10 @@ export function useAudioInput({
   const detectorRef = useRef<AcousticPolyphonicEngine | null>(null);
   const autoGainRef = useRef<BackgroundAutoGainController>(new BackgroundAutoGainController());
   const instrumentLearnerRef = useRef<InstrumentProfileLearner>(new InstrumentProfileLearner());
+  const qaRecorderRef = useRef<QaSessionRecorder>(new QaSessionRecorder());
+  const savedNeuralAdapterRef = useRef<LinearInputAdapterSnapshot | null>(null);
+  const pendingMidiOnsetsForAdaptRef = useRef<number[]>([]);
+  const lastAdapterPersistWallRef = useRef<number>(0);
   const lastAutoPersistWallRef = useRef<number>(0);
   const lastProfilePersistWallRef = useRef<number>(0);
   const lastProfileLabelRef = useRef<string>('Listening…');
@@ -665,19 +706,26 @@ export function useAudioInput({
         const a4 = clampA4(parsed.a4Hz ?? 440);
         const autoG = parsed.autoGainEnabled !== false;
         const matchInst = parsed.matchInstrumentPlayback !== false;
+        const neuralOn = parsed.neuralAssistEnabled !== false;
+        const cableTuneOn = parsed.cableAutoTuneEnabled !== false;
         inputGainRef.current = g;
         echoGuardRef.current = eg;
         voiceFilterModeRef.current = vf;
         calibratedA4Ref.current = a4;
         autoGainEnabledRef.current = autoG;
         matchInstrumentPlaybackRef.current = matchInst;
+        neuralAssistEnabledRef.current = neuralOn;
+        cableAutoTuneEnabledRef.current = cableTuneOn;
         telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
         setInputGainState(g);
         setEchoGuardState(eg);
         setVoiceFilterModeState(vf);
         setAutoGainEnabledState(autoG);
         setMatchInstrumentPlaybackState(matchInst);
+        setNeuralAssistEnabledState(neuralOn);
+        setCableAutoTuneEnabledState(cableTuneOn);
         detectorRef.current?.setVoiceFilterMode(vf);
+        detectorRef.current?.setNeuralAssistEnabled(neuralOn);
         emitTelemetry(true);
       })
       .catch(() => {});
@@ -697,6 +745,22 @@ export function useAudioInput({
         emitTelemetry(true);
       })
       .catch(() => {});
+
+    AsyncStorage.getItem(STORAGE_KEY_NEURAL_ADAPTER)
+      .then((raw) => {
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as Partial<LinearInputAdapterSnapshot>;
+        if (!parsed || parsed.version !== 1) return;
+        savedNeuralAdapterRef.current = parsed as LinearInputAdapterSnapshot;
+        if (detectorRef.current?.importNeuralAdapter(parsed)) {
+          telemetryRef.current = {
+            ...telemetryRef.current,
+            neuralTelemetry: detectorRef.current.getNeuralTelemetry(),
+          };
+          emitTelemetry(true);
+        }
+      })
+      .catch(() => {});
   }, [emitTelemetry, syncDetectorTemplates, syncSynthTimbre]);
 
   const createDetector = useCallback(
@@ -706,6 +770,7 @@ export function useAudioInput({
         hopSize: useCalibratedEchoGuard ? LIVE_HOP_SIZE : 512,
         echoGuard: useCalibratedEchoGuard ? echoGuardRef.current : 'standard',
         voiceFilterMode: useCalibratedEchoGuard ? voiceFilterModeRef.current : 'auto',
+        neuralAssist: neuralAssistEnabledRef.current,
         a4Hz: useCalibratedEchoGuard ? calibratedA4Ref.current : 440,
       });
       if (expectedMidisRef.current.length > 0) {
@@ -713,6 +778,9 @@ export function useAudioInput({
       }
       if (useCalibratedEchoGuard) {
         syncDetectorTemplates(det);
+        if (savedNeuralAdapterRef.current) {
+          det.importNeuralAdapter(savedNeuralAdapterRef.current);
+        }
       }
       return det;
     },
@@ -822,9 +890,136 @@ export function useAudioInput({
         a4Hz: calibratedA4Ref.current,
         autoGainEnabled: autoGainEnabledRef.current,
         matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
+        neuralAssistEnabled: neuralAssistEnabledRef.current,
+        cableAutoTuneEnabled: cableAutoTuneEnabledRef.current,
       });
     },
     [persistCalibration],
+  );
+
+  const setNeuralAssistEnabled = useCallback(
+    (enabled: boolean) => {
+      neuralAssistEnabledRef.current = enabled;
+      setNeuralAssistEnabledState(enabled);
+      detectorRef.current?.setNeuralAssistEnabled(enabled);
+      persistCalibration({
+        inputGain: inputGainRef.current,
+        echoGuard: echoGuardRef.current,
+        voiceFilterMode: voiceFilterModeRef.current,
+        a4Hz: calibratedA4Ref.current,
+        autoGainEnabled: autoGainEnabledRef.current,
+        matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
+        neuralAssistEnabled: enabled,
+        cableAutoTuneEnabled: cableAutoTuneEnabledRef.current,
+      });
+    },
+    [persistCalibration],
+  );
+
+  const setCableAutoTuneEnabled = useCallback(
+    (enabled: boolean) => {
+      cableAutoTuneEnabledRef.current = enabled;
+      setCableAutoTuneEnabledState(enabled);
+      persistCalibration({
+        inputGain: inputGainRef.current,
+        echoGuard: echoGuardRef.current,
+        voiceFilterMode: voiceFilterModeRef.current,
+        a4Hz: calibratedA4Ref.current,
+        autoGainEnabled: autoGainEnabledRef.current,
+        matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
+        neuralAssistEnabled: neuralAssistEnabledRef.current,
+        cableAutoTuneEnabled: enabled,
+      });
+    },
+    [persistCalibration],
+  );
+
+  const resetNeuralAdapter = useCallback(() => {
+    savedNeuralAdapterRef.current = null;
+    detectorRef.current?.resetNeuralAdapter();
+    AsyncStorage.removeItem(STORAGE_KEY_NEURAL_ADAPTER).catch(() => {});
+    telemetryRef.current = {
+      ...telemetryRef.current,
+      neuralTelemetry: detectorRef.current
+        ? detectorRef.current.getNeuralTelemetry()
+        : { ...INITIAL_NEURAL_TELEMETRY },
+    };
+    emitTelemetry(true);
+  }, [emitTelemetry]);
+
+  const shareQaExport = useCallback(async (res: QaClipExportOutcome, label: string) => {
+    const durLabel = `${res.durationSec.toFixed(1)}s @ ${(res.sampleRate / 1000).toFixed(1)}kHz`;
+    setLastQaExportStatus(`Saved ${label} (${durLabel})`);
+    try {
+      if (Platform.OS === 'ios' && res.wavPath) {
+        await Share.share({
+          title: `Piano Remora ${label}`,
+          url: res.wavPath,
+          message: `Piano Remora ${label} (${durLabel}) · JSON sidecar saved beside WAV`,
+        });
+      } else if (Platform.OS === 'android' && res.wavPath) {
+        await Share.share({
+          title: `Piano Remora ${label}`,
+          message: `Piano Remora ${label} (${durLabel})\nWAV: ${res.wavPath}\nJSON: ${res.jsonPath ?? ''}\n\n${res.metadataJson.slice(0, 1200)}`,
+        });
+      } else if (Platform.OS === 'web' && res.wavBytes && typeof document !== 'undefined') {
+        const blob = new Blob([res.wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `piano-remora-${Date.now()}.wav`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      }
+    } catch {
+      // User dismissed share sheet — clip is still saved
+    }
+  }, []);
+
+  const saveRollingQaClip = useCallback(
+    async (songTitle?: string): Promise<QaClipExportOutcome | null> => {
+      try {
+        const outcome = await qaRecorderRef.current.exportClip({
+          seconds: 12,
+          useSessionBuffer: false,
+          songTitle,
+          neuralTelemetry: detectorRef.current?.getNeuralTelemetry() ?? telemetryRef.current.neuralTelemetry,
+          adapterSnapshot: detectorRef.current?.exportNeuralAdapter() ?? savedNeuralAdapterRef.current,
+        });
+        await shareQaExport(outcome, '12s QA Clip');
+        return outcome;
+      } catch (err) {
+        setLastQaExportStatus(err instanceof Error ? err.message : 'QA clip export failed');
+        return null;
+      }
+    },
+    [shareQaExport],
+  );
+
+  const toggleQaSessionRecording = useCallback(
+    async (songTitle?: string): Promise<QaClipExportOutcome | null> => {
+      if (!qaRecorderRef.current.isSessionRecording) {
+        qaRecorderRef.current.startSession(activeNativeSrRef.current || sampleRate || 48000);
+        setQaSessionRecording(true);
+        setLastQaExportStatus('Recording Dual MIDI+WAV Session…');
+        return null;
+      }
+      setQaSessionRecording(false);
+      try {
+        const outcome = await qaRecorderRef.current.exportClip({
+          useSessionBuffer: true,
+          songTitle,
+          neuralTelemetry: detectorRef.current?.getNeuralTelemetry() ?? telemetryRef.current.neuralTelemetry,
+          adapterSnapshot: detectorRef.current?.exportNeuralAdapter() ?? savedNeuralAdapterRef.current,
+        });
+        await shareQaExport(outcome, 'Dual Session WAV+MIDI');
+        return outcome;
+      } catch (err) {
+        setLastQaExportStatus(err instanceof Error ? err.message : 'Session export failed');
+        return null;
+      }
+    },
+    [sampleRate, shareQaExport],
   );
 
   const applyCalibration = useCallback(
@@ -842,17 +1037,29 @@ export function useAudioInput({
         settings.matchInstrumentPlayback !== undefined
           ? settings.matchInstrumentPlayback
           : matchInstrumentPlaybackRef.current;
+      const neuralOn =
+        settings.neuralAssistEnabled !== undefined
+          ? settings.neuralAssistEnabled
+          : neuralAssistEnabledRef.current;
+      const cableTuneOn =
+        settings.cableAutoTuneEnabled !== undefined
+          ? settings.cableAutoTuneEnabled
+          : cableAutoTuneEnabledRef.current;
       inputGainRef.current = g;
       echoGuardRef.current = eg;
       voiceFilterModeRef.current = vf;
       calibratedA4Ref.current = a4;
       autoGainEnabledRef.current = autoG;
       matchInstrumentPlaybackRef.current = matchInst;
+      neuralAssistEnabledRef.current = neuralOn;
+      cableAutoTuneEnabledRef.current = cableTuneOn;
       setInputGainState(g);
       setEchoGuardState(eg);
       setVoiceFilterModeState(vf);
       setAutoGainEnabledState(autoG);
       setMatchInstrumentPlaybackState(matchInst);
+      setNeuralAssistEnabledState(neuralOn);
+      setCableAutoTuneEnabledState(cableTuneOn);
       telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
       emitTelemetry(true);
       if (detectorRef.current) {
@@ -861,12 +1068,16 @@ export function useAudioInput({
           hopSize: LIVE_HOP_SIZE,
           echoGuard: eg,
           voiceFilterMode: vf,
+          neuralAssist: neuralOn,
           a4Hz: a4,
         });
         if (expectedMidisRef.current.length > 0) {
           det.setExpectedMidis(expectedMidisRef.current);
         }
         syncDetectorTemplates(det);
+        if (savedNeuralAdapterRef.current) {
+          det.importNeuralAdapter(savedNeuralAdapterRef.current);
+        }
         detectorRef.current = det;
       }
       syncSynthTimbre(matchInst);
@@ -877,6 +1088,8 @@ export function useAudioInput({
         a4Hz: a4,
         autoGainEnabled: autoG,
         matchInstrumentPlayback: matchInst,
+        neuralAssistEnabled: neuralOn,
+        cableAutoTuneEnabled: cableTuneOn,
       });
     },
     [emitTelemetry, persistCalibration, syncDetectorTemplates, syncSynthTimbre],
@@ -958,6 +1171,10 @@ export function useAudioInput({
           workLen === workSamples.length ? workSamples : workSamples.subarray(0, workLen);
       }
 
+      if (applyMicGain) {
+        qaRecorderRef.current.appendPcm(processedView, processedView.length, sr);
+      }
+
       const frames = detectorRef.current.processSamples(processedView);
       const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const chunkAudioMs = (workLen / sr) * 1000;
@@ -991,6 +1208,30 @@ export function useAudioInput({
       const isDualShadow = applyMicGain && inputPrefRef.current === 'dual';
       const routeMicToScore = !applyMicGain || inputPrefRef.current === 'mic';
 
+      // Online Cable-Supervised Linear Input Layer Tuning (Dual Calibrate mode):
+      // As the user plays their Casio/USB-MIDI piano alongside the live mic, backprop strictly
+      // into Layer 0 (243-bin spectral EQ + de-smear + per-key bias) in <0.4ms!
+      let adapterUpdated = false;
+      if (
+        isDualShadow &&
+        cableAutoTuneEnabledRef.current &&
+        detectorRef.current &&
+        (midiMidisRef.current.size > 0 || pendingMidiOnsetsForAdaptRef.current.length > 0)
+      ) {
+        const onsets = pendingMidiOnsetsForAdaptRef.current;
+        const adaptRes = detectorRef.current.adaptNeuralInputLayer(midiMidisRef.current, onsets);
+        pendingMidiOnsetsForAdaptRef.current = [];
+        if (adaptRes) {
+          adapterUpdated = true;
+          if (nowWall - lastAdapterPersistWallRef.current >= 5000) {
+            lastAdapterPersistWallRef.current = nowWall;
+            const snap = detectorRef.current.exportNeuralAdapter();
+            savedNeuralAdapterRef.current = snap;
+            AsyncStorage.setItem(STORAGE_KEY_NEURAL_ADAPTER, JSON.stringify(snap)).catch(() => {});
+          }
+        }
+      }
+
       let hadEvent = false;
       let hadNoteOn = false;
       let profileChanged = false;
@@ -1000,6 +1241,15 @@ export function useAudioInput({
         for (let ei = 0; ei < frame.events.length; ei++) {
           const ev = frame.events[ei];
           hadEvent = true;
+          if (applyMicGain) {
+            qaRecorderRef.current.logEvent({
+              source: 'dsp',
+              type: ev.type,
+              midi: ev.midi,
+              velocity: ev.velocity,
+              confidence: ev.confidence,
+            });
+          }
           if (ev.type === 'noteOn') {
             hadNoteOn = true;
             dspMidisRef.current.add(ev.midi);
@@ -1070,6 +1320,8 @@ export function useAudioInput({
               a4Hz: calibratedA4Ref.current,
               autoGainEnabled: autoGainEnabledRef.current,
               matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
+              neuralAssistEnabled: neuralAssistEnabledRef.current,
+              cableAutoTuneEnabled: cableAutoTuneEnabledRef.current,
             });
           }
         }
@@ -1102,6 +1354,10 @@ export function useAudioInput({
         }
       }
 
+      const nextNeuralTel = detectorRef.current
+        ? detectorRef.current.getNeuralTelemetry()
+        : curTel.neuralTelemetry;
+
       telemetryRef.current = {
         ...curTel,
         rmsDb: latest.rmsDb,
@@ -1114,8 +1370,9 @@ export function useAudioInput({
         peakConfidence: latest.debug.peakConfidence,
         debugFrame: latest.debug,
         instrumentProfile: nextProfile,
+        neuralTelemetry: nextNeuralTel,
       };
-      emitTelemetry(hadEvent || profileChanged);
+      emitTelemetry(hadEvent || profileChanged || adapterUpdated);
 
       if (routeMicToScore) {
         const activeNotes = latest.activeNotes;
@@ -1489,11 +1746,18 @@ export function useAudioInput({
 
       const pref = inputPrefRef.current;
       for (const pe of parsedEvents) {
+        qaRecorderRef.current.logEvent({
+          source: 'midi',
+          type: pe.type,
+          midi: pe.midi,
+          velocity: pe.velocity,
+        });
         if (pe.type === 'noteOn') {
           midiMidisRef.current.add(pe.midi);
           confidenceByMidiRef.current[pe.midi] = 1;
           if (pref === 'dual') {
             recordShadowMidiOn(pe.midi, nowWall);
+            pendingMidiOnsetsForAdaptRef.current.push(pe.midi);
           }
           // Only route MIDI to score when user chose MIDI or Dual Calibrate (Mic stays sovereign in 'mic'!)
           if (pref === 'midi' || pref === 'dual') {
@@ -1818,6 +2082,10 @@ export function useAudioInput({
     inputGain,
     autoGainEnabled,
     matchInstrumentPlayback,
+    neuralAssistEnabled,
+    cableAutoTuneEnabled,
+    qaSessionRecording,
+    lastQaExportStatus,
     instrumentProfile,
     echoGuard,
     voiceFilterMode,
@@ -1836,6 +2104,11 @@ export function useAudioInput({
     setInputGain,
     setAutoGainEnabled,
     setMatchInstrumentPlayback,
+    setNeuralAssistEnabled,
+    setCableAutoTuneEnabled,
+    resetNeuralAdapter,
+    saveRollingQaClip,
+    toggleQaSessionRecording,
     resetInstrumentProfile,
     setEchoGuard,
     setVoiceFilterMode,

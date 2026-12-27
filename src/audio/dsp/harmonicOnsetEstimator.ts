@@ -31,6 +31,15 @@ import {
   VoiceFilterMode,
 } from './types';
 import { harmonicCosineSimilarity } from './instrumentProfile';
+import {
+  LinearInputAdapterSnapshot,
+  NeuralAdapterTelemetry,
+  NeuralInferenceOutput,
+  NeuralPolyphonicHead,
+  OnlineAdaptationResult,
+} from './neuralPolyphonicHead';
+import { NEURAL_MIN_MIDI, NEURAL_NUM_PITCHES } from './neuralWeights';
+import { getNativePianoDspModule } from '../../../modules/piano-dsp';
 
 const HARMONIC_WEIGHTS = [1.0, 0.78, 0.58, 0.42, 0.30, 0.22] as const;
 const WEIGHT_SUM_INV_POW = new Float32Array(7);
@@ -175,6 +184,9 @@ export class AcousticPolyphonicEngine {
 
   private readonly cqt: LogFreqCqtAnalyzer;
   private readonly sparseSolver: SparseHarmonicSolver;
+  private readonly neuralHead: NeuralPolyphonicHead;
+  public neuralAssistEnabled: boolean;
+  private lastCqt: CqtAnalysisResult | null = null;
   private readonly numNotes: number;
   private readonly a4Hz: number;
   private instrumentLock: InstrumentLockProfile | null = null;
@@ -236,10 +248,16 @@ export class AcousticPolyphonicEngine {
     this.a4Hz = config.a4Hz ?? 440;
     this.echoGuard = config.echoGuard ?? 'standard';
     this.voiceFilterMode = config.voiceFilterMode ?? 'auto';
+    this.neuralAssistEnabled = config.neuralAssist ?? true;
     this.instrumentTrackId = config.instrumentTrackId ?? 'piano-acoustic-0';
 
     this.cqt = new LogFreqCqtAnalyzer(this.sampleRate, this.a4Hz, this.hopSize);
     this.sparseSolver = new SparseHarmonicSolver();
+    this.neuralHead = new NeuralPolyphonicHead();
+    const nativeDsp = getNativePianoDspModule();
+    if (nativeDsp) {
+      this.neuralHead.setNativeRunner(nativeDsp);
+    }
     this.numNotes = this.maxMidi - this.minMidi + 1;
 
     const ringLen = this.cqt.requiredLowSamples; // 8192
@@ -433,6 +451,50 @@ export class AcousticPolyphonicEngine {
     this.voiceFilterMode = mode;
   }
 
+  public setNeuralAssistEnabled(enabled: boolean): void {
+    this.neuralAssistEnabled = enabled;
+  }
+
+  public getBackendInfo(): { accelerated: boolean; backendName: string } {
+    return {
+      accelerated: this.cqt.isNativeAccelerated,
+      backendName: this.cqt.backendName,
+    };
+  }
+
+  public getNeuralTelemetry(): NeuralAdapterTelemetry {
+    return this.neuralHead.getTelemetry();
+  }
+
+  public exportNeuralAdapter(): LinearInputAdapterSnapshot {
+    return this.neuralHead.exportAdapterState();
+  }
+
+  public importNeuralAdapter(snap: Partial<LinearInputAdapterSnapshot> | null | undefined): boolean {
+    return this.neuralHead.importAdapterState(snap);
+  }
+
+  public resetNeuralAdapter(): void {
+    this.neuralHead.resetLinearAdapter();
+  }
+
+  /**
+   * Online Cable-Supervised Linear Input Layer update on the latest analyzed CQT frame.
+   * Called automatically during Dual Calibrate mode whenever ground-truth USB-MIDI is active!
+   */
+  public adaptNeuralInputLayer(
+    activeMidis: Iterable<number>,
+    onsetMidis: Iterable<number> = [],
+    learningRate = 0.018,
+  ): OnlineAdaptationResult | null {
+    if (!this.lastCqt || !this.neuralHead.isTrained) return null;
+    if (this.lastCqt.rmsDb < -56) return null;
+    return this.neuralHead.adaptFromMidiGroundTruth(this.lastCqt, activeMidis, onsetMidis, {
+      learningRate,
+      updateTemporalState: false,
+    });
+  }
+
   public reset(): void {
     this.ringBuf.fill(0);
     this.linearBuf.fill(0);
@@ -441,6 +503,8 @@ export class AcousticPolyphonicEngine {
     this.totalSamples = 0;
     this.frameIndex = 0;
     this.cqt.reset();
+    this.neuralHead.resetTemporalState();
+    this.lastCqt = null;
     this.noteEnergies.fill(0);
     this.prevFastPreview.fill(0);
     this.rawNoteF0.fill(0);
@@ -1153,8 +1217,18 @@ export class AcousticPolyphonicEngine {
     }
 
     const cqt = this.cqt.analyzeBuffer(this.linearBuf);
+    this.lastCqt = cqt;
     const res = this.residual;
     res.set(cqt.whitened);
+
+    // If the user has calibrated Layer 0 (Linear Input Adapter) with a USB-MIDI cable,
+    // gently apply the learned room-notch EQ multiplier to the residual spectrum as well!
+    const adapterSteps = this.neuralHead.getTelemetry().steps;
+    if (adapterSteps > 0) {
+      for (let b = 0; b < CQT_NUM_BINS; b++) {
+        res[b] *= this.neuralHead.getBinEqGain(b);
+      }
+    }
 
     // Capture un-subtracted raw f0 energy & flux per MIDI for temporal ATTACK/DECAY & re-strike tracking
     const cqtRaw = cqt.raw;
@@ -1194,6 +1268,12 @@ export class AcousticPolyphonicEngine {
     // Guard against broadband chatter / unpitched noise frames
     const isSilentOrUnpitched =
       cqt.rmsDb < -64 || (cqt.tonalityScore < 0.14 && noiseFactor > 0.45 && cqt.globalFluxRatio < 1.35);
+
+    // Hybrid Compact Neural Polyphonic Head (Layer 0 Linear Adapter -> Shared MLP -> Lateral Conv1D -> Heads)
+    let neuralOut: NeuralInferenceOutput | null = null;
+    if (this.neuralAssistEnabled && this.neuralHead.isTrained && !isSilentOrUnpitched) {
+      neuralOut = this.neuralHead.infer(cqt, true);
+    }
 
     let jointMaxAct = 0;
 
@@ -1323,16 +1403,27 @@ export class AcousticPolyphonicEngine {
             const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool, relaxLow);
             if (!cand) continue;
 
+            const neuralIdx = midi - NEURAL_MIN_MIDI;
+            const hasNeuralSupport =
+              neuralOut !== null &&
+              neuralIdx >= 0 &&
+              neuralIdx < NEURAL_NUM_PITCHES &&
+              neuralOut.frameProb[neuralIdx] >= 0.78 &&
+              neuralOut.speechProb[neuralIdx] < 0.22;
+
             const reqSal = tr.active
               ? baseMinSalience * 0.36
-              : relaxLow
-                ? baseMinSalience * 0.85
-                : baseMinSalience;
+              : hasNeuralSupport && (picked.length >= 2 || adapterSteps >= 10)
+                ? baseMinSalience * 0.72
+                : relaxLow
+                  ? baseMinSalience * 0.85
+                  : baseMinSalience;
             if (cand.salience < reqSal) continue;
 
             if (picked.length > 0 && !tr.active) {
               const hasJointSupport =
-                jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * 0.11;
+                (jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * 0.11) ||
+                hasNeuralSupport;
               const floorRatio = hasJointSupport
                 ? midi >= 72
                   ? 0.09
@@ -1357,19 +1448,30 @@ export class AcousticPolyphonicEngine {
           for (let i = recoveryStartIdx; i <= recoveryEndIdx; i++) {
             if (this.pass0Mask[i] !== 0 || this.pickedMask[i] !== 0) continue;
             const c0 = baseOffset + i * CQT_BINS_PER_SEMITONE;
-            const minRecSnr = picked.length >= 2 ? 5.8 : 7.0;
-            if (res[c0] <= 0.0018 || cqt.snrDb[c0] < minRecSnr) continue;
             const midi = this.minMidi + i;
+            const neuralIdx = midi - NEURAL_MIN_MIDI;
+            const hasNeuralRec =
+              neuralOut !== null &&
+              neuralIdx >= 0 &&
+              neuralIdx < NEURAL_NUM_PITCHES &&
+              neuralOut.frameProb[neuralIdx] >= 0.80 &&
+              neuralOut.speechProb[neuralIdx] < 0.20;
+            const minRecSnr = hasNeuralRec ? 5.0 : picked.length >= 2 ? 5.8 : 7.0;
+            if (res[c0] <= (hasNeuralRec ? 0.0014 : 0.0018) || cqt.snrDb[c0] < minRecSnr) continue;
             const tr = this.trackers[i];
-            const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool, picked.length >= 2);
+            const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool, picked.length >= 2 || hasNeuralRec);
             if (!cand) continue;
 
-            const reqSal = tr.active ? baseMinSalience * 0.38 : baseMinSalience * (picked.length >= 2 ? 0.88 : 1.0);
+            const reqSal = tr.active
+              ? baseMinSalience * 0.38
+              : baseMinSalience * (hasNeuralRec ? 0.74 : picked.length >= 2 ? 0.88 : 1.0);
             if (cand.salience < reqSal) continue;
 
             if (picked.length > 0 && !tr.active) {
               const hasJointSupport =
-                jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * (picked.length >= 2 ? 0.08 : 0.11);
+                (jointMaxAct > 0 &&
+                  this.jointActivations[i] >= jointMaxAct * (picked.length >= 2 ? 0.08 : 0.11)) ||
+                hasNeuralRec;
               const floorRatio = hasJointSupport
                 ? picked.length >= 2
                   ? 0.08
@@ -2035,6 +2137,28 @@ export class AcousticPolyphonicEngine {
               tr.pendingOffGridFrames = absGridOffsetCents > 25 ? 1 : 0;
               tr.pendingFirstSeenMs = timeMs;
               tr.pendingSwellFrames = 0;
+            }
+          }
+
+          if (
+            !blockedAsVoice &&
+            voiceFilterOn &&
+            midi >= VOCAL_FUND_MIN_MIDI &&
+            midi <= VOCAL_FUND_MAX_MIDI &&
+            !isExpectedNote &&
+            !isCleanLegatoNeighborEntry &&
+            neuralOut !== null
+          ) {
+            const nIdx = midi - NEURAL_MIN_MIDI;
+            if (
+              nIdx >= 0 &&
+              nIdx < NEURAL_NUM_PITCHES &&
+              neuralOut.frameSpeechProb >= 0.72 &&
+              neuralOut.speechProb[nIdx] >= 0.68 &&
+              neuralOut.frameProb[nIdx] < 0.28
+            ) {
+              blockedAsVoice = true;
+              voiceBlockReason = `Neural speech (${Math.round(neuralOut.speechProb[nIdx] * 100)}%)`;
             }
           }
 
@@ -2980,6 +3104,7 @@ export class AcousticPolyphonicEngine {
 
     this.prevFastPreview.set(cqt.fastPreview);
 
+    const neuralTel = this.neuralHead.getTelemetry();
     const debug: AcousticDebugFrame = {
       timeMs,
       hopMs: Math.round(this.hopMs * 10) / 10,
@@ -2988,6 +3113,13 @@ export class AcousticPolyphonicEngine {
       peakConfidence: Number(peakConfidence.toFixed(2)),
       instrumentLocked: Boolean(activeLock),
       voiceRejectedCount,
+      backendName: this.cqt.backendName,
+      nativeAccelerated: this.cqt.isNativeAccelerated || neuralTel.nativeAccelerated,
+      neuralAssist: this.neuralAssistEnabled && this.neuralHead.isTrained,
+      neuralSpeechProb: neuralOut ? Number(neuralOut.frameSpeechProb.toFixed(2)) : 0,
+      adapterSteps: neuralTel.steps,
+      adapterEqMinDb: neuralTel.eqMinDb,
+      adapterEqMaxDb: neuralTel.eqMaxDb,
       candidates: debugCandidates,
     };
 

@@ -2529,10 +2529,23 @@ export default function PianoBuddyApp() {
         sourceMode={audio.sourceMode}
         sampleRate={audio.sampleRate}
         midiDeviceName={audio.midiDeviceName}
+        neuralAssistEnabled={audio.neuralAssistEnabled}
+        cableAutoTuneEnabled={audio.cableAutoTuneEnabled}
+        qaSessionRecording={audio.qaSessionRecording}
+        lastQaExportStatus={audio.lastQaExportStatus}
         getTelemetry={audio.getTelemetry}
         subscribeTelemetry={audio.subscribeTelemetry}
         onRescanMidi={audio.rescanMidi}
         onResetShadow={audio.resetShadowBenchmark}
+        onToggleNeuralAssist={() => audio.setNeuralAssistEnabled(!audio.neuralAssistEnabled)}
+        onToggleCableAutoTune={() => audio.setCableAutoTuneEnabled(!audio.cableAutoTuneEnabled)}
+        onResetNeuralAdapter={audio.resetNeuralAdapter}
+        onSaveQaClip={() => {
+          audio.saveRollingQaClip(mode === 'freeplay' ? 'Free Play' : song.title).catch(() => {});
+        }}
+        onToggleQaSession={() => {
+          audio.toggleQaSessionRecording(mode === 'freeplay' ? 'Free Play' : song.title).catch(() => {});
+        }}
         onClose={() => setShowDebugOverlay(false)}
       />
 
@@ -2998,6 +3011,15 @@ export default function PianoBuddyApp() {
         instrumentSamples={audio.instrumentProfile.sampleCount}
         instrumentLocked={audio.instrumentProfile.locked}
         onResetInstrumentProfile={audio.resetInstrumentProfile}
+        neuralAssistEnabled={audio.neuralAssistEnabled}
+        onToggleNeuralAssist={() => audio.setNeuralAssistEnabled(!audio.neuralAssistEnabled)}
+        cableAutoTuneEnabled={audio.cableAutoTuneEnabled}
+        onToggleCableAutoTune={() => audio.setCableAutoTuneEnabled(!audio.cableAutoTuneEnabled)}
+        onResetNeuralAdapter={audio.resetNeuralAdapter}
+        onSaveQaClip={() => {
+          audio.saveRollingQaClip(mode === 'freeplay' ? 'Free Play' : song.title).catch(() => {});
+        }}
+        lastQaExportStatus={audio.lastQaExportStatus}
         showAcousticDebug={showDebugOverlay}
         onToggleAcousticDebug={() => setShowDebugOverlay((v) => !v)}
         onOpenCalibrator={() => setIsCalibratorOpen(true)}

@@ -12,16 +12,26 @@ export interface AcousticDebugOverlayProps {
   sourceMode: InputSourceMode;
   sampleRate: number;
   midiDeviceName: string | null;
+  neuralAssistEnabled?: boolean;
+  cableAutoTuneEnabled?: boolean;
+  qaSessionRecording?: boolean;
+  lastQaExportStatus?: string | null;
   getTelemetry: () => AudioTelemetry;
   subscribeTelemetry: (listener: TelemetryListener) => () => void;
   onRescanMidi: () => void;
   onResetShadow: () => void;
+  onToggleNeuralAssist?: () => void;
+  onToggleCableAutoTune?: () => void;
+  onResetNeuralAdapter?: () => void;
+  onSaveQaClip?: () => void;
+  onToggleQaSession?: () => void;
   onClose: () => void;
 }
 
 /**
  * Expandable dev overlay showing live Log-Freq CQT f0 candidates, SNR (dB),
- * suppressed harmonics, DSP CPU load, live CoreMIDI/USB/BLE endpoint diagnostics,
+ * suppressed harmonics, DSP CPU load, hardware acceleration backend (Apple Accelerate vDSP / Kotlin),
+ * live Neural Linear Input Layer calibration stats, 1-tap WAV+MIDI QA clip export,
  * and live Mic-vs-MIDI Shadow Benchmark F1 when running in Dual Calibrate mode.
  */
 export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.memo(({
@@ -29,10 +39,19 @@ export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.m
   sourceMode,
   sampleRate,
   midiDeviceName,
+  neuralAssistEnabled = true,
+  cableAutoTuneEnabled = true,
+  qaSessionRecording = false,
+  lastQaExportStatus = null,
   getTelemetry,
   subscribeTelemetry,
   onRescanMidi,
   onResetShadow,
+  onToggleNeuralAssist,
+  onToggleCableAutoTune,
+  onResetNeuralAdapter,
+  onSaveQaClip,
+  onToggleQaSession,
   onClose,
 }) => {
   const tel = useAudioTelemetry(getTelemetry, subscribeTelemetry, visible);
@@ -42,19 +61,27 @@ export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.m
   const debug = tel.debugFrame;
   const sh = tel.shadowStats;
   const midi = tel.midiDiag;
+  const nn = tel.neuralTelemetry;
+  const backend = tel.backendInfo;
   const confPct = Math.round(tel.peakConfidence * 100);
   const endpointSummary =
     midi.allEndpoints.length > 0
       ? midi.allEndpoints.join(', ')
       : '0 endpoints (use square USB-B "USB TO HOST" port or BLE MIDI)';
+  const accelLabel = backend.accelerated
+    ? `⚡ ${backend.platform === 'ios' ? 'vDSP' : 'Native'}`
+    : 'JS';
 
   return (
     <View style={styles.card}>
       <View style={styles.headerRow}>
         <Text style={styles.title}>
-          🔬 Acoustic DSP Debug · {(sampleRate / 1000).toFixed(1)} kHz · {debug?.hopMs ?? 16}ms hop
+          🔬 Acoustic DSP · {(sampleRate / 1000).toFixed(1)} kHz · {debug?.hopMs ?? 16}ms · {backend.engineName}
         </Text>
         <View style={styles.headerMetrics}>
+          <Text style={[styles.metricPill, { color: backend.accelerated ? '#34D399' : '#94A3B8' }]}>
+            {accelLabel}
+          </Text>
           {debug?.instrumentLocked && (
             <Text style={[styles.metricPill, { color: '#34D399' }]}>🔒 Lock</Text>
           )}
@@ -70,6 +97,61 @@ export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.m
           <Pressable onPress={onClose} style={styles.closeBtn} accessibilityLabel="Close debug overlay">
             <Text style={styles.closeText}>✕</Text>
           </Pressable>
+        </View>
+      </View>
+
+      {/* Neural Linear Input Layer & 1-Tap Cable QA Recorder Strip */}
+      <View style={styles.neuralStrip}>
+        <View style={styles.neuralLeft}>
+          <Text style={styles.neuralTitle}>
+            🧠 Neural Head {neuralAssistEnabled ? 'ON' : 'OFF'} · Layer-0 Linear EQ:{' '}
+            {nn.steps > 0
+              ? `${nn.steps} steps (${nn.eqMinDb >= 0 ? '+' : ''}${nn.eqMinDb}..${nn.eqMaxDb >= 0 ? '+' : ''}${nn.eqMaxDb} dB · L=${nn.emaLoss.toFixed(3)})`
+              : 'Identity (plug USB-MIDI in Dual mode to auto-tune room EQ)'}
+          </Text>
+          {lastQaExportStatus ? (
+            <Text style={styles.neuralMeta} numberOfLines={1}>
+              {lastQaExportStatus}
+            </Text>
+          ) : null}
+        </View>
+        <View style={styles.neuralActions}>
+          {onToggleNeuralAssist && (
+            <Pressable
+              onPress={onToggleNeuralAssist}
+              style={[styles.tinyBtn, neuralAssistEnabled && styles.tinyBtnActive]}
+            >
+              <Text style={styles.tinyBtnText}>NN {neuralAssistEnabled ? 'ON' : 'OFF'}</Text>
+            </Pressable>
+          )}
+          {onToggleCableAutoTune && (
+            <Pressable
+              onPress={onToggleCableAutoTune}
+              style={[styles.tinyBtn, cableAutoTuneEnabled && styles.tinyBtnActive]}
+            >
+              <Text style={styles.tinyBtnText}>Tune {cableAutoTuneEnabled ? 'ON' : 'OFF'}</Text>
+            </Pressable>
+          )}
+          {onResetNeuralAdapter && nn.steps > 0 && (
+            <Pressable onPress={onResetNeuralAdapter} style={styles.tinyBtn}>
+              <Text style={styles.tinyBtnText}>Reset EQ</Text>
+            </Pressable>
+          )}
+          {onSaveQaClip && (
+            <Pressable onPress={onSaveQaClip} style={styles.qaClipBtn}>
+              <Text style={styles.qaClipText}>🎙️ 12s WAV</Text>
+            </Pressable>
+          )}
+          {onToggleQaSession && (
+            <Pressable
+              onPress={onToggleQaSession}
+              style={[styles.qaClipBtn, qaSessionRecording && styles.qaRecActive]}
+            >
+              <Text style={styles.qaClipText}>
+                {qaSessionRecording ? '⏹ Export Dual' : '⏺️ Dual WAV'}
+              </Text>
+            </Pressable>
+          )}
         </View>
       </View>
 
@@ -190,6 +272,71 @@ const styles = StyleSheet.create({
   closeText: {
     color: '#94A3B8',
     fontSize: 11,
+    fontWeight: '800',
+  },
+  neuralStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    backgroundColor: 'rgba(20, 42, 36, 0.92)',
+    borderColor: '#059669',
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    gap: 6,
+  },
+  neuralLeft: {
+    flex: 1,
+    minWidth: 180,
+    gap: 2,
+  },
+  neuralTitle: {
+    color: '#6EE7B7',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  neuralMeta: {
+    color: '#D1FAE5',
+    fontSize: 9.5,
+    fontWeight: '600',
+  },
+  neuralActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 5,
+  },
+  tinyBtn: {
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#475569',
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+  },
+  tinyBtnActive: {
+    backgroundColor: '#065F46',
+    borderColor: '#10B981',
+  },
+  tinyBtnText: {
+    color: '#E2E8F0',
+    fontSize: 9.5,
+    fontWeight: '800',
+  },
+  qaClipBtn: {
+    backgroundColor: '#1D4ED8',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  qaRecActive: {
+    backgroundColor: '#DC2626',
+  },
+  qaClipText: {
+    color: '#FFFFFF',
+    fontSize: 9.5,
     fontWeight: '800',
   },
   midiStrip: {

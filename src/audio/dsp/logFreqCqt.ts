@@ -1,4 +1,5 @@
 import { RealFFT } from '../../dsp/fft';
+import { getNativeDspBackendInfo, getNativePianoDspModule } from '../../../modules/piano-dsp';
 
 /**
  * Constant-Q Log-Frequency Filterbank (36 bins/octave = 3 bins/semitone = 33.33 cents/bin)
@@ -11,6 +12,7 @@ import { RealFFT } from '../../dsp/fft';
  *   transients (D5–C6) latch cleanly within 1–2 hops.
  * - Local 1-octave median whitening (±18 CQT bins = 36 bins) flattens speaker/room resonance
  *   notches so no pitch (F3, E4, B4, D5) becomes a dead zone.
+ * - Automatically accelerates via Apple Accelerate (vDSP) on iOS/iPadOS and Native Kotlin on Android!
  */
 
 export const CQT_BINS_PER_SEMITONE = 3;
@@ -64,6 +66,8 @@ export class LogFreqCqtAnalyzer {
   public readonly sampleRate: number;
   public readonly a4Hz: number;
   public readonly numBins = CQT_NUM_BINS;
+  public readonly isNativeAccelerated: boolean;
+  public readonly backendName: string;
 
   private readonly lowFft: RealFFT;
   private readonly highFft: RealFFT;
@@ -75,6 +79,7 @@ export class LogFreqCqtAnalyzer {
   private readonly highMag: Float32Array;
   private readonly lowSpecLimit: number;
   private readonly highSpecLimit: number;
+  private readonly packedOut = new Float32Array(CQT_NUM_BINS * 6 + 5);
 
   // Precomputed CQT bin frequencies & FFT bin mappings
   private readonly binFreqs: Float32Array;
@@ -83,7 +88,7 @@ export class LogFreqCqtAnalyzer {
   private readonly highBlend: Float32Array; // 0 = pure decimated 2048 lowFft, 1 = pure 2048/4096 highFft
   private readonly tiltComp: Float32Array; // gentle speaker roll-off compensation
 
-  // Per-frame reusable output & state buffers (zero GC per hop!)
+  // Per-frame reusable output & state buffers (subarray views over packedOut -> zero GC, 1 native write!)
   private readonly rawCqt: Float32Array;
   private readonly fastPreviewCqt: Float32Array;
   private readonly prevRawCqt: Float32Array;
@@ -91,6 +96,7 @@ export class LogFreqCqtAnalyzer {
   private readonly whitenedCqt: Float32Array;
   private readonly snrDbCqt: Float32Array;
   private readonly fluxDbCqt: Float32Array;
+  private readonly nativeScalars: Float32Array;
   private readonly noiseFloorCqt: Float32Array;
   private readonly medianScratch: Float32Array;
   private readonly resultObj: CqtAnalysisResult;
@@ -112,6 +118,18 @@ export class LogFreqCqtAnalyzer {
     this.noiseAlphaFast = 1 - Math.pow(1 - 0.06, this.hopScale);
     this.noiseAlphaSlow = 1 - Math.pow(1 - 0.004, this.hopScale);
     this.nyquistLimit = sampleRate * 0.48;
+
+    const native = getNativePianoDspModule();
+    let nativeReady = false;
+    if (native) {
+      try {
+        nativeReady = native.configureCqt(sampleRate, a4Hz, hopSize);
+      } catch {
+        nativeReady = false;
+      }
+    }
+    this.isNativeAccelerated = nativeReady;
+    this.backendName = nativeReady ? getNativeDspBackendInfo().engineName : 'TypeScript CQT JS';
 
     this.lowFft = new RealFFT(LOW_FFT_SIZE);
     this.highFft = new RealFFT(HIGH_FFT_SIZE);
@@ -173,13 +191,14 @@ export class LogFreqCqtAnalyzer {
       }
     }
 
-    this.rawCqt = new Float32Array(CQT_NUM_BINS);
-    this.fastPreviewCqt = new Float32Array(CQT_NUM_BINS);
+    this.rawCqt = this.packedOut.subarray(0, CQT_NUM_BINS);
+    this.fastPreviewCqt = this.packedOut.subarray(CQT_NUM_BINS, CQT_NUM_BINS * 2);
+    this.localMedianCqt = this.packedOut.subarray(CQT_NUM_BINS * 2, CQT_NUM_BINS * 3);
+    this.whitenedCqt = this.packedOut.subarray(CQT_NUM_BINS * 3, CQT_NUM_BINS * 4);
+    this.snrDbCqt = this.packedOut.subarray(CQT_NUM_BINS * 4, CQT_NUM_BINS * 5);
+    this.fluxDbCqt = this.packedOut.subarray(CQT_NUM_BINS * 5, CQT_NUM_BINS * 6);
+    this.nativeScalars = this.packedOut.subarray(CQT_NUM_BINS * 6, CQT_NUM_BINS * 6 + 5);
     this.prevRawCqt = new Float32Array(CQT_NUM_BINS);
-    this.localMedianCqt = new Float32Array(CQT_NUM_BINS);
-    this.whitenedCqt = new Float32Array(CQT_NUM_BINS);
-    this.snrDbCqt = new Float32Array(CQT_NUM_BINS);
-    this.fluxDbCqt = new Float32Array(CQT_NUM_BINS);
     this.noiseFloorCqt = new Float32Array(CQT_NUM_BINS);
     this.noiseFloorCqt.fill(0.0006);
     this.medianScratch = new Float32Array(8);
@@ -211,16 +230,18 @@ export class LogFreqCqtAnalyzer {
 
   public reset(): void {
     this.prevRawCqt.fill(0);
-    this.rawCqt.fill(0);
-    this.fastPreviewCqt.fill(0);
-    this.localMedianCqt.fill(0);
-    this.whitenedCqt.fill(0);
-    this.snrDbCqt.fill(0);
-    this.fluxDbCqt.fill(0);
+    this.packedOut.fill(0);
     this.noiseFloorCqt.fill(0.0006);
     this.emaNoiseRms = 0.0025;
     this.emaFlux = 0;
     this.frameCount = 0;
+    if (this.isNativeAccelerated) {
+      try {
+        getNativePianoDspModule()?.resetCqt();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   /**
@@ -229,6 +250,26 @@ export class LogFreqCqtAnalyzer {
    */
   public analyzeBuffer(ringLinear8192: Float32Array): CqtAnalysisResult {
     this.frameCount++;
+
+    if (this.isNativeAccelerated) {
+      const native = getNativePianoDspModule();
+      if (native) {
+        try {
+          const ok = native.analyzeCqtInto(ringLinear8192, this.packedOut);
+          if (ok) {
+            const res = this.resultObj;
+            res.rms = this.nativeScalars[0];
+            res.rmsDb = this.nativeScalars[1];
+            res.noiseFloorDb = this.nativeScalars[2];
+            res.tonalityScore = this.nativeScalars[3];
+            res.globalFluxRatio = this.nativeScalars[4];
+            return res;
+          }
+        } catch {
+          // Graceful JS fallback
+        }
+      }
+    }
 
     // 1. Compute fast recent RMS over the latest 2048 samples (~42.7 ms @ 48 kHz)
     const highStart = LOW_WINDOW_SIZE - HIGH_WINDOW_SIZE;

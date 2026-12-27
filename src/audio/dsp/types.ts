@@ -74,6 +74,13 @@ export interface AcousticDebugFrame {
   peakConfidence: number;
   instrumentLocked?: boolean;
   voiceRejectedCount?: number;
+  backendName?: string;
+  nativeAccelerated?: boolean;
+  neuralAssist?: boolean;
+  neuralSpeechProb?: number;
+  adapterSteps?: number;
+  adapterEqMinDb?: number;
+  adapterEqMaxDb?: number;
   candidates: AcousticDebugCandidate[];
 }
 
@@ -87,6 +94,8 @@ export interface CqtHarmonicConfig {
   a4Hz?: number; // default 440
   echoGuard?: EchoGuardLevel;
   voiceFilterMode?: VoiceFilterMode;
+  /** Enable hybrid pitch-equivariant neural polyphonic head + linear input layer (default true) */
+  neuralAssist?: boolean;
   /** Default instrument track ID emitted on DetectedVoiceEvent */
   instrumentTrackId?: string;
 }
