@@ -31,7 +31,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
   targetMidis,
   upcomingMidis,
   leftHandTargetMidis,
-  noteColorMode = 'qmg',
+  noteColorMode = 'classic',
   wrongMidi,
   onPressKey,
   onReleaseKey,

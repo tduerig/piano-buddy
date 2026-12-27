@@ -84,7 +84,7 @@ import {
 const STORAGE_KEY_STATS = 'piano_buddy_stats_v1';
 const STORAGE_KEY_FLOW_LEADIN = 'piano_remora_flow_leadin_v1';
 const STORAGE_KEY_ELASTIC_FLOW = 'piano_remora_elastic_flow_v1';
-const STORAGE_KEY_NOTE_COLORS = 'piano_remora_note_colors_v1';
+const STORAGE_KEY_NOTE_COLORS = 'piano_remora_note_colors_v2';
 
 interface SavedStats {
   totalXp: number;
@@ -219,7 +219,7 @@ export default function PianoBuddyApp() {
   const [elasticFlow, setElasticFlow] = useState<boolean>(false);
   const [showFlowCatchUpPill, setShowFlowCatchUpPill] = useState<boolean>(false);
   const [isElasticHolding, setIsElasticHolding] = useState<boolean>(false);
-  const [noteColorMode, setNoteColorMode] = useState<NoteColorMode>('qmg');
+  const [noteColorMode, setNoteColorMode] = useState<NoteColorMode>('classic');
   const [highwayStaffCollapsed, setHighwayStaffCollapsed] = useState<boolean>(false);
   const [modeSwitchToast, setModeSwitchToast] = useState<string | null>(null);
   const modeSwitchToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2278,16 +2278,18 @@ export default function PianoBuddyApp() {
       <View style={styles.stageArea}>
         {playExperience === 'highway' && mode !== 'freeplay' ? (
           (() => {
+            const highwayMeasuresPerLine = isPortrait ? 2 : 4;
+            const highwayTwoLines = !isShortHeight;
             const highwayStaffHeight = isShortHeight
               ? 112
               : isPortrait
-                ? Math.max(210, Math.min(265, Math.round(winHeight * 0.26)))
-                : Math.max(175, Math.min(220, Math.round(winHeight * 0.25)));
-            const highwaySystemIndex = beatToSystemIndex(song, displayedBeat, 2);
+                ? Math.max(290, Math.min(365, Math.round(winHeight * 0.34)))
+                : Math.max(225, Math.min(275, Math.round(winHeight * 0.33)));
+            const highwaySystemIndex = beatToSystemIndex(song, displayedBeat, highwayMeasuresPerLine);
 
             return (
               <View style={styles.highwayStage}>
-                {/* Enlarged 2-Measure Zoomed Top Live Grand Staff Ribbon (24-28% portrait height!) */}
+                {/* 2-Line Alternating Half-Page Lookahead Grand Staff Ribbon (shows upcoming line early!) */}
                 {!highwayStaffCollapsed ? (
                   <View style={[styles.highwayStaffStrip, { height: highwayStaffHeight }]}>
                     <GrandStaffView
@@ -2304,12 +2306,16 @@ export default function PianoBuddyApp() {
                       transientWrongGhosts={transientWrongGhosts}
                       wrongNoteStamps={wrongNoteStamps}
                       showReviewStamps={showReviewStamps}
-                      measuresPerSystemOverride={2}
+                      measuresPerSystemOverride={highwayMeasuresPerLine}
                       isPortrait={isPortrait}
                       compact
-                      forceSingleLine
+                      forceSingleLine={!highwayTwoLines}
+                      maxVisibleSystems={highwayTwoLines ? 2 : 1}
+                      minSystemPxOverride={isPortrait ? 120 : 102}
                       hideHeader
-                      enableHalfPageTurn={false}
+                      enableHalfPageTurn={
+                        highwayTwoLines && isPlaying && !showReviewStamps && manualSystemIndex === null
+                      }
                       noteColorMode={noteColorMode}
                       showNoteLabels={showNoteLabels}
                       showFingers={showFingers}
@@ -2324,7 +2330,9 @@ export default function PianoBuddyApp() {
                       style={styles.highwayStaffToggleBtn}
                       accessibilityLabel="Collapse top Grand Staff"
                     >
-                      <Text style={styles.highwayStaffToggleText}>▲ Hide Staff</Text>
+                      <Text style={styles.highwayStaffToggleText}>
+                        {highwayTwoLines ? '▲ Hide 2-Line Staff' : '▲ Hide Staff'}
+                      </Text>
                     </Pressable>
                   </View>
                 ) : (
@@ -2334,7 +2342,7 @@ export default function PianoBuddyApp() {
                     accessibilityLabel="Expand top Grand Staff"
                   >
                     <Text style={styles.highwayStaffCollapsedText}>
-                      🎼 ▼ Show Grand Staff ({song.title})
+                      🎼 ▼ Show 2-Line Grand Staff ({song.title})
                     </Text>
                   </Pressable>
                 )}

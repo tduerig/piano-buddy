@@ -76,7 +76,7 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
   score,
   showNoteLabels,
   showFingers,
-  noteColorMode = 'qmg',
+  noteColorMode = 'classic',
   startMidi = 41,
   endMidi = 84,
   lookAheadBeats = 4.5,

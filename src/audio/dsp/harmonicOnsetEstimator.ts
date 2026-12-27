@@ -835,6 +835,7 @@ export class AcousticPolyphonicEngine {
     upperIdx: number,
     hDelta: number,
     cqt: CqtAnalysisResult,
+    relaxed = false,
   ): boolean {
     if (parentIdx < 0 || upperIdx >= this.numNotes) return false;
     const pP = this.prePartialPool[parentIdx];
@@ -888,9 +889,11 @@ export class AcousticPolyphonicEngine {
         cqt.raw[pBin3] >= cqt.raw[pBin3 + 1] * 0.96 &&
         cqt.raw[pBin3] >= cqt.raw[pBin3 - 2] * 0.92 &&
         cqt.raw[pBin3] >= cqt.raw[pBin3 + 2] * 0.92;
-      const strongH2 = is4LPeak && uP[1] > Math.max(ref1L * tilt0 * 0.25, 0.0020) && snrH2 >= 7.0;
-      const strongJoint = uAct >= pAct * 0.22 && uAct >= 0.0030;
-      return untilt4Over1 >= 0.38 && strongH2 && strongJoint;
+      const strongH2 =
+        is4LPeak && uP[1] > Math.max(ref1L * tilt0 * (relaxed ? 0.19 : 0.23), 0.0018) && snrH2 >= (relaxed ? 6.0 : 7.0);
+      const strongJoint =
+        uAct >= pAct * (relaxed ? 0.15 : 0.19) && uAct >= (relaxed ? 0.0022 : 0.0028);
+      return untilt4Over1 >= (relaxed ? 0.31 : 0.36) && strongH2 && strongJoint;
     }
 
     if (hDelta === 19) {
@@ -905,9 +908,9 @@ export class AcousticPolyphonicEngine {
         );
         if (pP[0] < fast1L * 0.65) return false;
       }
-      const hasH2 = uP[1] > Math.max(uP[0] * 0.22, 0.0018) && snrH2 >= 7.0;
-      const hasH3 = uP[2] > Math.max(uP[0] * 0.14, 0.0014) && snrH3 >= 7.0;
-      const strongJoint = uAct >= pAct * 0.18 && uAct >= 0.0030;
+      const hasH2 = uP[1] > Math.max(uP[0] * (relaxed ? 0.18 : 0.22), 0.0016) && snrH2 >= (relaxed ? 6.0 : 7.0);
+      const hasH3 = uP[2] > Math.max(uP[0] * (relaxed ? 0.11 : 0.14), 0.0012) && snrH3 >= (relaxed ? 6.0 : 7.0);
+      const strongJoint = uAct >= pAct * (relaxed ? 0.14 : 0.18) && uAct >= (relaxed ? 0.0022 : 0.0030);
       return hasH2 && hasH3 && strongJoint;
     }
 
@@ -922,9 +925,9 @@ export class AcousticPolyphonicEngine {
         );
         if (pP[0] < fast1L * 0.65) return false;
       }
-      const hasH2 = uP[1] > Math.max(uP[0] * 0.20, 0.0018) && snrH2 >= 7.0;
-      const hasH3 = uP[2] > Math.max(uP[0] * 0.13, 0.0014) && snrH3 >= 7.0;
-      const strongJoint = uAct >= pAct * 0.18 && uAct >= 0.0030;
+      const hasH2 = uP[1] > Math.max(uP[0] * (relaxed ? 0.16 : 0.20), 0.0016) && snrH2 >= (relaxed ? 6.0 : 7.0);
+      const hasH3 = uP[2] > Math.max(uP[0] * (relaxed ? 0.10 : 0.13), 0.0012) && snrH3 >= (relaxed ? 6.0 : 7.0);
+      const strongJoint = uAct >= pAct * (relaxed ? 0.14 : 0.18) && uAct >= (relaxed ? 0.0022 : 0.0030);
       return hasH2 && hasH3 && strongJoint;
     }
 
@@ -1354,19 +1357,26 @@ export class AcousticPolyphonicEngine {
           for (let i = recoveryStartIdx; i <= recoveryEndIdx; i++) {
             if (this.pass0Mask[i] !== 0 || this.pickedMask[i] !== 0) continue;
             const c0 = baseOffset + i * CQT_BINS_PER_SEMITONE;
-            if (res[c0] <= 0.0020 || cqt.snrDb[c0] < 7.0) continue;
+            const minRecSnr = picked.length >= 2 ? 5.8 : 7.0;
+            if (res[c0] <= 0.0018 || cqt.snrDb[c0] < minRecSnr) continue;
             const midi = this.minMidi + i;
             const tr = this.trackers[i];
-            const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool);
+            const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool, picked.length >= 2);
             if (!cand) continue;
 
-            const reqSal = tr.active ? baseMinSalience * 0.38 : baseMinSalience;
+            const reqSal = tr.active ? baseMinSalience * 0.38 : baseMinSalience * (picked.length >= 2 ? 0.88 : 1.0);
             if (cand.salience < reqSal) continue;
 
             if (picked.length > 0 && !tr.active) {
               const hasJointSupport =
-                jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * 0.11;
-              const floorRatio = hasJointSupport ? 0.10 : 0.18;
+                jointMaxAct > 0 && this.jointActivations[i] >= jointMaxAct * (picked.length >= 2 ? 0.08 : 0.11);
+              const floorRatio = hasJointSupport
+                ? picked.length >= 2
+                  ? 0.08
+                  : 0.10
+                : picked.length >= 2
+                  ? 0.13
+                  : 0.18;
               if (cand.salience < picked[0].salience * floorRatio) continue;
             }
 
@@ -1460,13 +1470,15 @@ export class AcousticPolyphonicEngine {
           const parentIsDecaying = pTr.active && parentAgeMs > 70 && pFluxDb <= 0.8;
 
           // DIFFERENTIAL ONSET OVERRIDE (Eliminates 20–70 ms Human Chord-Stagger Dead Zone!):
-          // Even just 1 hop (16ms) after L struck, if H jumps >= +4.5 dB while L is flat/falling
-          // (flux_H - flux_L >= +4.0 dB), H is a genuine staggered chord note (e.g. RH landing 32ms after LH)!
+          // Even just 1 hop (16ms) after L struck, if H jumps >= +4.5 dB (or >= +3.2 dB when expected!)
+          // while L is flat/falling, H is a genuine staggered chord note (e.g. RH landing after LH)!
+          const minStaggerFlux = isExpected ? 3.2 : 4.5;
+          const minStaggerDiff = isExpected ? 2.8 : 4.0;
           const isStaggeredIndependentOnset =
             pTr.active &&
             parentAgeMs >= Math.max(16, this.hopMs * 0.9) &&
-            bestFluxDb >= 4.5 &&
-            bestFluxDb - pFluxDb >= 4.0;
+            bestFluxDb >= minStaggerFlux &&
+            bestFluxDb - pFluxDb >= minStaggerDiff;
           // Dying old-parent override: a piano note's upper partials decay faster than its 1f0,
           // so if L is >220 ms old & decaying while H rises (>1.8dB) and towers >1.65x above L's dying 1f0
           // (or >2.2x regardless of flux, e.g. new G3 over dying G2), H is a fresh chord tone!
@@ -1476,7 +1488,11 @@ export class AcousticPolyphonicEngine {
             best.f0SnrDb >= 7.0 &&
             (best.f0Raw > pCurRaw * 2.2 ||
               (best.f0Raw > pCurRaw * 1.65 && (bestFluxDb >= 1.8 || trBest.presentFrames >= 1)));
-          if (isStaggeredIndependentOnset || towersOverDyingParent || (parentIsDecaying && bestFluxDb >= 4.2)) {
+          if (
+            isStaggeredIndependentOnset ||
+            towersOverDyingParent ||
+            (parentIsDecaying && bestFluxDb >= (isExpected ? 3.0 : 4.2))
+          ) {
             continue;
           }
 
@@ -1486,26 +1502,26 @@ export class AcousticPolyphonicEngine {
           }
 
           // JOINT KL-NMF + BENETOS/DIXON VERIFICATION:
-          // If un-tilted same-window 4L/1L (12st), 9L/6L (19st), or 12L (24st) + joint KL activation
-          // prove H is a genuine simultaneous chord voice (e.g. C3+C4+E4+G4, F3+F4, G2+G3), accept it!
+          // Uses relaxed acoustic bar when Score expects H, but NEVER passes a pure solo bass overtone
+          // (prevents striking only low G3 from double-counting as mid G4 in two-hand pieces!).
           if (
             (hDelta === 12 || hDelta === 19 || hDelta === 24) &&
-            this.isConfirmedHarmonicVoice(pIdx, best.idx, hDelta, cqt)
+            this.isConfirmedHarmonicVoice(pIdx, best.idx, hDelta, cqt, isExpected)
           ) {
             continue;
           }
 
           // Simultaneous onset harmonic ghost check:
           // On a simultaneous strike (age_L <= 70ms), suppress H if it looks like L's overtone
-          // UNLESS Score mode expects H (or isConfirmedHarmonicVoice passed above!)
+          // even when Score expects H — real simultaneous octaves/twelfths pass isConfirmedHarmonicVoice above!
           const pSal = pPicked ? pPicked.salience : pTr.peakEnergy;
           const isSimultaneous = !pTr.active || parentAgeMs <= 70;
-          if (isSimultaneous && !isExpected) {
+          const isPrimaryHarmonic = hDelta === 12 || hDelta === 19 || hDelta === 24;
+          if (isSimultaneous && (isPrimaryHarmonic || !isExpected)) {
             const pF0 = pPicked ? pPicked.f0Raw : pTr.peakF0;
             const ampRatio = pF0 > 1e-6 ? best.f0Raw / pF0 : 0;
             const maxOvertoneRatio =
               hDelta === 12 ? 2.15 : hDelta === 19 ? 1.45 : hDelta === 24 ? 1.05 : 0.85;
-            const isPrimaryHarmonic = hDelta === 12 || hDelta === 19 || hDelta === 24;
             const hasStrongIndependentResidual =
               !isPrimaryHarmonic &&
               best.matchedHarmonics >= 3 &&
@@ -1517,12 +1533,12 @@ export class AcousticPolyphonicEngine {
               suppressReason = `Harmonic (${hDelta}st) of ${midiToName(parentMidi)}`;
               break;
             }
-          } else if (parentIsDecaying && !isExpected && bestFluxDb < 4.2) {
-            // Decaying harmonic tail of L with NO fresh independent onset (>= +4.2 dB) -> suppress!
+          } else if (parentIsDecaying && bestFluxDb < (isExpected ? 3.0 : 4.2)) {
+            // Decaying harmonic tail of L with NO fresh independent onset -> suppress (even if expected)!
             suppressedByMidi = parentMidi;
             suppressReason = `Decaying partial of ${midiToName(parentMidi)}`;
             break;
-          } else if (!parentIsDecaying && !isExpected && best.salience < pSal * 0.35) {
+          } else if (!parentIsDecaying && (isPrimaryHarmonic || !isExpected) && best.salience < pSal * 0.35) {
             suppressedByMidi = parentMidi;
             suppressReason = `Sustained partial of ${midiToName(parentMidi)}`;
             break;
@@ -1578,28 +1594,69 @@ export class AcousticPolyphonicEngine {
         picked.push(best);
         pickedByIdx[best.idx] = best;
 
-        // Preserve any confirmed, active, or expected upper octave (12st), twelfth (19st),
-        // double-octave (24st), fifth's 2f0 (7st), or major-tenth's 2f0 (16st, e.g. 5*C3=2*E4)!
+        // Preserve any acoustically confirmed or already-active upper octave (12st), twelfth (19st),
+        // double-octave (24st), fifth's 2f0 (7st), or major-tenth's 2f0 (16st)!
+        // IMPORTANT: NEVER preserve 12/19/24 purely from `expectedMidiMask` without acoustic proof —
+        // otherwise playing ONLY low G3 in a two-hand score leaks 2*G3 and double-counts as mid G4!
+        const parentHeldForStagger = trBest.active && timeMs - trBest.lastOnsetMs >= 40;
+        const bestRawFlux = this.rawNoteFluxDb[best.idx];
+
         const upperOctIdx = best.idx + 12;
+        const expOctStaggered =
+          upperOctIdx < numNotes &&
+          this.expectedMidiMask[upperOctIdx] === 1 &&
+          parentHeldForStagger &&
+          this.rawNoteFluxDb[upperOctIdx] >= 3.5 &&
+          this.rawNoteFluxDb[upperOctIdx] - bestRawFlux >= 2.8;
         const preserveOctave =
           upperOctIdx < numNotes &&
-          (this.expectedMidiMask[upperOctIdx] === 1 ||
-            this.trackers[upperOctIdx].active ||
-            this.isConfirmedHarmonicVoice(best.idx, upperOctIdx, 12, cqt));
+          (this.trackers[upperOctIdx].active ||
+            expOctStaggered ||
+            this.isConfirmedHarmonicVoice(
+              best.idx,
+              upperOctIdx,
+              12,
+              cqt,
+              this.expectedMidiMask[upperOctIdx] === 1,
+            ));
 
         const upperTwelfthIdx = best.idx + 19;
+        const expTwelfthStaggered =
+          upperTwelfthIdx < numNotes &&
+          this.expectedMidiMask[upperTwelfthIdx] === 1 &&
+          parentHeldForStagger &&
+          this.rawNoteFluxDb[upperTwelfthIdx] >= 3.5 &&
+          this.rawNoteFluxDb[upperTwelfthIdx] - bestRawFlux >= 2.8;
         const preserveTwelfth =
           upperTwelfthIdx < numNotes &&
-          (this.expectedMidiMask[upperTwelfthIdx] === 1 ||
-            this.trackers[upperTwelfthIdx].active ||
-            this.isConfirmedHarmonicVoice(best.idx, upperTwelfthIdx, 19, cqt));
+          (this.trackers[upperTwelfthIdx].active ||
+            expTwelfthStaggered ||
+            this.isConfirmedHarmonicVoice(
+              best.idx,
+              upperTwelfthIdx,
+              19,
+              cqt,
+              this.expectedMidiMask[upperTwelfthIdx] === 1,
+            ));
 
         const upperDoubleOctIdx = best.idx + 24;
+        const expDoubleStaggered =
+          upperDoubleOctIdx < numNotes &&
+          this.expectedMidiMask[upperDoubleOctIdx] === 1 &&
+          parentHeldForStagger &&
+          this.rawNoteFluxDb[upperDoubleOctIdx] >= 3.5 &&
+          this.rawNoteFluxDb[upperDoubleOctIdx] - bestRawFlux >= 2.8;
         const preserveDoubleOctave =
           upperDoubleOctIdx < numNotes &&
-          (this.expectedMidiMask[upperDoubleOctIdx] === 1 ||
-            this.trackers[upperDoubleOctIdx].active ||
-            this.isConfirmedHarmonicVoice(best.idx, upperDoubleOctIdx, 24, cqt));
+          (this.trackers[upperDoubleOctIdx].active ||
+            expDoubleStaggered ||
+            this.isConfirmedHarmonicVoice(
+              best.idx,
+              upperDoubleOctIdx,
+              24,
+              cqt,
+              this.expectedMidiMask[upperDoubleOctIdx] === 1,
+            ));
 
         const upperFifthIdx = best.idx + 7;
         const preserveFifthSecond =
@@ -1607,7 +1664,7 @@ export class AcousticPolyphonicEngine {
           this.prePartialPool[upperFifthIdx][0] > 0.0022 &&
           (this.expectedMidiMask[upperFifthIdx] === 1 ||
             this.trackers[upperFifthIdx].active ||
-            (jointMaxAct > 0 && this.jointActivations[upperFifthIdx] >= jointMaxAct * 0.20));
+            (jointMaxAct > 0 && this.jointActivations[upperFifthIdx] >= jointMaxAct * 0.16));
 
         const upperMaj10Idx = best.idx + 16;
         const preserveMajorTenth =
@@ -1615,7 +1672,7 @@ export class AcousticPolyphonicEngine {
           this.prePartialPool[upperMaj10Idx][0] > 0.0020 &&
           (this.expectedMidiMask[upperMaj10Idx] === 1 ||
             this.trackers[upperMaj10Idx].active ||
-            (jointMaxAct > 0 && this.jointActivations[upperMaj10Idx] >= jointMaxAct * 0.14));
+            (jointMaxAct > 0 && this.jointActivations[upperMaj10Idx] >= jointMaxAct * 0.12));
 
         this.subtractKlapuriEnvelope(
           best,
@@ -1705,19 +1762,20 @@ export class AcousticPolyphonicEngine {
         tr.lastFluxDb = cand.fluxDb;
         tr.lastHarmonicProfile = profile;
 
-        // Check fast 2048-window bass preview: if a lower harmonic parent (2f0..6f0) is ALREADY
+        // Check fast 2048-window bass/mid preview: if a lower harmonic parent (2f0..6f0) is ALREADY
         // ramping up or re-striking in fastPreview (before 8192 lowFft finishes filling), hold off
-        // so the bass note locks in first — UNLESS Joint KL-NMF + Benetos/Dixon already confirmed
+        // so the lower fundamental locks in first — UNLESS Joint KL-NMF + Benetos/Dixon already confirmed
         // this upper note as a genuine independent chord voice (or staggered attack)!
         let hasEmergingBassSub = false;
-        if (!tr.active && midi >= 48 && this.expectedMidiMask[i] === 0) {
+        const isExpectedSelf = this.expectedMidiMask[i] === 1;
+        if (!tr.active && midi >= 48) {
           for (let sd = 0; sd < EMERGING_SUB_DELTAS.length; sd++) {
             const subDelta = EMERGING_SUB_DELTAS[sd];
             const subIdx = i - subDelta;
             if (subIdx < 0) continue;
             if (
               (subDelta === 12 || subDelta === 19 || subDelta === 24) &&
-              this.isConfirmedHarmonicVoice(subIdx, i, subDelta, cqt)
+              this.isConfirmedHarmonicVoice(subIdx, i, subDelta, cqt, isExpectedSelf)
             ) {
               continue;
             }
@@ -1759,13 +1817,27 @@ export class AcousticPolyphonicEngine {
                 subC0 + 3 < CQT_NUM_BINS &&
                 fp >= cqt.fastPreview[subC0 - 3] * 0.95 &&
                 fp >= cqt.fastPreview[subC0 + 3] * 0.95);
+            // Also catch fast mid-register alternating notes (e.g. Fur Elise E4 <-> D#4) where `fp` at D#4
+            // is already loud from adjacent E4 skirt, so 2*D#4=D#5 & 3*D#4=A#5 MUST wait for D#4 in 8192!
+            const strongMidFastPresent =
+              (subDelta === 12 || subDelta === 19) &&
+              subMidi >= 54 &&
+              subMidi < 70 &&
+              fp >= med * 3.5 &&
+              fp >= 0.008 &&
+              (rawSubSnr >= 2.0 || fp >= prevFp * 0.92);
             const subHasEvidence =
               (rawSubSnr >= 4.5 && isRawNotSkirt) ||
-              (subFastPeakOk && fp > prevFp * 1.08 && fp > med * 2.0 && fp > 0.0018);
+              (subFastPeakOk && fp > prevFp * 1.08 && fp > med * 2.0 && fp > 0.0018) ||
+              strongMidFastPresent;
             const subNewlyAttacking =
               !subTr.active && subHasEvidence && fp > med * 1.9 && fp > 0.0014;
             const subRestriking =
-              subTr.active && subHasEvidence && fp > prevFp * 1.30 && fp > med * 2.2 && fp > 0.0018;
+              subTr.active &&
+              subHasEvidence &&
+              (fp > prevFp * 1.30 || strongMidFastPresent) &&
+              fp > med * 2.2 &&
+              fp > 0.0018;
             const subInEarlyAttack = subTr.active && timeMs - subTr.lastOnsetMs < 90;
             // Skip hold-off if this note is clearly a staggered RH attack (> +4.5 dB while sub is flat/falling)
             // Use max(8192 raw flux, 2048 fastPreview flux) for sub so a re-striking bass note (e.g. F3)
@@ -1794,8 +1866,11 @@ export class AcousticPolyphonicEngine {
             const isStaggeredAboveSub =
               subTr.active &&
               timeMs - subTr.lastOnsetMs >= Math.max(16, this.hopMs * 0.9) &&
-              effCandFlux >= 4.5 &&
-              effCandFlux - effSubFlux >= 4.0;
+              effCandFlux >= (isExpectedSelf ? 3.5 : 4.5) &&
+              effCandFlux - effSubFlux >= (isExpectedSelf ? 3.0 : 4.0) &&
+              // Guard against a re-striking mid-register note (e.g. E4) leaking 2*E4=E5 before 8192 sees E4 rise
+              (!strongMidFastPresent ||
+                (cand.partials[1] > cand.f0Energy * 0.25 && effSubFlux <= 1.2));
             if (!isStaggeredAboveSub && (subNewlyAttacking || subRestriking || subInEarlyAttack)) {
               hasEmergingBassSub = true;
               break;
@@ -1897,11 +1972,30 @@ export class AcousticPolyphonicEngine {
           // Applies across vocal fundamentals AND F1/F2 vowel formant harmonic band (F#2..B5 = MIDI 42..83).
           // Fixed-pitch instruments hold steady within ±12¢; conversational speech glides >28¢ over 3 frames
           // or sits consistently >25¢ off equal-temperament semitone centers.
+          // Exempt clean low-formant notes converging on-grid beside an already-active ±1..2 semitone piano
+          // neighbor (legato trills/melodies like Für Elise E4-D#4 where the decaying neighbor's Hann skirt
+          // briefly pulls frame-1 parabolic cents by 10-20¢!).
+          const hasActiveCloseNeighbor =
+            (i >= 1 && this.trackers[i - 1].active) ||
+            (i + 1 < this.numNotes && this.trackers[i + 1].active) ||
+            (i >= 2 && this.trackers[i - 2].active) ||
+            (i + 2 < this.numNotes && this.trackers[i + 2].active);
+          const isCleanLegatoNeighborEntry =
+            hasActiveCloseNeighbor &&
+            Math.abs(cand.centsOffset) <= 12.0 &&
+            cand.f0SnrDb >= 12.0 &&
+            cand.formantRatio <= 0.70 &&
+            cand.peakToValleyContrastDb >= 10.5 &&
+            (!activeLock ||
+              (cand.timbreSimilarity >= 0.78 &&
+                cand.salience >= activeLock.typicalSalience * 0.42));
+
           if (
             voiceFilterOn &&
             midi >= VOCAL_FUND_MIN_MIDI &&
             midi <= 83 &&
-            !isExpectedNote
+            !isExpectedNote &&
+            !isCleanLegatoNeighborEntry
           ) {
             const totalDrift = Math.abs(cand.centsOffset - tr.firstPendingCents);
             const threeFrameDrift =
@@ -2125,10 +2219,10 @@ export class AcousticPolyphonicEngine {
             }
           }
 
-          // Prevent an overtone (e.g. D3 = 2*D2, D6 = 3*G4) from confirming BEFORE its already-picked
-          // lower fundamental finishes confirming!
+          // Prevent an overtone (e.g. D3 = 2*D2, G4 = 2*G3, D6 = 3*G4) from confirming BEFORE its already-picked
+          // lower fundamental finishes confirming (even when Score expects it, unless acoustically confirmed!)
           let hasUnconfirmedLowerParent = false;
-          if (midi >= 48 && !isExpectedNote) {
+          if (midi >= 48) {
             const maxUd = midi >= 79 ? UPPER_PARENT_DELTAS.length : 1; // check 12st octave for all notes; 12/19/24 for >= G5
             for (let ud = 0; ud < maxUd; ud++) {
               const subDelta = UPPER_PARENT_DELTAS[ud];
@@ -2138,7 +2232,7 @@ export class AcousticPolyphonicEngine {
                 ((pickedByIdx[pIdx] !== null && !this.trackers[pIdx].active) ||
                   (midi >= 79 && (pickedByIdx[pIdx] !== null || this.trackers[pIdx].active)))
               ) {
-                if (!this.isConfirmedHarmonicVoice(pIdx, i, subDelta, cqt)) {
+                if (!this.isConfirmedHarmonicVoice(pIdx, i, subDelta, cqt, isExpectedNote)) {
                   hasUnconfirmedLowerParent = true;
                   break;
                 }
@@ -2476,15 +2570,22 @@ export class AcousticPolyphonicEngine {
                 (salJumpDb >= 7.5 || salValleyJumpDb >= 8.0)) ||
               (cand.f0SnrDb >= 8.0 &&
                 tr.activeRisingFrames <= 4 &&
-                Math.max(broadbandHfDb, tr.lastBroadbandHammerDb) >= 6.0 &&
-                curP23 >= tr.peakP23 * 0.42 &&
+                (Math.max(broadbandHfDb, tr.lastBroadbandHammerDb) >= 6.0 ||
+                  (multiPartialFluxDb >= 7.0 && (hasActiveSemitoneNeighbor || cqt.globalFluxRatio >= 1.8))) &&
+                curP23 >= tr.peakP23 * 0.36 &&
                 p23JumpDb >= 4.5);
 
-            // When an adjacent ±1 semitone is simultaneously active or attacking (e.g. C3 entering beside
-            // decaying B2 at 7.3 Hz beat), require a strong multi-harmonic re-strike!
+            // When an adjacent ±1 semitone is simultaneously active or attacking (e.g. B2+C3 7.3 Hz beat,
+            // OR legato Für Elise E4 <-> D#4 trill!), block slow 1f0 beating wobble while letting crisp
+            // upper-partial hammer re-strikes (p23JumpDb >= 4.5 + multiPartialFluxDb >= 6.0) pass cleanly!
             const passesBeatingGuard =
               !hasActiveSemitoneNeighbor ||
-              (rawJumpDb >= 6.0 && salJumpDb >= 5.0 && curRawF0 >= tr.peakRawF0 * 0.55);
+              (rawJumpDb >= 5.5 && salJumpDb >= 4.5 && curRawF0 >= tr.peakRawF0 * 0.50) ||
+              (hasHammerImpulse &&
+                sinceLast >= 175 &&
+                curP23 >= tr.peakP23 * 0.35 &&
+                p23JumpDb >= 4.5 &&
+                (multiPartialFluxDb >= 6.0 || Math.max(broadbandHfDb, tr.lastBroadbandHammerDb) >= 5.5));
 
             const isEnvelopeRestrike =
               !neighborOrParentJustAttacked &&

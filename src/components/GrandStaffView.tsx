@@ -60,8 +60,12 @@ export interface GrandStaffViewProps {
   compact?: boolean;
   /** Enables concert half-page look-ahead turns so the next line pre-loads before every page flip */
   enableHalfPageTurn?: boolean;
-  /** Forces a zoomed single-system scrolling strip (e.g. enlarged top bar of Note Highway mode) */
+  /** Forces a zoomed single-system scrolling strip (e.g. phone compact Note Highway mode) */
   forceSingleLine?: boolean;
+  /** Optional cap on simultaneously displayed stacked systems (e.g. 2 for 2-line Highway lookahead) */
+  maxVisibleSystems?: number;
+  /** Optional lower minimum px per system when stacking 2 systems in a compact header strip */
+  minSystemPxOverride?: number;
   /** Hides the parchment header bar (for embedded compact staff strips) */
   hideHeader?: boolean;
   /** Synchronized global note color palette ('qmg' | 'hands' | 'classic') */
@@ -189,7 +193,7 @@ function noteColorForStatus(
   isTarget: boolean,
   isRetry = false,
   baseColor = '#181C24',
-  colorMode: NoteColorMode = 'qmg',
+  colorMode: NoteColorMode = 'classic',
 ): string {
   if (status === 'hit') return '#059669'; // Emerald
   if (status === 'early_late') return '#D97706'; // Amber
@@ -199,11 +203,60 @@ function noteColorForStatus(
   return baseColor;
 }
 
+/**
+ * Mathematically centered vector accidental glyphs (`♯`, `♭`, `♮`).
+ * Unlike Unicode `<SvgText>` (whose CoreText/iOS baseline floats ~3-4px above the target line,
+ * making treble F♯ appear above the top F5 line), these SVG paths center the sharp's open box
+ * and the flat's belly **exactly** on `(cx, cy)` across iOS, Android, and Web.
+ */
+const AccidentalGlyph: React.FC<{
+  type: '#' | 'b' | 'n' | '♯' | '♭' | '♮';
+  cx: number;
+  cy: number;
+  color: string;
+  scale?: number;
+}> = ({ type, cx, cy, color, scale = 1 }) => {
+  const s = scale;
+  if (type === '#' || type === '♯') {
+    return (
+      <G>
+        <Line x1={cx - 1.9 * s} y1={cy - 6.8 * s} x2={cx - 1.9 * s} y2={cy + 7.2 * s} stroke={color} strokeWidth={1.25 * s} strokeLinecap="round" />
+        <Line x1={cx + 1.9 * s} y1={cy - 7.2 * s} x2={cx + 1.9 * s} y2={cy + 6.8 * s} stroke={color} strokeWidth={1.25 * s} strokeLinecap="round" />
+        <Line x1={cx - 4.3 * s} y1={cy - 1.5 * s} x2={cx + 4.3 * s} y2={cy - 3.3 * s} stroke={color} strokeWidth={2.05 * s} strokeLinecap="round" />
+        <Line x1={cx - 4.3 * s} y1={cy + 3.3 * s} x2={cx + 4.3 * s} y2={cy + 1.5 * s} stroke={color} strokeWidth={2.05 * s} strokeLinecap="round" />
+      </G>
+    );
+  }
+  if (type === 'b' || type === '♭') {
+    return (
+      <G>
+        <Line x1={cx - 2.3 * s} y1={cy - 10.2 * s} x2={cx - 2.3 * s} y2={cy + 3.8 * s} stroke={color} strokeWidth={1.4 * s} strokeLinecap="round" />
+        <Path
+          d={`M ${cx - 2.3 * s} ${cy - 0.8 * s} C ${cx + 2.4 * s} ${cy - 4.0 * s}, ${cx + 4.4 * s} ${cy - 0.2 * s}, ${cx - 2.3 * s} ${cy + 3.8 * s}`}
+          fill="none"
+          stroke={color}
+          strokeWidth={1.7 * s}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </G>
+    );
+  }
+  return (
+    <G>
+      <Line x1={cx - 2.1 * s} y1={cy - 7.5 * s} x2={cx - 2.1 * s} y2={cy + 2.6 * s} stroke={color} strokeWidth={1.25 * s} strokeLinecap="round" />
+      <Line x1={cx + 2.1 * s} y1={cy - 2.6 * s} x2={cx + 2.1 * s} y2={cy + 7.5 * s} stroke={color} strokeWidth={1.25 * s} strokeLinecap="round" />
+      <Line x1={cx - 2.1 * s} y1={cy - 1.8 * s} x2={cx + 2.1 * s} y2={cy - 2.8 * s} stroke={color} strokeWidth={1.9 * s} strokeLinecap="round" />
+      <Line x1={cx - 2.1 * s} y1={cy + 2.8 * s} x2={cx + 2.1 * s} y2={cy + 1.8 * s} stroke={color} strokeWidth={1.9 * s} strokeLinecap="round" />
+    </G>
+  );
+};
+
 function accidentalToDisplay(
   letter: string,
   accidental: string,
   keyFifths: number,
-): string | null {
+): '♯' | '♭' | '♮' | null {
   const inKeySharp = keyFifths > 0 && SHARP_ORDER.slice(0, keyFifths).includes(letter);
   const inKeyFlat = keyFifths < 0 && FLAT_ORDER.slice(0, -keyFifths).includes(letter);
 
@@ -251,8 +304,10 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   compact = false,
   enableHalfPageTurn = false,
   forceSingleLine = false,
+  maxVisibleSystems,
+  minSystemPxOverride,
   hideHeader = false,
-  noteColorMode = 'qmg',
+  noteColorMode = 'classic',
   showNoteLabels,
   showFingers,
   loopMeasureRange,
@@ -284,13 +339,15 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   );
 
   // Automatically show 2–3 stacked Grand Staff lines on iPads/tablets in BOTH portrait & landscape
-  // (including recorded Free Play Music Book pages!), while staying at 1 staff when forced or blank.
+  // (including recorded Free Play Music Book pages and 2-line Note Highway lookahead!).
+  const minSysPx = minSystemPxOverride ?? MIN_SYSTEM_PX;
+  const capSystems = maxVisibleSystems ?? 3;
   const maxLinesFit =
     forceSingleLine || !showSheetContent
       ? 1
-      : compact && boxH < 320
+      : compact && minSystemPxOverride === undefined && boxH < 320
         ? 1
-        : Math.min(3, Math.max(1, Math.floor(boxH / MIN_SYSTEM_PX)));
+        : Math.min(capSystems, Math.max(1, Math.floor(boxH / minSysPx)));
   const linesPerPage = Math.min(totalSystems, maxLinesFit);
   const totalPages = Math.max(1, Math.ceil(totalSystems / linesPerPage));
   const currentPage = Math.min(totalPages - 1, Math.floor(safeSystemIndex / linesPerPage));
@@ -865,34 +922,30 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                     𝄢
                   </SvgText>
 
-                  {/* Key Signature Accidentals */}
+                  {/* Key Signature Accidentals (mathematically centered vector glyphs on exact staff line/space) */}
                   {song.keySignatureFifths !== 0 &&
                     Array.from({ length: keySigCount }).map((_, idx) => {
                       const isSharp = song.keySignatureFifths > 0;
-                      const sym = isSharp ? '♯' : '♭';
+                      const sym: '#' | 'b' = isSharp ? '#' : 'b';
                       const trD = isSharp ? TREBLE_SHARP_DIATONIC[idx] : TREBLE_FLAT_DIATONIC[idx];
                       const bsD = isSharp ? BASS_SHARP_DIATONIC[idx] : BASS_FLAT_DIATONIC[idx];
-                      const x = leftMargin + clefWidth + idx * 11;
+                      const cx = leftMargin + clefWidth + idx * 11 + 4;
                       return (
                         <G key={`ks-${sysIdx}-${idx}`}>
-                          <SvgText
-                            x={x}
-                            y={diatonicToY(trD, 'treble', slotYOffset) + 5}
-                            fontSize={16}
-                            fontWeight="700"
-                            fill="#1E293B"
-                          >
-                            {sym}
-                          </SvgText>
-                          <SvgText
-                            x={x}
-                            y={diatonicToY(bsD, 'bass', slotYOffset) + 5}
-                            fontSize={16}
-                            fontWeight="700"
-                            fill="#1E293B"
-                          >
-                            {sym}
-                          </SvgText>
+                          <AccidentalGlyph
+                            type={sym}
+                            cx={cx}
+                            cy={diatonicToY(trD, 'treble', slotYOffset)}
+                            color="#1E293B"
+                            scale={0.95}
+                          />
+                          <AccidentalGlyph
+                            type={sym}
+                            cx={cx}
+                            cy={diatonicToY(bsD, 'bass', slotYOffset)}
+                            color="#1E293B"
+                            scale={0.95}
+                          />
                         </G>
                       );
                     })}
@@ -1163,15 +1216,13 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                           ))}
 
                           {accSymbol && (
-                            <SvgText
-                              x={x - 17}
-                              y={y + 5}
-                              fontSize={16}
-                              fontWeight="700"
-                              fill={fill}
-                            >
-                              {accSymbol}
-                            </SvgText>
+                            <AccidentalGlyph
+                              type={accSymbol}
+                              cx={x - 13}
+                              cy={y}
+                              color={fill}
+                              scale={0.95}
+                            />
                           )}
 
                           <Ellipse
@@ -1331,15 +1382,13 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                           />
                         ))}
                         {stamp.accidental !== '' && (
-                          <SvgText
-                            x={x - 17}
-                            y={y + 5}
-                            fontSize={15}
-                            fontWeight="800"
-                            fill="#E11D48"
-                          >
-                            {stamp.accidental === '#' ? '♯' : '♭'}
-                          </SvgText>
+                          <AccidentalGlyph
+                            type={stamp.accidental === '#' ? '#' : 'b'}
+                            cx={x - 13}
+                            cy={y}
+                            color="#E11D48"
+                            scale={0.92}
+                          />
                         )}
                         <Circle cx={x} cy={y} r={10.5} fill="#FFE4E6" opacity={0.78} />
                         <Ellipse
@@ -1423,15 +1472,13 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                             />
                           ))}
                           {accidental !== '' && (
-                            <SvgText
-                              x={ghostX - 17}
-                              y={y + 5}
-                              fontSize={16}
-                              fontWeight="800"
-                              fill={ghostColor}
-                            >
-                              {accidental === '#' ? '♯' : '♭'}
-                            </SvgText>
+                            <AccidentalGlyph
+                              type={accidental === '#' ? '#' : 'b'}
+                              cx={ghostX - 13}
+                              cy={y}
+                              color={ghostColor}
+                              scale={0.95}
+                            />
                           )}
                           <Circle cx={ghostX} cy={y} r={11} fill={ghostColor} opacity={0.22} />
                           <Ellipse
@@ -1492,15 +1539,13 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                             />
                           ))}
                           {accidental !== '' && (
-                            <SvgText
-                              x={playheadX - 17}
-                              y={y + 5}
-                              fontSize={16}
-                              fontWeight="800"
-                              fill={ghostColor}
-                            >
-                              {accidental === '#' ? '♯' : '♭'}
-                            </SvgText>
+                            <AccidentalGlyph
+                              type={accidental === '#' ? '#' : 'b'}
+                              cx={playheadX - 13}
+                              cy={y}
+                              color={ghostColor}
+                              scale={0.95}
+                            />
                           )}
                           <Circle cx={playheadX} cy={y} r={11.5} fill={ghostColor} opacity={0.22} />
                           <Ellipse

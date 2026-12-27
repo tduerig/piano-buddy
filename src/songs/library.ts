@@ -692,10 +692,144 @@ export const SONG_JINGLE_BELLS: SheetSong = {
   ]),
 };
 
+export const SONG_FUR_ELISE_KIDS: SheetSong = {
+  id: 'fur-elise-kids',
+  title: 'Für Elise (Kid-Friendly)',
+  composer: 'L. van Beethoven',
+  difficulty: 'Beginner',
+  bpm: 84,
+  timeSignature: [4, 4],
+  keySignatureFifths: 0,
+  keyName: 'A Minor',
+  measuresPerSystem: 4,
+  description:
+    'Iconic E–D♯–E–D♯ opening and joyful B-section arranged in friendly 4-bar phrases with gentle left-hand roots.',
+  notes: buildNotes('fe', [
+    // System 1 (Measures 1-4): Iconic A-section opening
+    // Measure 1: E5 D#5 E5 D#5 E5 B4 D5 C5
+    ['E5', 0, 0.5, 'treble', 5],
+    ['D#5', 0.5, 0.5, 'treble', 4],
+    ['E5', 1, 0.5, 'treble', 5],
+    ['D#5', 1.5, 0.5, 'treble', 4],
+    ['E5', 2, 0.5, 'treble', 5],
+    ['B4', 2.5, 0.5, 'treble', 2],
+    ['D5', 3, 0.5, 'treble', 4],
+    ['C5', 3.5, 0.5, 'treble', 3],
+    // Measure 2: A4 | C4 E4 A4
+    ['A2', 4, 2, 'bass', 5],
+    ['E3', 4, 2, 'bass', 1],
+    ['A4', 4, 2, 'treble', 1],
+    ['C4', 6, 0.5, 'treble', 1],
+    ['E4', 6.5, 0.5, 'treble', 2],
+    ['A4', 7, 1, 'treble', 4],
+    // Measure 3: B4 | E4 G#4 B4
+    ['E2', 8, 2, 'bass', 5],
+    ['E3', 8, 2, 'bass', 1],
+    ['B4', 8, 2, 'treble', 5],
+    ['E4', 10, 0.5, 'treble', 1],
+    ['G#4', 10.5, 0.5, 'treble', 2],
+    ['B4', 11, 1, 'treble', 4],
+    // Measure 4: C5 | E4
+    ['A2', 12, 3, 'bass', 5],
+    ['E3', 12, 3, 'bass', 1],
+    ['C5', 12, 3, 'treble', 5],
+    ['E4', 15, 1, 'treble', 1],
+
+    // System 2 (Measures 5-8): Opening repeat & cadence to A
+    // Measure 5
+    ['E5', 16, 0.5, 'treble', 5],
+    ['D#5', 16.5, 0.5, 'treble', 4],
+    ['E5', 17, 0.5, 'treble', 5],
+    ['D#5', 17.5, 0.5, 'treble', 4],
+    ['E5', 18, 0.5, 'treble', 5],
+    ['B4', 18.5, 0.5, 'treble', 2],
+    ['D5', 19, 0.5, 'treble', 4],
+    ['C5', 19.5, 0.5, 'treble', 3],
+    // Measure 6
+    ['A2', 20, 2, 'bass', 5],
+    ['E3', 20, 2, 'bass', 1],
+    ['A4', 20, 2, 'treble', 1],
+    ['C4', 22, 0.5, 'treble', 1],
+    ['E4', 22.5, 0.5, 'treble', 2],
+    ['A4', 23, 1, 'treble', 4],
+    // Measure 7
+    ['E2', 24, 2, 'bass', 5],
+    ['E3', 24, 2, 'bass', 1],
+    ['B4', 24, 2, 'treble', 5],
+    ['E4', 26, 0.5, 'treble', 1],
+    ['C5', 26.5, 0.5, 'treble', 4],
+    ['B4', 27, 1, 'treble', 3],
+    // Measure 8
+    ['A2', 28, 4, 'bass', 5],
+    ['E3', 28, 4, 'bass', 1],
+    ['A4', 28, 4, 'treble', 2],
+
+    // System 3 (Measures 9-12): Bright B-section melody
+    // Measure 9: B4 C5 D5 E5 (C major)
+    ['C3', 32, 4, 'bass', 5],
+    ['G3', 32, 4, 'bass', 1],
+    ['B4', 32, 1, 'treble', 1],
+    ['C5', 33, 1, 'treble', 2],
+    ['D5', 34, 1, 'treble', 3],
+    ['E5', 35, 1, 'treble', 4],
+    // Measure 10: G4 F5 E5 D5 (G major)
+    ['G2', 36, 4, 'bass', 5],
+    ['D3', 36, 4, 'bass', 1],
+    ['G4', 36, 1, 'treble', 1],
+    ['F5', 37, 1, 'treble', 5],
+    ['E5', 38, 1, 'treble', 4],
+    ['D5', 39, 1, 'treble', 3],
+    // Measure 11: F4 E5 D5 C5 (A minor)
+    ['A2', 40, 4, 'bass', 5],
+    ['E3', 40, 4, 'bass', 1],
+    ['F4', 40, 1, 'treble', 1],
+    ['E5', 41, 1, 'treble', 5],
+    ['D5', 42, 1, 'treble', 4],
+    ['C5', 43, 1, 'treble', 3],
+    // Measure 12: E4 D5 C5 B4 (E major)
+    ['E2', 44, 4, 'bass', 5],
+    ['E3', 44, 4, 'bass', 1],
+    ['E4', 44, 1, 'treble', 1],
+    ['D5', 45, 1, 'treble', 4],
+    ['C5', 46, 1, 'treble', 3],
+    ['B4', 47, 1, 'treble', 2],
+
+    // System 4 (Measures 13-16): Return to opening motif & warm finale
+    // Measure 13
+    ['E5', 48, 0.5, 'treble', 5],
+    ['D#5', 48.5, 0.5, 'treble', 4],
+    ['E5', 49, 0.5, 'treble', 5],
+    ['D#5', 49.5, 0.5, 'treble', 4],
+    ['E5', 50, 0.5, 'treble', 5],
+    ['B4', 50.5, 0.5, 'treble', 2],
+    ['D5', 51, 0.5, 'treble', 4],
+    ['C5', 51.5, 0.5, 'treble', 3],
+    // Measure 14
+    ['A2', 52, 2, 'bass', 5],
+    ['E3', 52, 2, 'bass', 1],
+    ['A4', 52, 2, 'treble', 1],
+    ['C4', 54, 0.5, 'treble', 1],
+    ['E4', 54.5, 0.5, 'treble', 2],
+    ['A4', 55, 1, 'treble', 4],
+    // Measure 15
+    ['E2', 56, 2, 'bass', 5],
+    ['E3', 56, 2, 'bass', 1],
+    ['B4', 56, 2, 'treble', 5],
+    ['E4', 58, 0.5, 'treble', 1],
+    ['C5', 58.5, 0.5, 'treble', 4],
+    ['B4', 59, 1, 'treble', 3],
+    // Measure 16: Final A minor resolution
+    ['A2', 60, 4, 'bass', 5],
+    ['E3', 60, 4, 'bass', 1],
+    ['A4', 60, 4, 'treble', 2],
+  ]),
+};
+
 export const SONG_LIBRARY: SheetSong[] = [
   SONG_TWINKLE,
   SONG_JINGLE_BELLS,
   SONG_ODE_TO_JOY,
+  SONG_FUR_ELISE_KIDS,
   SONG_CHORD_PROGRESSION,
   SONG_MINUET_G,
   SONG_PRELUDE_C,

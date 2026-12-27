@@ -7,6 +7,7 @@ import {
   getNoteColorStyle,
   getQmgColorForMidi,
 } from '../src/theme/noteColors';
+import { SONG_FUR_ELISE_KIDS, SONG_LIBRARY } from '../src/songs/library';
 
 const SR = 48000;
 
@@ -291,5 +292,50 @@ describe('Dec 27 Hardware Playtest Verification Suite', () => {
         expect(darkStyle.isAccidental).toBe(true);
       }
     }
+  });
+
+  test('4a. Für Elise Mid-Register Semitone Trill (E4-D#4-E4-D#4-E4-B3-D4-C4-A3): 9/9 exact recall with 0 octave/twelfth ghosts', () => {
+    const seq = [64, 63, 64, 63, 64, 59, 62, 60, 57];
+    const pcm = new Float32Array(Math.floor(2.8 * SR));
+    seq.forEach((m, i) => addPianoStrike(pcm, m, 0.2 + i * 0.22, 0.24, { amplitude: 0.32 }));
+    const res = feedEngine(pcm, 768);
+    expect(res.noteOns.map((e) => e.midi)).toEqual(seq);
+  });
+
+  test('4b. Cross-Hand Octave Isolation: solo low G3 when [G3,G4] is expected never double-counts G4, while G3+G4 detects both', () => {
+    // 1. Play ONLY low G3 while Score expects BOTH G3 & G4 -> must emit ONLY G3!
+    const soloG3 = new Float32Array(Math.floor(1.0 * SR));
+    addPianoStrike(soloG3, 55, 0.15, 0.55, { amplitude: 0.36 });
+    const detSolo = new AcousticPolyphonicEngine({ sampleRate: SR, hopSize: 768 });
+    detSolo.setExpectedMidis([55, 67]);
+    const soloOns: number[] = [];
+    for (let i = 0; i < soloG3.length; i += 768) {
+      for (const f of detSolo.processSamples(soloG3.subarray(i, Math.min(soloG3.length, i + 768)))) {
+        for (const ev of f.events) if (ev.type === 'noteOn') soloOns.push(ev.midi);
+      }
+    }
+    expect(soloOns).toEqual([55]);
+
+    // 2. Play BOTH G3 + G4 while Score expects [G3, G4] -> must emit BOTH!
+    const bothG = new Float32Array(Math.floor(1.0 * SR));
+    addPianoStrike(bothG, 55, 0.15, 0.55, { amplitude: 0.32 });
+    addPianoStrike(bothG, 67, 0.15, 0.55, { amplitude: 0.30 });
+    const detBoth = new AcousticPolyphonicEngine({ sampleRate: SR, hopSize: 768 });
+    detBoth.setExpectedMidis([55, 67]);
+    const bothOns: number[] = [];
+    for (let i = 0; i < bothG.length; i += 768) {
+      for (const f of detBoth.processSamples(bothG.subarray(i, Math.min(bothG.length, i + 768)))) {
+        for (const ev of f.events) if (ev.type === 'noteOn') bothOns.push(ev.midi);
+      }
+    }
+    expect(new Set(bothOns)).toEqual(new Set([55, 67]));
+  });
+
+  test('4c. Kid-Friendly Für Elise is registered in SONG_LIBRARY with iconic opening motif', () => {
+    expect(SONG_LIBRARY.some((s) => s.id === 'fur-elise-kids')).toBe(true);
+    const openingTreble = SONG_FUR_ELISE_KIDS.notes
+      .filter((n) => n.hand === 'treble' && n.beat <= 4.1)
+      .map((n) => n.name);
+    expect(openingTreble).toEqual(['E5', 'D#5', 'E5', 'D#5', 'E5', 'B4', 'D5', 'C5', 'A4']);
   });
 });
