@@ -6,6 +6,35 @@ import {
   MidiNoteEvent,
 } from '../../dsp/polyphonicDetector';
 
+export type VoiceFilterMode = 'auto' | 'strict' | 'off';
+
+/**
+ * Snapshot of the learned instrument's acoustic fingerprint passed into
+ * AcousticPolyphonicEngine to lock onto the player's instrument and reject nearby talking voices.
+ */
+export interface InstrumentLockProfile {
+  /** True once >= 3 clean solo instrument notes have been learned */
+  locked: boolean;
+  /** Number of clean instrument samples backing this lock */
+  sampleCount: number;
+  /** Learned bass (<= B3) physical harmonic ratios (h1 = 1.0) */
+  bassHarmonics: [number, number, number, number, number, number, number, number];
+  /** Learned treble (>= C4) physical harmonic ratios (h1 = 1.0) */
+  trebleHarmonics: [number, number, number, number, number, number, number, number];
+  /** Learned attack ramp duration in seconds (~0.006s percussive piano vs ~0.035s wind) */
+  attackSec: number;
+  /** True when the locked instrument is percussive (piano, guitar, harp, Rhodes) */
+  isPercussive: boolean;
+  /** Learned concert A4 tuning in Hz */
+  a4Hz: number;
+  /** Typical clean-note salience EMA on this instrument */
+  typicalSalience: number;
+  /** Typical clean-note 1f0 SNR in dB */
+  typicalSnrDb: number;
+  /** Friendly instrument label */
+  label: string;
+}
+
 /**
  * Future multi-instrument voice event contract.
  * Carries an 8-harmonic normalized timbre vector (`harmonicProfile`) and track ID
@@ -19,6 +48,10 @@ export interface DetectedVoiceEvent {
   onsetFluxDb: number;
   harmonicProfile: [number, number, number, number, number, number, number, number];
   instrumentTrackId: string;
+  /** Harmonic salience at detection time (for instrument loudness lock) */
+  salience?: number;
+  /** 1f0 local SNR in dB at detection time */
+  snrDb?: number;
 }
 
 export interface AcousticDebugCandidate {
@@ -39,6 +72,8 @@ export interface AcousticDebugFrame {
   rmsDb: number;
   noiseFloorDb: number;
   peakConfidence: number;
+  instrumentLocked?: boolean;
+  voiceRejectedCount?: number;
   candidates: AcousticDebugCandidate[];
 }
 
@@ -51,6 +86,7 @@ export interface CqtHarmonicConfig {
   maxPolyphony?: number; // default 6
   a4Hz?: number; // default 440
   echoGuard?: EchoGuardLevel;
+  voiceFilterMode?: VoiceFilterMode;
   /** Default instrument track ID emitted on DetectedVoiceEvent */
   instrumentTrackId?: string;
 }

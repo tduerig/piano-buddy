@@ -27,7 +27,10 @@ import {
   CqtVoiceNoteEvent,
   DetectedVoiceEvent,
   EchoGuardLevel,
+  InstrumentLockProfile,
+  VoiceFilterMode,
 } from './types';
+import { harmonicCosineSimilarity } from './instrumentProfile';
 
 const HARMONIC_WEIGHTS = [1.0, 0.78, 0.58, 0.42, 0.30, 0.22] as const;
 const WEIGHT_SUM_INV_POW = new Float32Array(7);
@@ -42,6 +45,9 @@ const WEIGHT_SUM_INV_POW = new Float32Array(7);
 const LOG_TO_DB = 20 / Math.LN10;
 const CENTS_TO_RATIO = Math.LN2 / 1200; // ~0.00057762265
 const MAX_PROFILE_HARMONICS = 8;
+const HIGH_BAND_GAIN_COMP = 1.545; // Matches half-Hann² 2048/4096 vs full-Hann² 8192 gain ratio
+const VOCAL_FUND_MIN_MIDI = 42; // F#2 (~92.5 Hz): below this (C2-F2, 65-87 Hz) is sub-bass piano, not conversational speech
+const VOCAL_FUND_MAX_MIDI = 67; // G4 (~392 Hz): covers male, female & child conversational speech fundamentals
 const NOMINAL_INHARMONICITY_B = 0.00018; // Centered in [0, 0.0004] -> ±25¢ covers piano, strings, guitar, winds
 const HARMONIC_DELTAS_DOWN = [12, 19, 24, 28, 31, 34, 36] as const;
 const SUB_DELTAS_OCT_TWELFTH = [12, 19] as const;
@@ -65,6 +71,14 @@ interface RawCandidate {
   matchedHarmonics: number;
   oddEnergy: number;
   evenEnergy: number;
+  /** Un-tilted same-window upper formant ratio (H4..H7)/(H1+H2); low on instruments, high on spoken vowels */
+  formantRatio: number;
+  /** Un-tilted max(H4..H7)/max(H1,H2); >0.95 indicates a strong vocal tract formant bulge */
+  maxUpperOverBase: number;
+  /** Peak-to-flank sharpness across ±2 CQT bins on 2f0/3f0 (high = stationary string/pipe, low = gliding speech chirp) */
+  harmonicSharpness: number;
+  /** Cosine similarity (0..1) of un-tilted harmonics vs the locked instrument profile */
+  timbreSimilarity: number;
   partials: Float32Array; // length 8
   partialBins: Float32Array; // length 8
 }
@@ -88,6 +102,13 @@ interface VoiceTracker {
   prev2RawF0: number;
   prevSal: number;
   prev2Sal: number;
+  /** Multi-frame pitch-stability & speech-glide tracking during pending onset confirmation */
+  firstPendingCents: number;
+  prevPendingCents: number;
+  pendingMaxStepCents: number;
+  pendingPeakFluxDb: number;
+  pendingPrevFast: number;
+  pendingSwellFrames: number;
   inAttack: boolean;
   hasDecayed: boolean;
   lastConfidence: number;
@@ -106,9 +127,11 @@ interface VoiceTracker {
  * 3. Joint KL-divergence (β=1) Sparse Harmonic Decomposition (Mauch/Dixon + Dessein/Cont) +
  *    Benetos/Dixon uncollided-partial verification for simultaneous octaves (12st), twelfths (19st) & 7ths
  * 4. Weak-1f0 acceptance (SNR >= +6.8 dB even when E(2f0) > E(1f0)) + C2 subharmonic guard
- * 5. Differential-flux staggered chord detection (eliminates 20-70ms human hand-stagger dead zone)
- * 6. Raw-envelope + whitened per-note +4.5 dB re-strike detection for repeated chords & notes
- * 7. Emits structured DetectedVoiceEvent with 8-harmonic normalized timbre vector for future track separation
+ * 5. Universal speech-vs-instrument discrimination (pitch-glide/jitter guard, vocal F1/F2 formant bulge,
+ *    harmonic chirp-smearing sharpness) + Learned Instrument Lock (timbre, attack, loudness & A4 grid)
+ * 6. Differential-flux staggered chord detection (eliminates 20-70ms human hand-stagger dead zone)
+ * 7. Raw-envelope + whitened per-note +4.5 dB re-strike detection for repeated chords & notes
+ * 8. Emits structured DetectedVoiceEvent with 8-harmonic normalized timbre vector for future track separation
  */
 export class AcousticPolyphonicEngine {
   public readonly sampleRate: number;
@@ -118,12 +141,15 @@ export class AcousticPolyphonicEngine {
   public readonly maxMidi: number;
   public readonly maxPolyphony: number;
   public readonly echoGuard: EchoGuardLevel;
+  public voiceFilterMode: VoiceFilterMode;
   public readonly instrumentTrackId: string;
 
   private readonly cqt: LogFreqCqtAnalyzer;
   private readonly sparseSolver: SparseHarmonicSolver;
   private readonly numNotes: number;
   private readonly a4Hz: number;
+  private instrumentLock: InstrumentLockProfile | null = null;
+  private lockA4CentsOffset = 0;
 
   // Ring buffer holding latest 8192 samples (for low-FFT 8192 + high-FFT 2048)
   private readonly ringBuf: Float32Array;
@@ -146,6 +172,7 @@ export class AcousticPolyphonicEngine {
   private readonly jointActivations: Float32Array;
   private readonly jointUncollided: Float32Array;
   private readonly envScratch: Float32Array;
+  private readonly untiltScratch: Float32Array;
   private readonly prePartialPool: Float32Array[];
   private readonly preBinPool: Float32Array[];
   private readonly expectedMidiMask: Uint8Array;
@@ -175,6 +202,7 @@ export class AcousticPolyphonicEngine {
     this.maxPolyphony = config.maxPolyphony ?? 6;
     this.a4Hz = config.a4Hz ?? 440;
     this.echoGuard = config.echoGuard ?? 'standard';
+    this.voiceFilterMode = config.voiceFilterMode ?? 'auto';
     this.instrumentTrackId = config.instrumentTrackId ?? 'piano-acoustic-0';
 
     this.cqt = new LogFreqCqtAnalyzer(this.sampleRate, this.a4Hz, this.hopSize);
@@ -204,6 +232,7 @@ export class AcousticPolyphonicEngine {
     this.jointActivations = new Float32Array(this.numNotes);
     this.jointUncollided = new Float32Array(this.numNotes);
     this.envScratch = new Float32Array(MAX_PROFILE_HARMONICS);
+    this.untiltScratch = new Float32Array(MAX_PROFILE_HARMONICS);
     this.expectedMidiMask = new Uint8Array(this.numNotes);
     this.pickedMask = new Uint8Array(this.numNotes);
     this.pass0Mask = new Uint8Array(this.numNotes);
@@ -240,6 +269,10 @@ export class AcousticPolyphonicEngine {
       matchedHarmonics: 0,
       oddEnergy: 0,
       evenEnergy: 0,
+      formantRatio: 0,
+      maxUpperOverBase: 0,
+      harmonicSharpness: 1,
+      timbreSimilarity: 1,
       partials,
       partialBins,
     });
@@ -286,6 +319,12 @@ export class AcousticPolyphonicEngine {
       prev2RawF0: 0,
       prevSal: 0,
       prev2Sal: 0,
+      firstPendingCents: 0,
+      prevPendingCents: 0,
+      pendingMaxStepCents: 0,
+      pendingPeakFluxDb: 0,
+      pendingPrevFast: 0,
+      pendingSwellFrames: 0,
       inAttack: false,
       hasDecayed: false,
       lastConfidence: 0,
@@ -315,6 +354,26 @@ export class AcousticPolyphonicEngine {
     blend = 0.28,
   ): void {
     this.sparseSolver.setLearnedTemplates(bass, treble, blend);
+  }
+
+  /**
+   * Locks detection onto the player's learned instrument (timbre, attack style, loudness & A4 grid)
+   * so nearby talking voices and non-instrument chatter are filtered out cleanly.
+   */
+  public setInstrumentLock(lock: InstrumentLockProfile | null, mode?: VoiceFilterMode): void {
+    this.instrumentLock = lock && lock.locked ? lock : null;
+    if (this.instrumentLock) {
+      this.lockA4CentsOffset = 1200 * Math.log2(this.instrumentLock.a4Hz / this.a4Hz);
+    } else {
+      this.lockA4CentsOffset = 0;
+    }
+    if (mode !== undefined) {
+      this.voiceFilterMode = mode;
+    }
+  }
+
+  public setVoiceFilterMode(mode: VoiceFilterMode): void {
+    this.voiceFilterMode = mode;
   }
 
   public reset(): void {
@@ -555,8 +614,84 @@ export class AcousticPolyphonicEngine {
     }
 
     // Upper-register guard: require either 2+ harmonics or clean high-SNR fundamental (>= +12 dB)
+    // For extreme top octave (>= C#6 / 1109 Hz, where glass clinks live), require clean SNR & on-grid pitch!
     if (midi >= 72 && matchedHarmonics < 2 && f0SnrDb < 12.0) {
       return null;
+    }
+    if (midi >= 85 && !isActive && this.voiceFilterMode !== 'off') {
+      if (f0SnrDb < 14.0 || Math.abs(centsOffset) > 20) return null;
+    }
+
+    // --- Speech-vs-Instrument Spectral Features (vocal fundamental zone C2..G4, zero GC) ---
+    let formantRatio = 0;
+    let maxUpperOverBase = 0;
+    let harmonicSharpness = 1.0;
+    let timbreSimilarity = 1.0;
+
+    if (midi <= VOCAL_FUND_MAX_MIDI) {
+      // Un-tilt partials using same-window 1f0 reference (max(f0Energy, fastPreview)) so
+      // early bass piano attack frames NEVER look formant-bulgy before the 8192 window settles!
+      const tiltArr = cqt.tiltComp;
+      const b0Int = Math.round(bExact);
+      const t0 =
+        (b0Int >= 0 && b0Int < CQT_NUM_BINS ? Math.max(1e-6, tiltArr[b0Int]) : 1.0) /
+        (b0Int >= 104 ? HIGH_BAND_GAIN_COMP : 1.0);
+      const fastF0 = Math.max(
+        cqt.fastPreview[c0 - 1],
+        cqt.fastPreview[c0],
+        cqt.fastPreview[c0 + 1],
+      );
+      // Compare low-band 1f0 against fastPreview (which uses the exact same 2048 window as high partials!)
+      const ref1f0 = Math.max(f0Energy, fastF0 * 0.92) / t0;
+      const invBase = ref1f0 > 1e-6 ? 1 / ref1f0 : 0;
+      const u = this.untiltScratch;
+      u[0] = 1.0;
+      for (let k = 1; k < MAX_PROFILE_HARMONICS; k++) {
+        const bk = Math.round(partialBins[k]);
+        if (bk >= 1 && bk < CQT_NUM_BINS - 1 && partials[k] > 0) {
+          const tk = Math.max(1e-6, tiltArr[bk]) / (bk >= 104 ? HIGH_BAND_GAIN_COMP : 1.0);
+          u[k] = (partials[k] / tk) * invBase;
+        } else {
+          u[k] = 0;
+        }
+      }
+
+      const base12 = 1.0 + u[1];
+      const maxBase12 = u[1] > 1.0 ? u[1] : 1.0;
+      // For female/child vocal pitches (F3..G4, 175-392 Hz), F1 (530-730 Hz) lands directly on H3 (u[2])!
+      // Include excess H3 above normal instrument bounds (1.15) into formant anomaly detection.
+      const h3Excess = midi >= 53 && u[2] > 1.15 ? u[2] - 0.85 : 0;
+      const upperSum = u[3] + u[4] + u[5] + u[6] + h3Excess;
+      const upperMax = Math.max(u[3], u[4], u[5], u[6], midi >= 53 ? u[2] * 0.82 : 0);
+      formantRatio = upperSum / base12;
+      maxUpperOverBase = upperMax / maxBase12;
+
+      // Measure harmonic chirp-smearing sharpness on partials >= 225 Hz (hb >= 58, where ±2 CQT bins
+      // exceeds the 8192 Hann mainlobe width so stationary bass notes like C2/D2 never look broad!)
+      let sharpSum = 0;
+      let sharpCount = 0;
+      for (let hIdx = 1; hIdx <= 3; hIdx++) {
+        const hb = Math.round(partialBins[hIdx]);
+        if (hb >= 58 && hb + 2 < CQT_NUM_BINS && partials[hIdx] > 0.001) {
+          const pk = raw[hb];
+          if (pk > 1e-6) {
+            const flank = 0.5 * (raw[hb - 2] + raw[hb + 2]);
+            const sh = 1 - flank / pk;
+            sharpSum += sh > 0 ? (sh < 1 ? sh : 1) : 0;
+            sharpCount++;
+          }
+        }
+      }
+      if (sharpCount > 0) {
+        harmonicSharpness = sharpSum / sharpCount;
+      }
+
+      // If locked onto an instrument, measure cosine similarity against that register's timbre!
+      if (this.instrumentLock && this.instrumentLock.locked) {
+        const refTmpl =
+          midi <= 59 ? this.instrumentLock.bassHarmonics : this.instrumentLock.trebleHarmonics;
+        timbreSimilarity = harmonicCosineSimilarity(u, refTmpl, 6);
+      }
     }
 
     // Normalize harmonic summation gently so 6-harmonic true fundamentals beat 3-harmonic octaves,
@@ -580,6 +715,10 @@ export class AcousticPolyphonicEngine {
     out.matchedHarmonics = matchedHarmonics;
     out.oddEnergy = oddEnergy;
     out.evenEnergy = evenEnergy;
+    out.formantRatio = formantRatio;
+    out.maxUpperOverBase = maxUpperOverBase;
+    out.harmonicSharpness = harmonicSharpness;
+    out.timbreSimilarity = timbreSimilarity;
     return out;
   }
 
@@ -1336,9 +1475,13 @@ export class AcousticPolyphonicEngine {
     const activeNotes: ActiveDetectedNote[] = [];
     const voices: DetectedVoiceEvent[] = [];
     let peakConfidence = 0;
+    let voiceRejectedCount = 0;
 
     // Release grace ~55ms (at least 3 frames) so fundamentals like F3 never flicker off while ringing
     const releaseGraceFrames = Math.max(3, Math.round(55 / this.hopMs));
+    const voiceFilterOn = this.voiceFilterMode !== 'off';
+    const isStrictVoice = this.voiceFilterMode === 'strict';
+    const activeLock = voiceFilterOn && this.instrumentLock?.locked ? this.instrumentLock : null;
 
     for (let i = 0; i < this.numNotes; i++) {
       const midi = this.minMidi + i;
@@ -1490,46 +1633,7 @@ export class AcousticPolyphonicEngine {
         }
 
         if (!tr.active) {
-          // Prevent high-register overtone (e.g. D6 = 3*G4) from single-frame fast-latching
-          // while G4 is still confirming its 2nd frame!
-          let hasUnconfirmedLowerParent = false;
-          if (midi >= 79) {
-            for (let ud = 0; ud < UPPER_PARENT_DELTAS.length; ud++) {
-              const subDelta = UPPER_PARENT_DELTAS[ud];
-              const pIdx = i - subDelta;
-              if (pIdx >= 0 && (pickedByIdx[pIdx] !== null || this.trackers[pIdx].active)) {
-                if (!this.isConfirmedHarmonicVoice(pIdx, i, subDelta, cqt)) {
-                  hasUnconfirmedLowerParent = true;
-                  break;
-                }
-              }
-            }
-          }
-
-          // Single-frame fast-transient latch for upper notes (C5–C7) & strong crisp strikes!
-          const fastUpperLatch =
-            midi >= 72 &&
-            !hasEmergingBassSub &&
-            !hasUnconfirmedLowerParent &&
-            ((cand.f0SnrDb >= 14.0 && cand.matchedHarmonics >= 1) ||
-              (cand.f0SnrDb >= 10.0 && cand.matchedHarmonics >= 2));
-
-          const fastCrispStrike =
-            !hasEmergingBassSub &&
-            !hasUnconfirmedLowerParent &&
-            cand.f0SnrDb >= 16.0 &&
-            cand.matchedHarmonics >= 3 &&
-            cand.fluxDb >= 5.0 &&
-            Math.abs(cand.centsOffset) <= 18;
-
-          const reqConfirmFrames = hasEmergingBassSub
-            ? Math.max(6, Math.round(96 / this.hopMs))
-            : midi < 48 && cand.f0SnrDb < 14.0
-              ? Math.max(3, Math.round(40 / this.hopMs))
-              : Math.max(2, Math.round(24 / this.hopMs));
-
-          // Guard against weak echo rebound shortly after noteOff (include fastPreview flux so
-          // genuine common-tone chord re-entries like D3 in Dm7->G7 aren't mistaken for room echoes!)
+          // Track multi-frame pitch stability, envelope swell, and peak attack flux during pending confirmation!
           const c0Echo = (midi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
           const echoCurFast = Math.max(
             cqt.fastPreview[c0Echo - 1],
@@ -1543,6 +1647,249 @@ export class AcousticPolyphonicEngine {
           );
           const echoFastFlux =
             echoPrevFast > 1e-5 ? LOG_TO_DB * Math.log((echoCurFast + 1e-5) / (echoPrevFast + 1e-5)) : 0;
+          const curOnsetFlux = Math.max(cand.fluxDb, echoFastFlux);
+
+          if (tr.presentFrames === 1) {
+            tr.firstPendingCents = cand.centsOffset;
+            tr.prevPendingCents = cand.centsOffset;
+            tr.pendingMaxStepCents = 0;
+            tr.pendingPeakFluxDb = curOnsetFlux;
+            tr.pendingPrevFast = echoCurFast;
+            tr.pendingSwellFrames = 0;
+          } else {
+            const stepCents = Math.abs(cand.centsOffset - tr.prevPendingCents);
+            if (stepCents > tr.pendingMaxStepCents) tr.pendingMaxStepCents = stepCents;
+            tr.prevPendingCents = cand.centsOffset;
+            if (curOnsetFlux > tr.pendingPeakFluxDb) tr.pendingPeakFluxDb = curOnsetFlux;
+            // Only measure upward syllable swell AFTER frame 2 (>32ms, once the 42ms high Hann window
+            // has already filled from a percussive strike!). Piano hammers are flat/falling by frame 3+;
+            // rounded spoken syllables keep swelling upward across frames 3, 4, 5!
+            if (tr.presentFrames >= 3 && echoCurFast > tr.pendingPrevFast * 1.12) {
+              tr.pendingSwellFrames++;
+            }
+            tr.pendingPrevFast = echoCurFast;
+          }
+
+          // --- Universal Speech-vs-Instrument & Learned Instrument Lock Gate (Vocal Band C2..G4) ---
+          let blockedAsVoice = false;
+          let voiceBlockReason = '';
+          let extraVoiceFrames = 0;
+          const isExpectedNote = this.expectedMidiMask[i] === 1;
+          const isPolyChord = picked.length >= 2;
+
+          if (
+            voiceFilterOn &&
+            midi >= VOCAL_FUND_MIN_MIDI &&
+            midi <= VOCAL_FUND_MAX_MIDI &&
+            !isExpectedNote
+          ) {
+            const totalDrift = Math.abs(cand.centsOffset - tr.firstPendingCents);
+            const maxAllowedStep = isStrictVoice ? 5.2 : isPolyChord ? (activeLock ? 9.5 : 14.0) : 6.8;
+            const maxAllowedDrift = isStrictVoice ? 7.5 : isPolyChord ? (activeLock ? 13.0 : 18.0) : 9.8;
+
+            // 1. Pitch-glide / glottal-jitter rejection: real instruments hold a locked pitch;
+            //    conversational voices glide 8-35¢/hop across syllables!
+            if (
+              tr.presentFrames >= 2 &&
+              (tr.pendingMaxStepCents > maxAllowedStep || totalDrift > maxAllowedDrift)
+            ) {
+              blockedAsVoice = true;
+              voiceBlockReason = `Voice glide (Δ${Math.round(Math.max(tr.pendingMaxStepCents, totalDrift))}¢)`;
+              tr.presentFrames = 1;
+              tr.firstPendingCents = cand.centsOffset;
+              tr.prevPendingCents = cand.centsOffset;
+              tr.pendingMaxStepCents = 0;
+              tr.pendingSwellFrames = 0;
+            }
+
+            // 2. Vocal tract F1/F2 formant bulge (H3..H7 towering above H1/H2).
+            //    In polyphonic chords (>=2 notes), upper chord tones can sit on H3..H6, so raise bar cleanly!
+            const formantLim = isPolyChord
+              ? isStrictVoice
+                ? 1.10
+                : activeLock
+                  ? 1.18
+                  : 1.55
+              : isStrictVoice
+                ? 0.72
+                : 0.88;
+            const upperMaxLim = isPolyChord
+              ? isStrictVoice
+                ? 1.05
+                : activeLock
+                  ? 1.12
+                  : 1.40
+              : isStrictVoice
+                ? 0.74
+                : 0.86;
+            const isFormantBulge =
+              cand.formantRatio > formantLim || cand.maxUpperOverBase > upperMaxLim;
+
+            // 3. Chirp-smeared / noisy harmonic flanks (only evaluate on solo/sparse frames so
+            //    dense chord intervals within ±67¢ never look "broad"!)
+            const isSmearedVoice =
+              !isPolyChord && cand.harmonicSharpness < (isStrictVoice ? 0.54 : 0.44);
+
+            // 4. Rounded syllable swell (still climbing past 48ms after Hann window filled)
+            const isSyllableSwell = !isPolyChord && tr.pendingSwellFrames >= 2;
+
+            if (!blockedAsVoice && isFormantBulge) {
+              // Strong vocal formant bulge: demand >= 80ms rock-steady hold (<= 4¢ step / <= 5.5¢ drift)!
+              extraVoiceFrames = Math.max(extraVoiceFrames, Math.max(5, Math.round(80 / this.hopMs)));
+              if (tr.presentFrames >= 2 && (tr.pendingMaxStepCents > 4.0 || totalDrift > 5.5)) {
+                blockedAsVoice = true;
+                voiceBlockReason = `Voice formant (${cand.formantRatio.toFixed(2)})`;
+                tr.presentFrames = 1;
+                tr.firstPendingCents = cand.centsOffset;
+                tr.prevPendingCents = cand.centsOffset;
+                tr.pendingMaxStepCents = 0;
+                tr.pendingSwellFrames = 0;
+              }
+            } else if (!blockedAsVoice && isSmearedVoice) {
+              extraVoiceFrames = Math.max(extraVoiceFrames, Math.max(4, Math.round(64 / this.hopMs)));
+              if (tr.presentFrames >= 2 && (tr.pendingMaxStepCents > 4.2 || totalDrift > 5.5)) {
+                blockedAsVoice = true;
+                voiceBlockReason = `Broad speech peak (${cand.harmonicSharpness.toFixed(2)})`;
+                tr.presentFrames = 1;
+                tr.firstPendingCents = cand.centsOffset;
+                tr.prevPendingCents = cand.centsOffset;
+                tr.pendingMaxStepCents = 0;
+                tr.pendingSwellFrames = 0;
+              }
+            }
+
+            // 5. Learned Instrument Lock ("Find the instrument once and stick to it!")
+            if (!blockedAsVoice && activeLock) {
+              const centsFromLockedGrid = Math.abs(cand.centsOffset - this.lockA4CentsOffset);
+              const offLockedGrid = centsFromLockedGrid > (isStrictVoice ? 14 : 19);
+              const simLim = isPolyChord
+                ? isStrictVoice
+                  ? 0.78
+                  : 0.72
+                : isStrictVoice
+                  ? 0.85
+                  : 0.78;
+              const timbreMismatch = cand.timbreSimilarity < simLim;
+              const swellVsPercussive = activeLock.isPercussive && isSyllableSwell;
+              // Even when a piano note is ringing (picked.length === 2), reject quiet voices far below the piano!
+              const quietVsInstrument =
+                picked.length <= 2 &&
+                activeLock.typicalSalience > 0.015 &&
+                cand.salience < activeLock.typicalSalience * (isStrictVoice ? 0.36 : 0.28);
+
+              const lockStrikes =
+                (offLockedGrid ? 1 : 0) +
+                (timbreMismatch ? 1 : 0) +
+                (swellVsPercussive ? 1 : 0) +
+                (quietVsInstrument ? 1 : 0) +
+                (isFormantBulge ? 2 : 0) +
+                (isSmearedVoice ? 1 : 0);
+
+              if (lockStrikes >= 2) {
+                extraVoiceFrames = Math.max(extraVoiceFrames, Math.max(6, Math.round(96 / this.hopMs)));
+                if (
+                  (isFormantBulge && timbreMismatch) ||
+                  (lockStrikes >= 3 && (isFormantBulge || isSmearedVoice || offLockedGrid || quietVsInstrument)) ||
+                  (tr.presentFrames >= 2 && (tr.pendingMaxStepCents > 3.5 || totalDrift > 4.8))
+                ) {
+                  blockedAsVoice = true;
+                  voiceBlockReason = `Non-instrument (${activeLock.label} lock)`;
+                  tr.presentFrames = 1;
+                  tr.firstPendingCents = cand.centsOffset;
+                  tr.prevPendingCents = cand.centsOffset;
+                  tr.pendingMaxStepCents = 0;
+                  tr.pendingSwellFrames = 0;
+                }
+              } else if (lockStrikes === 1 && picked.length <= 2) {
+                extraVoiceFrames = Math.max(extraVoiceFrames, Math.max(4, Math.round(64 / this.hopMs)));
+                if (tr.presentFrames >= 2 && (tr.pendingMaxStepCents > 4.2 || totalDrift > 5.8)) {
+                  blockedAsVoice = true;
+                  voiceBlockReason = `Voice drift (${activeLock.label} lock)`;
+                  tr.presentFrames = 1;
+                  tr.firstPendingCents = cand.centsOffset;
+                  tr.prevPendingCents = cand.centsOffset;
+                  tr.pendingMaxStepCents = 0;
+                  tr.pendingSwellFrames = 0;
+                }
+              }
+            } else if (!blockedAsVoice && !isPolyChord) {
+              // Before instrument lock: require 4 steady frames (~64ms) for solo vocal-band notes
+              // that sit off-grid (>16¢) or swell past frame 3, while crisp centered piano notes stay 2 frames!
+              if (Math.abs(cand.centsOffset) > 16 || isSyllableSwell) {
+                extraVoiceFrames = Math.max(extraVoiceFrames, Math.max(4, Math.round(64 / this.hopMs)));
+              }
+            }
+          }
+
+          if (blockedAsVoice) {
+            voiceRejectedCount++;
+            if (debugCandidates.length < 10) {
+              debugCandidates.push({
+                midi: cand.midi,
+                name: midiToName(cand.midi),
+                freqHz: Math.round(cand.freqHz * 10) * 0.1,
+                snrDb: Math.round(cand.f0SnrDb * 10) * 0.1,
+                salience: Math.round(cand.salience * 10000) * 0.0001,
+                onsetFluxDb: Math.round(tr.pendingPeakFluxDb * 10) * 0.1,
+                accepted: false,
+                reason: voiceBlockReason || 'Voice rejected',
+              });
+            }
+          }
+
+          // Prevent an overtone (e.g. D3 = 2*D2, D6 = 3*G4) from confirming BEFORE its already-picked
+          // lower fundamental finishes confirming!
+          let hasUnconfirmedLowerParent = false;
+          if (midi >= 48 && !isExpectedNote) {
+            const maxUd = midi >= 79 ? UPPER_PARENT_DELTAS.length : 1; // check 12st octave for all notes; 12/19/24 for >= G5
+            for (let ud = 0; ud < maxUd; ud++) {
+              const subDelta = UPPER_PARENT_DELTAS[ud];
+              const pIdx = i - subDelta;
+              if (
+                pIdx >= 0 &&
+                ((pickedByIdx[pIdx] !== null && !this.trackers[pIdx].active) ||
+                  (midi >= 79 && (pickedByIdx[pIdx] !== null || this.trackers[pIdx].active)))
+              ) {
+                if (!this.isConfirmedHarmonicVoice(pIdx, i, subDelta, cqt)) {
+                  hasUnconfirmedLowerParent = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          // Single-frame fast-transient latch for upper notes (C5–C6; >= C#6 requires 2 harmonics to reject glass clinks!)
+          const fastUpperLatch =
+            !blockedAsVoice &&
+            midi >= 72 &&
+            !hasEmergingBassSub &&
+            !hasUnconfirmedLowerParent &&
+            (midi <= 84
+              ? (cand.f0SnrDb >= 14.0 && cand.matchedHarmonics >= 1) ||
+                (cand.f0SnrDb >= 10.0 && cand.matchedHarmonics >= 2)
+              : cand.f0SnrDb >= 12.0 && cand.matchedHarmonics >= 2);
+
+          // Vocal-band notes (F#2..G4) & C2-D2 rumble zone MUST confirm across >= 2 frames when voiceFilterOn so pitch glide/sweep is checked!
+          const fastCrispStrike =
+            !blockedAsVoice &&
+            (!voiceFilterOn || (midi > 38 && midi < VOCAL_FUND_MIN_MIDI) || midi > VOCAL_FUND_MAX_MIDI || isExpectedNote) &&
+            !hasEmergingBassSub &&
+            !hasUnconfirmedLowerParent &&
+            cand.f0SnrDb >= 16.0 &&
+            cand.matchedHarmonics >= 3 &&
+            cand.fluxDb >= 5.0 &&
+            Math.abs(cand.centsOffset) <= 18;
+
+          const baseConfirmFrames =
+            hasEmergingBassSub || hasUnconfirmedLowerParent
+              ? Math.max(6, Math.round(96 / this.hopMs))
+              : midi < 48 && cand.f0SnrDb < 14.0
+                ? Math.max(3, Math.round(40 / this.hopMs))
+                : Math.max(2, Math.round(24 / this.hopMs));
+          const reqConfirmFrames =
+            extraVoiceFrames > baseConfirmFrames ? extraVoiceFrames : baseConfirmFrames;
+
+          // Guard against weak echo rebound shortly after noteOff
           const sinceOff = timeMs - tr.lastNoteOffMs;
           const isEchoRebound =
             sinceOff < (this.echoGuard === 'strong' ? 560 : 400) &&
@@ -1551,7 +1898,36 @@ export class AcousticPolyphonicEngine {
                 (this.echoGuard === 'strong' ? 0.62 : cand.f0SnrDb >= 7.5 ? 0.22 : 0.34) &&
             Math.max(cand.fluxDb, echoFastFlux) < 4.2;
 
-          if (!isEchoRebound && (fastUpperLatch || fastCrispStrike || tr.presentFrames >= reqConfirmFrames)) {
+          const lowSweepDrift = Math.abs(cand.centsOffset - tr.firstPendingCents);
+          const isLowSweep =
+            voiceFilterOn &&
+            midi <= 38 &&
+            !isExpectedNote &&
+            tr.presentFrames >= 2 &&
+            (tr.pendingMaxStepCents > 10.5 || lowSweepDrift > 14.0);
+          if (isLowSweep) {
+            tr.presentFrames = 1;
+            tr.firstPendingCents = cand.centsOffset;
+            tr.prevPendingCents = cand.centsOffset;
+            tr.pendingMaxStepCents = 0;
+            tr.pendingSwellFrames = 0;
+          }
+          const isLowRumbleThump =
+            isLowSweep ||
+            (voiceFilterOn &&
+              midi <= 38 &&
+              !isExpectedNote &&
+              (cand.matchedHarmonics < 3 ||
+                cand.f0SnrDb < 10.5 ||
+                cand.formantRatio > 0.90 ||
+                cand.maxUpperOverBase > 0.88));
+
+          if (
+            !blockedAsVoice &&
+            !isLowRumbleThump &&
+            !isEchoRebound &&
+            (fastUpperLatch || fastCrispStrike || tr.presentFrames >= reqConfirmFrames)
+          ) {
             tr.active = true;
             tr.onsetTimeMs = timeMs;
             tr.lastOnsetMs = timeMs;
@@ -1568,9 +1944,11 @@ export class AcousticPolyphonicEngine {
               midi,
               freqHz: cand.freqHz,
               confidence: conf,
-              onsetFluxDb: cand.fluxDb,
+              onsetFluxDb: Math.max(cand.fluxDb, tr.pendingPeakFluxDb),
               harmonicProfile: profile,
               instrumentTrackId: this.instrumentTrackId,
+              salience: cand.salience,
+              snrDb: cand.f0SnrDb,
             };
             events.push({
               type: 'noteOn',
@@ -1772,6 +2150,8 @@ export class AcousticPolyphonicEngine {
                 onsetFluxDb: Math.max(cand.fluxDb, f0JumpDb),
                 harmonicProfile: profile,
                 instrumentTrackId: this.instrumentTrackId,
+                salience: cand.salience,
+                snrDb: cand.f0SnrDb,
               };
               events.push({
                 type: 'noteOn',
@@ -1836,6 +2216,8 @@ export class AcousticPolyphonicEngine {
           onsetFluxDb: tr.lastFluxDb,
           harmonicProfile: tr.lastHarmonicProfile,
           instrumentTrackId: this.instrumentTrackId,
+          salience: cand ? cand.salience : tr.peakEnergy * 0.35,
+          snrDb: cand ? cand.f0SnrDb : undefined,
         });
       }
     }
@@ -1848,6 +2230,8 @@ export class AcousticPolyphonicEngine {
       rmsDb: Math.round(cqt.rmsDb * 10) / 10,
       noiseFloorDb: Math.round(cqt.noiseFloorDb * 10) / 10,
       peakConfidence: Number(peakConfidence.toFixed(2)),
+      instrumentLocked: Boolean(activeLock),
+      voiceRejectedCount,
       candidates: debugCandidates,
     };
 

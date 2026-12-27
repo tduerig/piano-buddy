@@ -16,6 +16,7 @@ export {
   InstrumentProfileLearner,
   classifyInstrumentTimbre,
   createDefaultInstrumentProfile,
+  harmonicCosineSimilarity,
 } from './instrumentProfile';
 export type {
   BackgroundAutoGainDecision,
@@ -34,5 +35,7 @@ export type {
   DetectedVoiceEvent,
   DspFrameSnapshot,
   EchoGuardLevel,
+  InstrumentLockProfile,
   MidiNoteEvent,
+  VoiceFilterMode,
 } from './types';

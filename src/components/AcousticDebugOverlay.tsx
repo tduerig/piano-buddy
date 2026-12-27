@@ -55,6 +55,14 @@ export const AcousticDebugOverlay: React.FC<AcousticDebugOverlayProps> = React.m
           🔬 Acoustic DSP Debug · {(sampleRate / 1000).toFixed(1)} kHz · {debug?.hopMs ?? 16}ms hop
         </Text>
         <View style={styles.headerMetrics}>
+          {debug?.instrumentLocked && (
+            <Text style={[styles.metricPill, { color: '#34D399' }]}>🔒 Lock</Text>
+          )}
+          {(debug?.voiceRejectedCount ?? 0) > 0 && (
+            <Text style={[styles.metricPill, { color: '#FBBF24' }]}>
+              🗣 -{debug?.voiceRejectedCount}
+            </Text>
+          )}
           <Text style={styles.metricPill}>RMS {Math.round(tel.rmsDb)} dB</Text>
           <Text style={styles.metricPill}>Floor {Math.round(tel.noiseFloorDb)} dB</Text>
           <Text style={styles.metricPill}>Conf {confPct}%</Text>

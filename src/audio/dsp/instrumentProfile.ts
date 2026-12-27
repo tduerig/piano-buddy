@@ -1,13 +1,14 @@
-import { DetectedVoiceEvent } from './types';
+import { DetectedVoiceEvent, InstrumentLockProfile } from './types';
 
 export type TimbreHarmonics6 = [number, number, number, number, number, number];
 export type TimbreHarmonics8 = [number, number, number, number, number, number, number, number];
 
 /**
  * Learned acoustic timbre & dynamics parameters extracted passively from live playing.
- * Drives BOTH:
- *  1) Adaptive harmonic dictionary blending in the KL-NMF polyphonic chord solver, and
- *  2) Real-time 6-harmonic additive re-synthesis on iOS, Android, and Web playback!
+ * Drives THREE real-time subsystems:
+ *  1) Adaptive harmonic dictionary blending in the KL-NMF polyphonic chord solver,
+ *  2) Learned Instrument Lock (sticking to the player's instrument & rejecting nearby talking voices),
+ *  3) Real-time 6-harmonic additive re-synthesis on iOS, Android, and Web playback!
  */
 export interface LearnedInstrumentProfile {
   /** Number of clean solo notes accumulated into this profile */
@@ -34,6 +35,12 @@ export interface LearnedInstrumentProfile {
   evenHarmonicRatio: number;
   /** Tracked concert pitch A4 in Hz (e.g. 434.5 .. 446.0 Hz) */
   a4Hz: number;
+  /** Typical clean-note harmonic salience EMA on this instrument */
+  typicalSalience: number;
+  /** Typical clean-note 1f0 SNR (dB) EMA on this instrument */
+  typicalSnrDb: number;
+  /** True once >= 3 clean notes have locked onto this instrument */
+  locked: boolean;
   /** Friendly human-readable timbre classification */
   label: string;
 }
@@ -71,8 +78,34 @@ export function createDefaultInstrumentProfile(a4Hz = 440): LearnedInstrumentPro
     brightness: 0.42,
     evenHarmonicRatio: 0.55,
     a4Hz: clampA4(a4Hz),
+    typicalSalience: 0.045,
+    typicalSnrDb: 18,
+    locked: false,
     label: 'Listening…',
   };
+}
+
+/**
+ * Cosine similarity (0..1) over the first 6 physical harmonics between an observed note
+ * and a reference instrument register profile. Zero allocations.
+ */
+export function harmonicCosineSimilarity(
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+  count = 6,
+): number {
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let k = 0; k < count; k++) {
+    const av = a[k] ?? 0;
+    const bv = b[k] ?? 0;
+    dot += av * bv;
+    normA += av * av;
+    normB += bv * bv;
+  }
+  const denom = Math.sqrt(normA * normB);
+  return denom > 1e-6 ? dot / denom : 0;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -188,6 +221,7 @@ export class InstrumentProfileLearner {
       synthHarmonics: initial?.synthHarmonics
         ? ([...initial.synthHarmonics] as TimbreHarmonics6)
         : ([...DEFAULT_CLASSIC_PIANO_SYNTH.harmonics] as TimbreHarmonics6),
+      locked: (initial?.sampleCount ?? 0) >= 3,
     };
   }
 
@@ -197,6 +231,26 @@ export class InstrumentProfileLearner {
       bassHarmonics: [...this.profile.bassHarmonics] as TimbreHarmonics8,
       trebleHarmonics: [...this.profile.trebleHarmonics] as TimbreHarmonics8,
       synthHarmonics: [...this.profile.synthHarmonics] as TimbreHarmonics6,
+    };
+  }
+
+  /**
+   * Produces the real-time InstrumentLockProfile snapshot consumed by AcousticPolyphonicEngine
+   * to stick to the player's learned instrument and reject nearby human voices.
+   */
+  public toLockProfile(): InstrumentLockProfile {
+    const p = this.profile;
+    return {
+      locked: p.sampleCount >= 3,
+      sampleCount: p.sampleCount,
+      bassHarmonics: [...p.bassHarmonics] as TimbreHarmonics8,
+      trebleHarmonics: [...p.trebleHarmonics] as TimbreHarmonics8,
+      attackSec: p.attackSec,
+      isPercussive: p.attackSec <= 0.017,
+      a4Hz: p.a4Hz,
+      typicalSalience: p.typicalSalience,
+      typicalSnrDb: p.typicalSnrDb,
+      label: p.label,
     };
   }
 
@@ -236,25 +290,47 @@ export class InstrumentProfileLearner {
     return this.getProfile();
   }
 
-  private commitHarmonicSample(midi: number, norm: TimbreHarmonics8): void {
+  private looksLikeSpeechFormant(midi: number, norm: TimbreHarmonics8): boolean {
+    if (midi > 67) return false; // Above conversational human voice fundamentals
+    const base = Math.max(1.0, norm[1]);
+    const upperMax = Math.max(norm[3], norm[4], norm[5], norm[6]);
+    const upperSum = norm[3] + norm[4] + norm[5] + norm[6];
+    // Spoken vowels concentrate F1/F2 in H4..H7 far above H1/H2; pianos/winds/strings decay cleanly!
+    return upperMax > base * 0.88 || upperSum / (1.0 + norm[1]) > 1.02;
+  }
+
+  private commitHarmonicSample(midi: number, norm: TimbreHarmonics8): boolean {
+    if (this.looksLikeSpeechFormant(midi, norm)) return false;
+
     const isBass = midi <= 59;
     const p = this.profile;
+
+    // Once locked onto an instrument (>= 4 clean samples in this register), reject wild timbre outliers
+    // (such as a stray talking voice leaking through) so the locked instrument profile NEVER drifts!
+    if (isBass && p.bassSamples >= 4) {
+      if (harmonicCosineSimilarity(norm, p.bassHarmonics, 6) < 0.62) return false;
+    } else if (!isBass && p.trebleSamples >= 4) {
+      if (harmonicCosineSimilarity(norm, p.trebleHarmonics, 6) < 0.62) return false;
+    }
+
     p.sampleCount += 1;
+    p.locked = p.sampleCount >= 3;
 
     if (isBass) {
       p.bassSamples += 1;
-      const alpha = p.bassSamples <= 4 ? 1 / p.bassSamples : 0.20;
+      const alpha = p.bassSamples <= 4 ? 1 / p.bassSamples : 0.18;
       for (let k = 1; k < 8; k++) {
         p.bassHarmonics[k] = round3(p.bassHarmonics[k] * (1 - alpha) + norm[k] * alpha);
       }
     } else {
       p.trebleSamples += 1;
-      const alpha = p.trebleSamples <= 4 ? 1 / p.trebleSamples : 0.20;
+      const alpha = p.trebleSamples <= 4 ? 1 / p.trebleSamples : 0.18;
       for (let k = 1; k < 8; k++) {
         p.trebleHarmonics[k] = round3(p.trebleHarmonics[k] * (1 - alpha) + norm[k] * alpha);
       }
     }
     this.recomputeDerived();
+    return true;
   }
 
   /**
@@ -270,14 +346,38 @@ export class InstrumentProfileLearner {
     concurrentActiveCount: number,
   ): boolean {
     if (concurrentActiveCount > 1) return false;
-    if (voice.confidence < 0.58) return false;
+    if (voice.confidence < 0.62) return false;
     if (voice.midi < 36 || voice.midi > 84) return false;
 
     const isBass = voice.midi <= 59;
     const onsetNorm = unTiltHarmonics(voice.harmonicProfile, voice.freqHz, isBass);
     if (!onsetNorm) return false;
 
+    // For same-window high notes (>= A#4) we can reject speech-like outliers immediately;
+    // for low/mid notes (< A#4), wait for settled steady-state window to inspect harmonics.
+    const isSameWindow = voice.midi >= 70;
+    if (isSameWindow && this.looksLikeSpeechFormant(voice.midi, onsetNorm)) return false;
+
     const p = this.profile;
+
+    // Track typical playing loudness (salience) & SNR of the locked instrument
+    if (voice.salience !== undefined && voice.salience > 0.005) {
+      const sAlpha = p.sampleCount <= 4 ? 0.35 : 0.12;
+      p.typicalSalience = round3(
+        p.sampleCount === 0
+          ? voice.salience
+          : p.typicalSalience * (1 - sAlpha) + voice.salience * sAlpha,
+      );
+    }
+    if (voice.snrDb !== undefined && voice.snrDb >= 8) {
+      const nAlpha = p.sampleCount <= 4 ? 0.35 : 0.12;
+      p.typicalSnrDb =
+        Math.round(
+          (p.sampleCount === 0
+            ? voice.snrDb
+            : p.typicalSnrDb * (1 - nAlpha) + voice.snrDb * nAlpha) * 10,
+        ) / 10;
+    }
 
     // Estimate attack crispness from onset spectral flux (dB/hop):
     // Steep percussive attack (>= 12 dB/hop) -> ~5-7ms; gentle bowed/blown (<= 6 dB/hop) -> ~30-55ms
@@ -292,8 +392,8 @@ export class InstrumentProfileLearner {
       p.attackSec = round3(p.attackSec * (1 - aAlpha) + estAttackSec * aAlpha);
     }
 
-    // Gentle concert pitch A4 tracking from clean solo notes within ±35 cents
-    if (Math.abs(centsOffset) <= 35) {
+    // Gentle concert pitch A4 tracking from clean solo notes within ±28 cents
+    if (Math.abs(centsOffset) <= 28) {
       const impliedA4 = p.a4Hz * Math.pow(2, centsOffset / 1200);
       if (impliedA4 >= 422 && impliedA4 <= 460) {
         const pitchAlpha = p.sampleCount <= 8 ? 0.14 : 0.05;
@@ -302,7 +402,6 @@ export class InstrumentProfileLearner {
     }
 
     // Notes >= A#4 (MIDI 70) already use the 2048 window for 1f0 AND all partials -> commit immediately!
-    const isSameWindow = voice.midi >= 70;
     this.activeAttackMeta.set(voice.midi, {
       onsetMs: timeMs,
       midi: voice.midi,
@@ -316,8 +415,7 @@ export class InstrumentProfileLearner {
     });
 
     if (isSameWindow) {
-      this.commitHarmonicSample(voice.midi, onsetNorm);
-      return true;
+      return this.commitHarmonicSample(voice.midi, onsetNorm);
     }
     return false;
   }
@@ -345,8 +443,7 @@ export class InstrumentProfileLearner {
       if (settled) {
         meta.settledNorm = settled;
         meta.settledUpperRatio = settled[1] + settled[2] + settled[3] + settled[4];
-        this.commitHarmonicSample(voice.midi, settled);
-        return true;
+        return this.commitHarmonicSample(voice.midi, settled);
       }
     }
 
@@ -509,10 +606,15 @@ export class BackgroundAutoGainController {
       this.emaFloorPeak = this.emaFloorPeak * (1 - alpha) + rawPeak * alpha;
     }
 
-    // 2. Track real musical strikes (detected noteOn OR strong tonal peak well above room floor)
+    // 2. Track real musical strikes ONLY from confirmed instrument noteOn events
+    //    (or an unmistakable ultra-tonal cold-start piano before any notes have fired yet).
+    //    Prevents people talking in the room from tricking auto-gain into boosting voices!
     const isMusicalPeak =
       rawPeak >= Math.max(0.0035, this.emaFloorPeak * 2.4) &&
-      (hadNoteOn || (tonalityScore >= 0.46 && rawPeak >= this.emaFloorPeak * 3.0));
+      (hadNoteOn ||
+        (this.strikeObservations < 2 &&
+          tonalityScore >= 0.74 &&
+          rawPeak >= this.emaFloorPeak * 4.5));
 
     if (isMusicalPeak) {
       this.strikeObservations += 1;

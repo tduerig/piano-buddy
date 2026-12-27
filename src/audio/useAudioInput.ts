@@ -14,6 +14,7 @@ import {
   InstrumentProfileLearner,
   LearnedInstrumentProfile,
   MidiNoteEvent,
+  VoiceFilterMode,
   createDefaultInstrumentProfile,
 } from './dsp';
 import {
@@ -53,6 +54,7 @@ const LIVE_HOP_SIZE = Platform.OS === 'web' ? 512 : 768;
 export interface AudioCalibrationSettings {
   inputGain: number; // 0.5 .. 12.0
   echoGuard: EchoGuardLevel;
+  voiceFilterMode?: VoiceFilterMode;
   a4Hz: number; // 420 .. 462
   autoGainEnabled?: boolean;
   matchInstrumentPlayback?: boolean;
@@ -163,6 +165,7 @@ export interface AudioInputState {
   matchInstrumentPlayback: boolean;
   instrumentProfile: LearnedInstrumentProfile;
   echoGuard: EchoGuardLevel;
+  voiceFilterMode: VoiceFilterMode;
   activeMidis: number[];
   activeConfidences: Record<number, number>;
   liveChord: DetectedChord | null;
@@ -180,6 +183,7 @@ export interface AudioInputState {
   setMatchInstrumentPlayback: (enabled: boolean) => void;
   resetInstrumentProfile: () => void;
   setEchoGuard: (level: EchoGuardLevel) => void;
+  setVoiceFilterMode: (mode: VoiceFilterMode) => void;
   setExpectedMidis: (midis: Iterable<number>) => void;
   applyCalibration: (settings: Partial<AudioCalibrationSettings>) => void;
   resetCalibration: () => void;
@@ -395,6 +399,7 @@ export function useAudioInput({
     createDefaultInstrumentProfile(440),
   );
   const [echoGuard, setEchoGuardState] = useState<EchoGuardLevel>('standard');
+  const [voiceFilterMode, setVoiceFilterModeState] = useState<VoiceFilterMode>('auto');
   const [activeMidis, setActiveMidis] = useState<number[]>([]);
   const [activeConfidences, setActiveConfidences] = useState<Record<number, number>>({});
   const [liveChord, setLiveChord] = useState<DetectedChord | null>(null);
@@ -408,6 +413,7 @@ export function useAudioInput({
   const autoGainEnabledRef = useRef<boolean>(autoGainEnabled);
   const matchInstrumentPlaybackRef = useRef<boolean>(matchInstrumentPlayback);
   const echoGuardRef = useRef<EchoGuardLevel>(echoGuard);
+  const voiceFilterModeRef = useRef<VoiceFilterMode>(voiceFilterMode);
   const calibratedA4Ref = useRef<number>(440);
   const midiDeviceNameRef = useRef<string | null>(midiDeviceName);
   const sourceModeRef = useRef<InputSourceMode>(sourceMode);
@@ -641,9 +647,10 @@ export function useAudioInput({
     } else {
       det.setLearnedTemplates(null, null, 0);
     }
+    det.setInstrumentLock(instrumentLearnerRef.current.toLockProfile(), voiceFilterModeRef.current);
   }, []);
 
-  // Load saved device mic gain / echo guard / A4 / auto-gain / learned instrument profile on mount
+  // Load saved device mic gain / echo guard / voice filter / A4 / auto-gain / learned instrument profile on mount
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY_AUDIO_CAL)
       .then((raw) => {
@@ -651,19 +658,26 @@ export function useAudioInput({
         const parsed = JSON.parse(raw) as Partial<AudioCalibrationSettings>;
         const g = clampGain(parsed.inputGain ?? DEFAULT_GAIN_BY_PLATFORM);
         const eg: EchoGuardLevel = parsed.echoGuard === 'strong' ? 'strong' : 'standard';
+        const vf: VoiceFilterMode =
+          parsed.voiceFilterMode === 'strict' || parsed.voiceFilterMode === 'off'
+            ? parsed.voiceFilterMode
+            : 'auto';
         const a4 = clampA4(parsed.a4Hz ?? 440);
         const autoG = parsed.autoGainEnabled !== false;
         const matchInst = parsed.matchInstrumentPlayback !== false;
         inputGainRef.current = g;
         echoGuardRef.current = eg;
+        voiceFilterModeRef.current = vf;
         calibratedA4Ref.current = a4;
         autoGainEnabledRef.current = autoG;
         matchInstrumentPlaybackRef.current = matchInst;
         telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
         setInputGainState(g);
         setEchoGuardState(eg);
+        setVoiceFilterModeState(vf);
         setAutoGainEnabledState(autoG);
         setMatchInstrumentPlaybackState(matchInst);
+        detectorRef.current?.setVoiceFilterMode(vf);
         emitTelemetry(true);
       })
       .catch(() => {});
@@ -691,6 +705,7 @@ export function useAudioInput({
         sampleRate: sr,
         hopSize: useCalibratedEchoGuard ? LIVE_HOP_SIZE : 512,
         echoGuard: useCalibratedEchoGuard ? echoGuardRef.current : 'standard',
+        voiceFilterMode: useCalibratedEchoGuard ? voiceFilterModeRef.current : 'auto',
         a4Hz: useCalibratedEchoGuard ? calibratedA4Ref.current : 440,
       });
       if (expectedMidisRef.current.length > 0) {
@@ -720,6 +735,7 @@ export function useAudioInput({
       persistCalibration({
         inputGain: next,
         echoGuard: echoGuardRef.current,
+        voiceFilterMode: voiceFilterModeRef.current,
         a4Hz: calibratedA4Ref.current,
         autoGainEnabled: autoGainEnabledRef.current,
         matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
@@ -738,6 +754,7 @@ export function useAudioInput({
       persistCalibration({
         inputGain: inputGainRef.current,
         echoGuard: echoGuardRef.current,
+        voiceFilterMode: voiceFilterModeRef.current,
         a4Hz: calibratedA4Ref.current,
         autoGainEnabled: enabled,
         matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
@@ -754,6 +771,7 @@ export function useAudioInput({
       persistCalibration({
         inputGain: inputGainRef.current,
         echoGuard: echoGuardRef.current,
+        voiceFilterMode: voiceFilterModeRef.current,
         a4Hz: calibratedA4Ref.current,
         autoGainEnabled: autoGainEnabledRef.current,
         matchInstrumentPlayback: enabled,
@@ -783,6 +801,7 @@ export function useAudioInput({
       persistCalibration({
         inputGain: inputGainRef.current,
         echoGuard: level,
+        voiceFilterMode: voiceFilterModeRef.current,
         a4Hz: calibratedA4Ref.current,
         autoGainEnabled: autoGainEnabledRef.current,
         matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
@@ -791,11 +810,29 @@ export function useAudioInput({
     [createDetector, persistCalibration],
   );
 
+  const setVoiceFilterMode = useCallback(
+    (mode: VoiceFilterMode) => {
+      voiceFilterModeRef.current = mode;
+      setVoiceFilterModeState(mode);
+      detectorRef.current?.setVoiceFilterMode(mode);
+      persistCalibration({
+        inputGain: inputGainRef.current,
+        echoGuard: echoGuardRef.current,
+        voiceFilterMode: mode,
+        a4Hz: calibratedA4Ref.current,
+        autoGainEnabled: autoGainEnabledRef.current,
+        matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
+      });
+    },
+    [persistCalibration],
+  );
+
   const applyCalibration = useCallback(
     (settings: Partial<AudioCalibrationSettings>) => {
       const g =
         settings.inputGain !== undefined ? clampGain(settings.inputGain) : inputGainRef.current;
       const eg = settings.echoGuard ?? echoGuardRef.current;
+      const vf = settings.voiceFilterMode ?? voiceFilterModeRef.current;
       const a4 = settings.a4Hz !== undefined ? clampA4(settings.a4Hz) : calibratedA4Ref.current;
       const autoG =
         settings.autoGainEnabled !== undefined
@@ -807,11 +844,13 @@ export function useAudioInput({
           : matchInstrumentPlaybackRef.current;
       inputGainRef.current = g;
       echoGuardRef.current = eg;
+      voiceFilterModeRef.current = vf;
       calibratedA4Ref.current = a4;
       autoGainEnabledRef.current = autoG;
       matchInstrumentPlaybackRef.current = matchInst;
       setInputGainState(g);
       setEchoGuardState(eg);
+      setVoiceFilterModeState(vf);
       setAutoGainEnabledState(autoG);
       setMatchInstrumentPlaybackState(matchInst);
       telemetryRef.current = { ...telemetryRef.current, estimatedA4Hz: a4 };
@@ -821,6 +860,7 @@ export function useAudioInput({
           sampleRate: detectorRef.current.sampleRate,
           hopSize: LIVE_HOP_SIZE,
           echoGuard: eg,
+          voiceFilterMode: vf,
           a4Hz: a4,
         });
         if (expectedMidisRef.current.length > 0) {
@@ -833,6 +873,7 @@ export function useAudioInput({
       persistCalibration({
         inputGain: g,
         echoGuard: eg,
+        voiceFilterMode: vf,
         a4Hz: a4,
         autoGainEnabled: autoG,
         matchInstrumentPlayback: matchInst,
@@ -847,6 +888,7 @@ export function useAudioInput({
     applyCalibration({
       inputGain: DEFAULT_GAIN_BY_PLATFORM,
       echoGuard: 'standard',
+      voiceFilterMode: 'auto',
       a4Hz: 440,
       autoGainEnabled: true,
       matchInstrumentPlayback: true,
@@ -1024,6 +1066,7 @@ export function useAudioInput({
             persistCalibration({
               inputGain: decision.nextGain,
               echoGuard: echoGuardRef.current,
+              voiceFilterMode: voiceFilterModeRef.current,
               a4Hz: calibratedA4Ref.current,
               autoGainEnabled: autoGainEnabledRef.current,
               matchInstrumentPlayback: matchInstrumentPlaybackRef.current,
@@ -1777,6 +1820,7 @@ export function useAudioInput({
     matchInstrumentPlayback,
     instrumentProfile,
     echoGuard,
+    voiceFilterMode,
     activeMidis,
     activeConfidences,
     liveChord,
@@ -1794,6 +1838,7 @@ export function useAudioInput({
     setMatchInstrumentPlayback,
     resetInstrumentProfile,
     setEchoGuard,
+    setVoiceFilterMode,
     setExpectedMidis,
     applyCalibration,
     resetCalibration,

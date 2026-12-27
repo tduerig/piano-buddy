@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { midiToName } from '../dsp/musicTheory';
 import { EchoGuardLevel } from '../dsp/polyphonicDetector';
+import { VoiceFilterMode } from '../audio/dsp';
 import {
   AudioCalibrationSettings,
   AudioTelemetry,
@@ -32,6 +33,7 @@ interface CalibratorModalProps {
   autoGainEnabled: boolean;
   matchInstrumentPlayback: boolean;
   echoGuard: EchoGuardLevel;
+  voiceFilterMode: VoiceFilterMode;
   activeMidis: number[];
   onStartMic: () => Promise<void>;
   onSetInputGain: (gain: number) => void;
@@ -39,6 +41,7 @@ interface CalibratorModalProps {
   onSetMatchInstrumentPlayback: (enabled: boolean) => void;
   onResetInstrumentProfile: () => void;
   onSetEchoGuard: (level: EchoGuardLevel) => void;
+  onSetVoiceFilterMode: (mode: VoiceFilterMode) => void;
   onApplyCalibration: (settings: Partial<AudioCalibrationSettings>) => void;
   onResetCalibration: () => void;
 }
@@ -60,6 +63,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
   autoGainEnabled,
   matchInstrumentPlayback,
   echoGuard,
+  voiceFilterMode,
   activeMidis,
   onStartMic,
   onSetInputGain,
@@ -67,6 +71,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
   onSetMatchInstrumentPlayback,
   onResetInstrumentProfile,
   onSetEchoGuard,
+  onSetVoiceFilterMode,
   onApplyCalibration,
   onResetCalibration,
 }) => {
@@ -380,21 +385,52 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
               )}
             </View>
 
-            {/* 2. Live Learned Instrument Fingerprint & Playback Re-Synthesis */}
+            {/* 2. Live Learned Instrument Fingerprint, Instrument Lock & Playback Re-Synthesis */}
             <View style={styles.timbreBox}>
               <View style={styles.wizardHeader}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.sectionTitle}>
-                    2. Learned Instrument Voice · {instrumentProfile.label}
+                    2. Instrument Lock & Voice · {instrumentProfile.label}
+                    {instrumentProfile.locked && voiceFilterMode !== 'off' ? ' 🔒' : ''}
                   </Text>
                   <Text style={styles.sectionSub}>
                     {instrumentProfile.sampleCount >= 3
-                      ? `Learned from ${instrumentProfile.sampleCount} solo notes • Attack ${Math.round(
+                      ? `${
+                          voiceFilterMode === 'off'
+                            ? 'Voice filter off'
+                            : voiceFilterMode === 'strict'
+                              ? 'Strict lock active (filtering voices)'
+                              : 'Auto-locked onto your instrument (filtering voices)'
+                        } • ${instrumentProfile.sampleCount} notes • Attack ${Math.round(
                           instrumentProfile.attackSec * 1000,
-                        )}ms • Sustain ${instrumentProfile.decayScale.toFixed(2)}× • A4 ${instrumentProfile.a4Hz.toFixed(1)}Hz`
-                      : 'Play a few single notes on any piano, guitar, or wind instrument — we learn its overtones for better detection & matching playback!'}
+                        )}ms • A4 ${instrumentProfile.a4Hz.toFixed(1)}Hz`
+                      : 'Play 3 single notes to lock onto your instrument — nearby talking voices are filtered out & playback matches your timbre!'}
                   </Text>
                 </View>
+              </View>
+
+              {/* Voice Rejection & Instrument Lock Selector */}
+              <View style={[styles.echoSeg, { marginTop: 2, marginBottom: 4 }]}>
+                {(
+                  [
+                    ['auto', '🔒 Auto Lock'],
+                    ['strict', '🛡 Strict (Noisy Room)'],
+                    ['off', 'Off'],
+                  ] as const
+                ).map(([val, label]) => {
+                  const active = voiceFilterMode === val;
+                  return (
+                    <Pressable
+                      key={val}
+                      onPress={() => onSetVoiceFilterMode(val)}
+                      style={[styles.echoBtn, active && styles.echoBtnActive]}
+                    >
+                      <Text style={[styles.echoBtnText, active && styles.echoBtnTextActive]}>
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
 
               {/* 6-Harmonic Overtone Bar Chart (H1..H6) */}
@@ -441,7 +477,7 @@ export const CalibratorModal: React.FC<CalibratorModalProps> = ({
                   </Pressable>
                   {instrumentProfile.sampleCount > 0 && (
                     <Pressable onPress={onResetInstrumentProfile} style={styles.clearTimbreBtn}>
-                      <Text style={styles.clearTimbreText}>Clear Learned Voice</Text>
+                      <Text style={styles.clearTimbreText}>🔓 Unlock & Re-Learn</Text>
                     </Pressable>
                   )}
                 </View>

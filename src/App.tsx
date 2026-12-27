@@ -1979,6 +1979,7 @@ export default function PianoBuddyApp() {
               accessibilityLabel="Calibrate microphone and notes"
             >
               <Text style={styles.calBtnText}>
+                {audio.instrumentProfile.locked && audio.voiceFilterMode !== 'off' ? '🔒 ' : ''}
                 {Math.abs(audio.inputGain - 1) >= 0.2
                   ? `Calibrate · ${audio.inputGain.toFixed(1)}×`
                   : 'Calibrate'}
@@ -2622,6 +2623,7 @@ export default function PianoBuddyApp() {
         autoGainEnabled={audio.autoGainEnabled}
         matchInstrumentPlayback={audio.matchInstrumentPlayback}
         echoGuard={audio.echoGuard}
+        voiceFilterMode={audio.voiceFilterMode}
         activeMidis={audio.activeMidis}
         onStartMic={audio.startMic}
         onSetInputGain={audio.setInputGain}
@@ -2629,6 +2631,7 @@ export default function PianoBuddyApp() {
         onSetMatchInstrumentPlayback={audio.setMatchInstrumentPlayback}
         onResetInstrumentProfile={audio.resetInstrumentProfile}
         onSetEchoGuard={audio.setEchoGuard}
+        onSetVoiceFilterMode={audio.setVoiceFilterMode}
         onApplyCalibration={audio.applyCalibration}
         onResetCalibration={audio.resetCalibration}
       />
