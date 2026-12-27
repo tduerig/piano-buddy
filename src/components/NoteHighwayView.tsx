@@ -8,6 +8,11 @@ import {
   comboMultiplierForStreak,
 } from '../engine/practiceEngine';
 import { SheetSong } from '../songs/types';
+import {
+  NoteColorMode,
+  QMG_NATURAL_COLORS_DARK,
+  getNoteColorStyle,
+} from '../theme/noteColors';
 
 export interface NoteHighwayViewProps {
   song: SheetSong;
@@ -24,6 +29,8 @@ export interface NoteHighwayViewProps {
   score: number;
   showNoteLabels: boolean;
   showFingers: boolean;
+  /** Synchronized global note color palette ('qmg' | 'hands' | 'classic') */
+  noteColorMode?: NoteColorMode;
   startMidi?: number;
   endMidi?: number;
   /** Beats visible ahead above the Hit Line (default 4.5 beats = 1 full measure + pickup) */
@@ -33,6 +40,16 @@ export interface NoteHighwayViewProps {
 }
 
 const HIT_LINE_BOTTOM_PX = 16;
+
+const QMG_LEGEND_ITEMS: ReadonlyArray<{ label: string; color: string }> = [
+  { label: 'C', color: QMG_NATURAL_COLORS_DARK[0] },
+  { label: 'D', color: QMG_NATURAL_COLORS_DARK[2] },
+  { label: 'E', color: QMG_NATURAL_COLORS_DARK[4] },
+  { label: 'F', color: QMG_NATURAL_COLORS_DARK[5] },
+  { label: 'G', color: QMG_NATURAL_COLORS_DARK[7] },
+  { label: 'A', color: QMG_NATURAL_COLORS_DARK[9] },
+  { label: 'B', color: QMG_NATURAL_COLORS_DARK[11] },
+];
 
 function prettyShortName(name: string, includeOctave: boolean): string {
   const pretty = name.replace('#', '♯').replace('b', '♭');
@@ -59,6 +76,7 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
   score,
   showNoteLabels,
   showFingers,
+  noteColorMode = 'qmg',
   startMidi = 41,
   endMidi = 84,
   lookAheadBeats = 4.5,
@@ -148,12 +166,26 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
           const isHitTarget = visibleNotes.some(
             (n) => n.midi === lane.midi && targetNoteIds.has(n.id),
           );
+          const pal = getNoteColorStyle(
+            lane.midi,
+            lane.midi >= 60 ? 'treble' : 'bass',
+            noteColorMode,
+            'dark',
+          );
           const beamColor = isWrong
             ? 'rgba(244, 63, 94, 0.34)'
             : isHitTarget
               ? 'rgba(16, 185, 129, 0.36)'
-              : 'rgba(56, 189, 248, 0.24)';
-          const capColor = isWrong ? '#FB7185' : isHitTarget ? '#34D399' : '#38BDF8';
+              : noteColorMode === 'qmg'
+                ? `${pal.fill}44`
+                : 'rgba(56, 189, 248, 0.24)';
+          const capColor = isWrong
+            ? '#FB7185'
+            : isHitTarget
+              ? '#34D399'
+              : noteColorMode === 'qmg'
+                ? pal.fill
+                : '#38BDF8';
           return (
             <View
               key={`beam-${lane.midi}`}
@@ -191,7 +223,7 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
           </View>
         ))}
 
-        {/* Falling Arcade Note Blocks */}
+        {/* Falling Arcade Note Blocks (color-synced with Top Grand Staff & Virtual Keyboard!) */}
         {visibleNotes.map((note) => {
           const lane = laneByMidi.get(note.midi);
           if (!lane) return null;
@@ -208,29 +240,26 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
           const isMissed = outcome?.status === 'missed';
           const isTarget = targetNoteIds.has(note.id);
           const isRetry = Boolean(retryNoteIds?.has(note.id));
-          const isTreble = note.hand === 'treble';
 
-          let bodyBg = isTreble
-            ? lane.isBlack
-              ? '#0284C7'
-              : '#0EA5E9'
-            : lane.isBlack
-              ? '#DB2777'
-              : '#F59E0B';
-          let borderCol = isTreble ? '#7DD3FC' : lane.isBlack ? '#F9A8D4' : '#FDE68A';
-          let textColor = '#FFFFFF';
+          const pal = getNoteColorStyle(note.midi, note.hand, noteColorMode, 'dark');
+          let bodyBg = pal.fill;
+          let borderCol = pal.border;
+          let textColor = pal.onFillText;
           let blockOpacity = 1;
 
           if (isHit) {
             bodyBg = '#10B981';
             borderCol = '#A7F3D0';
+            textColor = '#FFFFFF';
           } else if (isMissed) {
             bodyBg = '#BE123C';
             borderCol = '#FDA4AF';
+            textColor = '#FFFFFF';
             blockOpacity = 0.42;
           } else if (isRetry) {
             bodyBg = '#F97316';
             borderCol = '#FED7AA';
+            textColor = '#FFFFFF';
           } else if (isTarget) {
             borderCol = '#FFFFFF';
           }
@@ -254,7 +283,7 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
                   height: rawHeight,
                   backgroundColor: bodyBg,
                   borderColor: borderCol,
-                  borderWidth: isTarget ? 2.4 : 1.4,
+                  borderWidth: isTarget ? 2.6 : lane.isBlack && noteColorMode === 'qmg' ? 2.0 : 1.4,
                   opacity: blockOpacity,
                   zIndex: lane.isBlack ? 14 : 10,
                 },
@@ -315,6 +344,12 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
           );
           if (!isTargetLane) return null;
           const isHitNow = activeMidis.has(lane.midi);
+          const pal = getNoteColorStyle(
+            lane.midi,
+            lane.midi >= 60 ? 'treble' : 'bass',
+            noteColorMode,
+            'dark',
+          );
           return (
             <View
               key={`receptor-${lane.midi}`}
@@ -325,7 +360,7 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
                   width: `${lane.widthPct}%`,
                   top: hitLineY - 7,
                   backgroundColor: isHitNow ? '#34D399' : '#FFFFFF',
-                  borderColor: isHitNow ? '#10B981' : '#38BDF8',
+                  borderColor: isHitNow ? '#10B981' : noteColorMode === 'qmg' ? pal.fill : '#38BDF8',
                 },
               ]}
             />
@@ -336,14 +371,32 @@ export const NoteHighwayView: React.FC<NoteHighwayViewProps> = React.memo(({
       {/* Lightweight Top-Corner Arcade HUD Overlay (non-blocking) */}
       <View style={styles.arcadeOverlay} pointerEvents="none">
         <View style={styles.handLegendRow}>
-          <View style={styles.legendChip}>
-            <View style={[styles.legendDot, { backgroundColor: '#0EA5E9' }]} />
-            <Text style={styles.legendChipText}>RH</Text>
-          </View>
-          <View style={styles.legendChip}>
-            <View style={[styles.legendDot, { backgroundColor: '#F59E0B' }]} />
-            <Text style={styles.legendChipText}>LH</Text>
-          </View>
+          {noteColorMode === 'qmg' ? (
+            <View style={styles.legendChip}>
+              {QMG_LEGEND_ITEMS.map((item) => (
+                <View key={item.label} style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                  <View style={[styles.legendDot, { backgroundColor: item.color }]} />
+                  <Text style={styles.legendChipText}>{item.label}</Text>
+                </View>
+              ))}
+            </View>
+          ) : noteColorMode === 'hands' ? (
+            <>
+              <View style={styles.legendChip}>
+                <View style={[styles.legendDot, { backgroundColor: '#0EA5E9' }]} />
+                <Text style={styles.legendChipText}>RH</Text>
+              </View>
+              <View style={styles.legendChip}>
+                <View style={[styles.legendDot, { backgroundColor: '#F59E0B' }]} />
+                <Text style={styles.legendChipText}>LH</Text>
+              </View>
+            </>
+          ) : (
+            <View style={styles.legendChip}>
+              <View style={[styles.legendDot, { backgroundColor: '#94A3B8' }]} />
+              <Text style={styles.legendChipText}>Classic</Text>
+            </View>
+          )}
           {isWaitingForInput && mode === 'wait' && isPlaying && (
             <View style={styles.waitBadge}>
               <Text style={styles.waitBadgeText}>PLAY HIGHLIGHTED KEYS</Text>

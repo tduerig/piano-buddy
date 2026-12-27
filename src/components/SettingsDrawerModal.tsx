@@ -1,6 +1,7 @@
 import React from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { VoiceFilterMode } from '../audio/dsp';
+import { NoteColorMode } from '../theme/noteColors';
 
 export type AudioInputMode = 'mic' | 'midi' | 'dual';
 
@@ -21,6 +22,8 @@ export interface SettingsDrawerModalProps {
   onResetBpm: () => void;
 
   // Display & Sheet
+  noteColorMode: NoteColorMode;
+  onChangeNoteColorMode: (mode: NoteColorMode) => void;
   showNoteLabels: boolean;
   onToggleNoteLabels: () => void;
   showFingers: boolean;
@@ -64,6 +67,8 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
   defaultBpm,
   onAdjustBpm,
   onResetBpm,
+  noteColorMode,
+  onChangeNoteColorMode,
   showNoteLabels,
   onToggleNoteLabels,
   showFingers,
@@ -192,8 +197,41 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
             </View>
 
             {/* Section 2: Sheet & Highway Display */}
-            <Text style={styles.sectionTitle}>DISPLAY & LABELS</Text>
+            <Text style={styles.sectionTitle}>DISPLAY & NOTE COLORS</Text>
             <View style={styles.card}>
+              <View style={styles.row}>
+                <View style={styles.rowText}>
+                  <Text style={styles.rowLabel}>Note Color Mode</Text>
+                  <Text style={styles.rowHint}>
+                    Syncs Grand Staff, Note Highway, Free Play & Keys (QMG Lesson Book palette)
+                  </Text>
+                </View>
+                <View style={styles.segRow}>
+                  {(
+                    [
+                      ['qmg', '🌈 Book'],
+                      ['hands', '👐 Hands'],
+                      ['classic', '⚫ Ink'],
+                    ] as const
+                  ).map(([cm, label]) => {
+                    const active = noteColorMode === cm;
+                    return (
+                      <Pressable
+                        key={cm}
+                        onPress={() => onChangeNoteColorMode(cm)}
+                        style={[styles.segBtn, active && styles.segBtnActive]}
+                      >
+                        <Text style={[styles.segText, active && styles.segTextActive]}>
+                          {label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View style={styles.divider} />
+
               <View style={styles.chipWrap}>
                 <Pressable
                   onPress={onToggleNoteLabels}

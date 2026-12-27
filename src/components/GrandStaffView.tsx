@@ -24,6 +24,7 @@ import {
   totalSystemsForSong,
 } from '../engine/practiceEngine';
 import { SheetNote, SheetSong, StaffHand } from '../songs/types';
+import { NoteColorMode, getNoteColorStyle } from '../theme/noteColors';
 
 export interface TransientWrongGhost {
   id: string;
@@ -59,10 +60,12 @@ export interface GrandStaffViewProps {
   compact?: boolean;
   /** Enables concert half-page look-ahead turns so the next line pre-loads before every page flip */
   enableHalfPageTurn?: boolean;
-  /** Forces a compact single-system scrolling strip (e.g. top bar of Note Highway mode) */
+  /** Forces a zoomed single-system scrolling strip (e.g. enlarged top bar of Note Highway mode) */
   forceSingleLine?: boolean;
   /** Hides the parchment header bar (for embedded compact staff strips) */
   hideHeader?: boolean;
+  /** Synchronized global note color palette ('qmg' | 'hands' | 'classic') */
+  noteColorMode?: NoteColorMode;
   showNoteLabels: boolean;
   showFingers: boolean;
   loopMeasureRange: [number, number] | null;
@@ -185,13 +188,15 @@ function noteColorForStatus(
   status: NoteOutcome['status'] | undefined,
   isTarget: boolean,
   isRetry = false,
+  baseColor = '#181C24',
+  colorMode: NoteColorMode = 'qmg',
 ): string {
   if (status === 'hit') return '#059669'; // Emerald
   if (status === 'early_late') return '#D97706'; // Amber
   if (status === 'missed') return '#E11D48'; // Rose
   if (isTarget && isRetry) return '#F97316'; // Amber/Coral on retry
-  if (isTarget) return '#2563EB'; // Cobalt active target
-  return '#181C24'; // Crisp concert ink
+  if (isTarget) return colorMode === 'classic' ? '#2563EB' : baseColor;
+  return baseColor;
 }
 
 function accidentalToDisplay(
@@ -247,6 +252,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   enableHalfPageTurn = false,
   forceSingleLine = false,
   hideHeader = false,
+  noteColorMode = 'qmg',
   showNoteLabels,
   showFingers,
   loopMeasureRange,
@@ -344,7 +350,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
     slotCountForScale * LOGICAL_HEIGHT + Math.max(0, slotCountForScale - 1) * SYSTEM_GAP;
   const maxScale =
     forceSingleLine
-      ? 1.5
+      ? 2.25
       : !showSheetContent
         ? isPortrait
           ? 2.75
@@ -1027,9 +1033,26 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                         currentBeat < note.beat + Math.max(0.45, note.durationBeats * 0.9);
                       const isTarget = targetNoteIds.has(note.id) || isReplayActive;
                       const isRetry = Boolean(retryNoteIds?.has(note.id));
+                      const basePalette = getNoteColorStyle(
+                        note.midi,
+                        note.hand,
+                        noteColorMode,
+                        'light',
+                      );
                       const fill = isReplayActive
                         ? '#059669'
-                        : noteColorForStatus(outcome?.status, isTarget, isRetry);
+                        : noteColorForStatus(
+                            outcome?.status,
+                            isTarget,
+                            isRetry,
+                            basePalette.fill,
+                            noteColorMode,
+                          );
+                      const haloColor = isRetry
+                        ? '#F97316'
+                        : noteColorMode === 'classic'
+                          ? '#2563EB'
+                          : basePalette.fill;
 
                       const chordKey = `${note.hand}:${Math.round(note.beat * 100)}`;
                       const chordArr = chordGroupsMap.get(chordKey) ?? [note];
@@ -1106,10 +1129,10 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                               cx={x}
                               cy={y}
                               r={13}
-                              fill={isRetry ? '#F97316' : '#3B82F6'}
-                              opacity={isRetry ? 0.24 : 0.18}
-                              stroke={isRetry ? '#EA580C' : '#2563EB'}
-                              strokeWidth={1.6}
+                              fill={haloColor}
+                              opacity={isRetry ? 0.24 : 0.2}
+                              stroke={haloColor}
+                              strokeWidth={1.8}
                             />
                           )}
 
@@ -1192,9 +1215,15 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                             <SvgText
                               x={labelX}
                               y={labelY}
-                              fontSize={9.5}
-                              fontWeight="800"
-                              fill={isTarget ? '#1D4ED8' : '#475569'}
+                              fontSize={forceSingleLine ? 10.5 : 9.8}
+                              fontWeight="900"
+                              fill={
+                                noteColorMode !== 'classic'
+                                  ? fill
+                                  : isTarget
+                                    ? '#1D4ED8'
+                                    : '#475569'
+                              }
                               textAnchor={labelAnchor}
                             >
                               {formatPrettyNoteName(note.name.replace(/\d+$/, ''))}
@@ -1205,9 +1234,9 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                             <SvgText
                               x={x}
                               y={fingerY}
-                              fontSize={9}
-                              fontWeight="700"
-                              fill="#94A3B8"
+                              fontSize={forceSingleLine ? 10 : 9.2}
+                              fontWeight="800"
+                              fill="#475569"
                               textAnchor="middle"
                             >
                               {note.finger}
@@ -1375,7 +1404,10 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                       const hand: StaffHand = midi >= 60 ? 'treble' : 'bass';
                       const y = diatonicToY(diatonic, hand, slotYOffset);
                       const ledgerYs = getLedgerLineYs(diatonic, hand, slotYOffset);
-                      const ghostColor = '#0EA5E9';
+                      const ghostColor =
+                        noteColorMode === 'qmg'
+                          ? getNoteColorStyle(midi, hand, 'qmg', 'light').fill
+                          : '#0EA5E9';
 
                       return (
                         <G key={`ghost-${sysIdx}-${midi}`} opacity={0.9}>

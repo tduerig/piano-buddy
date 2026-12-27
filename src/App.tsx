@@ -66,15 +66,25 @@ import {
   parseBookSongs,
   serializeBookSongs,
 } from './engine/freePlayBook';
-import { getPlayExperience } from './modes/registry';
+import {
+  SongPracticeExperienceId,
+  getPlayExperience,
+  resolveExperienceOnSongSelect,
+} from './modes/registry';
 import { PlayExperienceId } from './modes/types';
 import { ACOUSTIC_ENVIRONMENTS, AcousticEnvironmentPreset } from './sim/acousticPianoSim';
 import { SONG_LIBRARY } from './songs/library';
 import { SheetSong, songTotalBeats } from './songs/types';
+import {
+  NoteColorMode,
+  nextNoteColorMode,
+  noteColorModeLabel,
+} from './theme/noteColors';
 
 const STORAGE_KEY_STATS = 'piano_buddy_stats_v1';
 const STORAGE_KEY_FLOW_LEADIN = 'piano_remora_flow_leadin_v1';
 const STORAGE_KEY_ELASTIC_FLOW = 'piano_remora_elastic_flow_v1';
+const STORAGE_KEY_NOTE_COLORS = 'piano_remora_note_colors_v1';
 
 interface SavedStats {
   totalXp: number;
@@ -209,6 +219,11 @@ export default function PianoBuddyApp() {
   const [elasticFlow, setElasticFlow] = useState<boolean>(false);
   const [showFlowCatchUpPill, setShowFlowCatchUpPill] = useState<boolean>(false);
   const [isElasticHolding, setIsElasticHolding] = useState<boolean>(false);
+  const [noteColorMode, setNoteColorMode] = useState<NoteColorMode>('qmg');
+  const [highwayStaffCollapsed, setHighwayStaffCollapsed] = useState<boolean>(false);
+  const [modeSwitchToast, setModeSwitchToast] = useState<string | null>(null);
+  const modeSwitchToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSongExperienceRef = useRef<SongPracticeExperienceId>('staff');
   const [showNoteLabels, setShowNoteLabels] = useState<boolean>(true);
   const [showFingers, setShowFingers] = useState<boolean>(true);
   const [showKeyboard, setShowKeyboard] = useState<boolean>(() => winHeight >= 470);
@@ -225,6 +240,14 @@ export default function PianoBuddyApp() {
       setShowKeyboard(!isShortHeight);
     }
   }, [hasMounted, isShortHeight]);
+
+  useEffect(() => {
+    return () => {
+      if (modeSwitchToastTimerRef.current) {
+        clearTimeout(modeSwitchToastTimerRef.current);
+      }
+    };
+  }, []);
 
   // --- Acoustic Lab, Debug Overlay, Summary Modal & Sheet Review Mode ---
   const [isLabOpen, setIsLabOpen] = useState<boolean>(false);
@@ -372,6 +395,14 @@ export default function PianoBuddyApp() {
       .then((raw) => {
         if (raw === 'true') setElasticFlow(true);
         else if (raw === 'false') setElasticFlow(false);
+      })
+      .catch(() => {});
+
+    AsyncStorage.getItem(STORAGE_KEY_NOTE_COLORS)
+      .then((raw) => {
+        if (raw === 'qmg' || raw === 'hands' || raw === 'classic') {
+          setNoteColorMode(raw);
+        }
       })
       .catch(() => {});
 
@@ -1451,6 +1482,29 @@ export default function PianoBuddyApp() {
     return () => cancelAnimationFrame(rafId);
   }, [finishRun, isPlaying, metronomeOn, mode, resetPracticeState]);
 
+  const triggerModeSwitchToast = useCallback((message: string) => {
+    if (modeSwitchToastTimerRef.current) {
+      clearTimeout(modeSwitchToastTimerRef.current);
+    }
+    setModeSwitchToast(message);
+    modeSwitchToastTimerRef.current = setTimeout(() => {
+      setModeSwitchToast(null);
+      modeSwitchToastTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  const handleChangeNoteColorMode = useCallback((nextColor: NoteColorMode) => {
+    setNoteColorMode(nextColor);
+    AsyncStorage.setItem(STORAGE_KEY_NOTE_COLORS, nextColor).catch(() => {});
+    setCoachBanner(
+      nextColor === 'qmg'
+        ? '🌈 Book Note Colors ON — C=Red, D=Blue, E=Purple, F=Green, G=Orange, A=Pink, B=Lime!'
+        : nextColor === 'hands'
+          ? '👐 Hand Colors ON — Right Hand Cyan, Left Hand Amber.'
+          : '⚫ Classic Ink ON — traditional concert black engraving.',
+    );
+  }, []);
+
   // --- Handlers ---
   const handleSelectPlayExperience = (nextExp: PlayExperienceId) => {
     if (isReplayingBookRef.current) stopBookReplay();
@@ -1467,6 +1521,7 @@ export default function PianoBuddyApp() {
       );
       return;
     }
+    lastSongExperienceRef.current = nextExp;
     const nextPracticeMode: PracticeMode =
       mode === 'freeplay' ? def.defaultPracticeMode : mode;
     setMode(nextPracticeMode);
@@ -1524,20 +1579,35 @@ export default function PianoBuddyApp() {
     setIsSongPickerOpen(false);
     setIsPlaying(false);
     setLoopMeasureRange(null);
+
+    // If user picked a piece while in Free Play Book (LIVE), immediately auto-switch into
+    // their last-used playable song mode (Grand Staff Walkthrough or Note Highway) — never a no-op!
+    const transition = resolveExperienceOnSongSelect(
+      playExperience,
+      mode,
+      lastSongExperienceRef.current,
+      nextSong.title,
+    );
+    if (transition.autoSwitched) {
+      setPlayExperience(transition.nextExperience);
+      setMode(transition.nextPracticeMode);
+      if (transition.toastText) {
+        triggerModeSwitchToast(transition.toastText);
+      }
+    }
+
     if (nextSong.isCustom) {
       freePlayRecorderRef.current.loadFromSong(nextSong);
       setFreePlaySong(freePlayRecorderRef.current.toSheetSong());
       setFreePlayWriteBeat(freePlayRecorderRef.current.getNextWriteBeat());
       setFreePlaySystemIndex(0);
-      if (mode === 'freeplay') {
-        setCoachBanner(
-          `📖 Opened "${nextSong.title}" (${nextSong.notes.length} notes) — tap Replay or keep adding pages!`,
-        );
-        return;
-      }
     }
     resetPracticeState(nextSong, 0);
-    setCoachBanner(`Loaded "${nextSong.title}" (${nextSong.keyName}). Tap Start or Listen!`);
+    setCoachBanner(
+      transition.toastText
+        ? `${transition.toastText} — tap Start whenever your hands are ready!`
+        : `Loaded "${nextSong.title}" (${nextSong.keyName}). Tap Start or Listen!`,
+    );
   };
 
   const startPracticeRun = (
@@ -1947,7 +2017,7 @@ export default function PianoBuddyApp() {
               style={[styles.songPickerTitle, isPhoneCompact && styles.songPickerTitleCompact]}
               numberOfLines={1}
             >
-              {mode === 'freeplay' ? freePlaySong.title : song.title}
+              {mode === 'freeplay' ? 'Free Play • Load a Song...' : song.title}
             </Text>
             <Text style={styles.songPickerCaret}>▾</Text>
           </Pressable>
@@ -2207,63 +2277,90 @@ export default function PianoBuddyApp() {
       {/* CENTERPIECE: MULTI-MODE STAGE (Grand Staff Walkthrough / Note Highway / Free-Play Book) */}
       <View style={styles.stageArea}>
         {playExperience === 'highway' && mode !== 'freeplay' ? (
-          <View style={styles.highwayStage}>
-            {/* Top Live Scrolling Grand Staff Strip (shows real sheet music overhead as notes cascade!) */}
-            <View
-              style={[
-                styles.highwayStaffStrip,
-                { height: isShortHeight ? 86 : isPortrait ? 128 : 114 },
-              ]}
-            >
-              <GrandStaffView
-                song={song}
-                currentBeat={displayedBeat}
-                systemIndex={activeSystemIndex}
-                mode={mode}
-                isWaitingForInput={mode === 'wait' && isPlaying}
-                outcomes={outcomes}
-                targetNoteIds={targetNoteIds}
-                retryNoteIds={retryNoteIds}
-                liveHeardMidis={audio.activeMidis}
-                wrongHeardMidi={wrongHeardMidi}
-                transientWrongGhosts={transientWrongGhosts}
-                wrongNoteStamps={wrongNoteStamps}
-                showReviewStamps={showReviewStamps}
-                measuresPerSystemOverride={effectiveMeasures}
-                isPortrait={isPortrait}
-                compact
-                forceSingleLine
-                hideHeader
-                enableHalfPageTurn={false}
-                showNoteLabels={showNoteLabels}
-                showFingers={showFingers}
-                loopMeasureRange={loopMeasureRange}
-                onSelectMeasure={handleSelectMeasure}
-                onChangeSystem={handleChangeSystem}
-                width={sheetWidth}
-                height={isShortHeight ? 86 : isPortrait ? 128 : 114}
-              />
-            </View>
+          (() => {
+            const highwayStaffHeight = isShortHeight
+              ? 112
+              : isPortrait
+                ? Math.max(210, Math.min(265, Math.round(winHeight * 0.26)))
+                : Math.max(175, Math.min(220, Math.round(winHeight * 0.25)));
+            const highwaySystemIndex = beatToSystemIndex(song, displayedBeat, 2);
 
-            {/* Pop-Out Beat Saber / Rock Band Falling-Notes Highway aligned 1-to-1 with CompactKeyboard */}
-            <NoteHighwayView
-              song={song}
-              currentBeat={displayedBeat}
-              mode={mode}
-              isPlaying={isPlaying}
-              isWaitingForInput={mode === 'wait' && isPlaying}
-              outcomes={outcomes}
-              targetNoteIds={targetNoteIds}
-              retryNoteIds={retryNoteIds}
-              activeMidis={activeMidiSet}
-              wrongMidi={wrongHeardMidi}
-              combo={combo}
-              score={score}
-              showNoteLabels={showNoteLabels}
-              showFingers={showFingers}
-              lastFeedback={coachBanner}
-            />
-          </View>
+            return (
+              <View style={styles.highwayStage}>
+                {/* Enlarged 2-Measure Zoomed Top Live Grand Staff Ribbon (24-28% portrait height!) */}
+                {!highwayStaffCollapsed ? (
+                  <View style={[styles.highwayStaffStrip, { height: highwayStaffHeight }]}>
+                    <GrandStaffView
+                      song={song}
+                      currentBeat={displayedBeat}
+                      systemIndex={highwaySystemIndex}
+                      mode={mode}
+                      isWaitingForInput={mode === 'wait' && isPlaying}
+                      outcomes={outcomes}
+                      targetNoteIds={targetNoteIds}
+                      retryNoteIds={retryNoteIds}
+                      liveHeardMidis={audio.activeMidis}
+                      wrongHeardMidi={wrongHeardMidi}
+                      transientWrongGhosts={transientWrongGhosts}
+                      wrongNoteStamps={wrongNoteStamps}
+                      showReviewStamps={showReviewStamps}
+                      measuresPerSystemOverride={2}
+                      isPortrait={isPortrait}
+                      compact
+                      forceSingleLine
+                      hideHeader
+                      enableHalfPageTurn={false}
+                      noteColorMode={noteColorMode}
+                      showNoteLabels={showNoteLabels}
+                      showFingers={showFingers}
+                      loopMeasureRange={loopMeasureRange}
+                      onSelectMeasure={handleSelectMeasure}
+                      onChangeSystem={handleChangeSystem}
+                      width={sheetWidth}
+                      height={highwayStaffHeight}
+                    />
+                    <Pressable
+                      onPress={() => setHighwayStaffCollapsed(true)}
+                      style={styles.highwayStaffToggleBtn}
+                      accessibilityLabel="Collapse top Grand Staff"
+                    >
+                      <Text style={styles.highwayStaffToggleText}>▲ Hide Staff</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <Pressable
+                    onPress={() => setHighwayStaffCollapsed(false)}
+                    style={styles.highwayStaffCollapsedBar}
+                    accessibilityLabel="Expand top Grand Staff"
+                  >
+                    <Text style={styles.highwayStaffCollapsedText}>
+                      🎼 ▼ Show Grand Staff ({song.title})
+                    </Text>
+                  </Pressable>
+                )}
+
+                {/* Pop-Out Beat Saber / Rock Band Falling-Notes Highway aligned 1-to-1 with CompactKeyboard */}
+                <NoteHighwayView
+                  song={song}
+                  currentBeat={displayedBeat}
+                  mode={mode}
+                  isPlaying={isPlaying}
+                  isWaitingForInput={mode === 'wait' && isPlaying}
+                  outcomes={outcomes}
+                  targetNoteIds={targetNoteIds}
+                  retryNoteIds={retryNoteIds}
+                  activeMidis={activeMidiSet}
+                  wrongMidi={wrongHeardMidi}
+                  combo={combo}
+                  score={score}
+                  showNoteLabels={showNoteLabels}
+                  showFingers={showFingers}
+                  noteColorMode={noteColorMode}
+                  lastFeedback={coachBanner}
+                />
+              </View>
+            );
+          })()
         ) : (
           <GrandStaffView
             song={displayedSong}
@@ -2287,6 +2384,7 @@ export default function PianoBuddyApp() {
             enableHalfPageTurn={
               mode !== 'freeplay' && isPlaying && !showReviewStamps && manualSystemIndex === null
             }
+            noteColorMode={noteColorMode}
             showNoteLabels={showNoteLabels}
             showFingers={showFingers}
             loopMeasureRange={loopMeasureRange}
@@ -2295,6 +2393,17 @@ export default function PianoBuddyApp() {
             width={sheetWidth}
             height={isShortHeight ? 210 : isPortrait ? 680 : 480}
           />
+        )}
+
+        {/* Brief Subtle Confirmation Pill when auto-switching out of Free Play Book */}
+        {modeSwitchToast && (
+          <View style={styles.modeSwitchToastWrap} pointerEvents="none">
+            <View style={styles.modeSwitchToastPill}>
+              <Text style={styles.modeSwitchToastText} numberOfLines={1}>
+                ✨ {modeSwitchToast}
+              </Text>
+            </View>
+          </View>
         )}
 
         {/* Non-blocking Flow Mode Lead-In Count-In Overlay (so the player sees Beat 1 notes clearly!) */}
@@ -2746,6 +2855,25 @@ export default function PianoBuddyApp() {
             </Pressable>
           )}
 
+          <Pressable
+            onPress={() => handleChangeNoteColorMode(nextNoteColorMode(noteColorMode))}
+            style={[
+              styles.toggleChip,
+              isPhoneCompact && styles.toggleChipCompact,
+              noteColorMode !== 'classic' && styles.toggleChipActive,
+            ]}
+          >
+            <Text
+              style={[
+                styles.toggleText,
+                isPhoneCompact && styles.toggleTextCompact,
+                noteColorMode !== 'classic' && styles.toggleTextActive,
+              ]}
+            >
+              {noteColorModeLabel(noteColorMode, isPhoneCompact)}
+            </Text>
+          </Pressable>
+
           {hasReviewData && mode !== 'freeplay' && (
             <Pressable
               onPress={() => setShowReviewStamps((v) => !v)}
@@ -2786,6 +2914,7 @@ export default function PianoBuddyApp() {
             targetMidis={targetMidis}
             upcomingMidis={upcomingMidis}
             leftHandTargetMidis={leftHandTargetMidis}
+            noteColorMode={noteColorMode}
             wrongMidi={wrongHeardMidi}
             onPressKey={audio.injectManualNoteOn}
             onReleaseKey={audio.injectManualNoteOff}
@@ -2833,6 +2962,8 @@ export default function PianoBuddyApp() {
           setTempoScale(targetBpm / Math.max(1, song.bpm));
         }}
         onResetBpm={() => setTempoScale(1.0)}
+        noteColorMode={noteColorMode}
+        onChangeNoteColorMode={handleChangeNoteColorMode}
         showNoteLabels={showNoteLabels}
         onToggleNoteLabels={() => setShowNoteLabels((v) => !v)}
         showFingers={showFingers}
@@ -3038,6 +3169,65 @@ const styles = StyleSheet.create({
   highwayStaffStrip: {
     width: '100%',
     flexShrink: 0,
+    position: 'relative',
+  },
+  highwayStaffToggleBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 8,
+    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+    borderWidth: 1,
+    borderColor: '#475569',
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+    zIndex: 25,
+  },
+  highwayStaffToggleText: {
+    color: '#F8FAFC',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  highwayStaffCollapsedBar: {
+    backgroundColor: '#131C31',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 10,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  highwayStaffCollapsedText: {
+    color: '#BAE6FD',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  modeSwitchToastWrap: {
+    position: 'absolute',
+    top: 10,
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 60,
+  },
+  modeSwitchToastPill: {
+    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+    borderWidth: 1.5,
+    borderColor: '#38BDF8',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    shadowColor: '#000',
+    shadowOpacity: 0.35,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
+  },
+  modeSwitchToastText: {
+    color: '#E0F2FE',
+    fontSize: 12.5,
+    fontWeight: '900',
   },
   catchUpFloat: {
     position: 'absolute',

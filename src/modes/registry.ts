@@ -1,4 +1,7 @@
+import { PracticeMode } from '../engine/practiceEngine';
 import { PlayExperienceDefinition, PlayExperienceId } from './types';
+
+export type SongPracticeExperienceId = Exclude<PlayExperienceId, 'freeplay'>;
 
 /**
  * Central registry of all Piano Remora playable experiences.
@@ -50,4 +53,43 @@ export const PLAY_EXPERIENCES: readonly PlayExperienceDefinition[] = [
 
 export function getPlayExperience(id: PlayExperienceId): PlayExperienceDefinition {
   return PLAY_EXPERIENCES.find((m) => m.id === id) ?? PLAY_EXPERIENCES[0];
+}
+
+export interface SongSelectTransition {
+  nextExperience: PlayExperienceId;
+  nextPracticeMode: PracticeMode;
+  autoSwitched: boolean;
+  toastText: string | null;
+}
+
+/**
+ * Resolves the active Play Experience & PracticeMode whenever a user selects a piece from
+ * "Choose a Piece". If currently in Free Play Book (LIVE), immediately transitions out into
+ * the user's last-used song-practice mode (Grand Staff Walkthrough or Note Highway) so selecting
+ * a song is never a silent no-op!
+ */
+export function resolveExperienceOnSongSelect(
+  currentExperience: PlayExperienceId,
+  currentPracticeMode: PracticeMode,
+  lastSongExperience: SongPracticeExperienceId,
+  songTitle: string,
+): SongSelectTransition {
+  if (currentExperience === 'freeplay' || currentPracticeMode === 'freeplay') {
+    const targetExp: SongPracticeExperienceId =
+      lastSongExperience === 'highway' ? 'highway' : 'staff';
+    const def = getPlayExperience(targetExp);
+    const label = targetExp === 'highway' ? 'Note Highway' : 'Grand Staff';
+    return {
+      nextExperience: targetExp,
+      nextPracticeMode: def.defaultPracticeMode,
+      autoSwitched: true,
+      toastText: `Switched to ${label} • ${songTitle}`,
+    };
+  }
+  return {
+    nextExperience: currentExperience,
+    nextPracticeMode: currentPracticeMode,
+    autoSwitched: false,
+    toastText: null,
+  };
 }
