@@ -1,6 +1,8 @@
 import React, { useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { isBlackKey, midiToName } from '../dsp/musicTheory';
+export { computeKeyboardLaneGeometry } from '../modes/keyboardGeometry';
+export type { KeyboardLane } from '../modes/keyboardGeometry';
 
 export interface CompactKeyboardProps {
   startMidi?: number; // default 41 (F2)
@@ -8,6 +10,10 @@ export interface CompactKeyboardProps {
   activeMidis: Set<number>;
   activeConfidences?: Record<number, number>;
   targetMidis: Set<number>;
+  /** Keys coming up next (1-2 beats ahead in Flow / Highway mode) shown as a soft preview tint */
+  upcomingMidis?: Set<number>;
+  /** Optional hand coloring for target keys (e.g. Note Highway cyan RH / violet-amber LH) */
+  leftHandTargetMidis?: Set<number>;
   wrongMidi: number | null;
   onPressKey: (midi: number) => void;
   onReleaseKey?: (midi: number) => void;
@@ -20,6 +26,8 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
   activeMidis,
   activeConfidences,
   targetMidis,
+  upcomingMidis,
+  leftHandTargetMidis,
   wrongMidi,
   onPressKey,
   onReleaseKey,
@@ -57,16 +65,21 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
         {whiteKeys.map((k) => {
           const isActive = activeMidis.has(k.midi);
           const isTarget = targetMidis.has(k.midi);
+          const isUpcoming = !isTarget && Boolean(upcomingMidis?.has(k.midi));
+          const isLeftTarget = isTarget && Boolean(leftHandTargetMidis?.has(k.midi));
           const isWrong = wrongMidi === k.midi;
           const isMiddleC = k.midi === 60;
           const conf = Math.max(0.45, Math.min(1, activeConfidences?.[k.midi] ?? 0.92));
-          const showLabel = isActive || isWrong || isTarget || isMiddleC || k.name.startsWith('C');
+          const showLabel =
+            isActive || isWrong || isTarget || isUpcoming || isMiddleC || k.name.startsWith('C');
 
           let bg = '#F8FAFC';
           if (isWrong) bg = '#FDA4AF';
           else if (isActive && isTarget) bg = conf >= 0.72 ? '#34D399' : '#6EE7B7';
           else if (isActive) bg = conf >= 0.72 ? '#38BDF8' : '#7DD3FC';
+          else if (isLeftTarget) bg = '#FDE68A';
           else if (isTarget) bg = '#BFDBFE';
+          else if (isUpcoming) bg = '#E0F2FE';
 
           return (
             <Pressable
@@ -75,7 +88,18 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
               onPressOut={() => onReleaseKey?.(k.midi)}
               style={[styles.whiteKey, { backgroundColor: bg, paddingBottom: isTall ? 8 : 4 }]}
             >
-              {isTarget && <View style={[styles.targetDot, isTall && styles.targetDotTall]} />}
+              {isTarget && (
+                <View
+                  style={[
+                    styles.targetDot,
+                    isTall && styles.targetDotTall,
+                    isLeftTarget && { backgroundColor: '#D97706' },
+                  ]}
+                />
+              )}
+              {isUpcoming && !isActive && (
+                <View style={[styles.upcomingDot, isTall && styles.upcomingDotTall]} />
+              )}
               {showLabel && (
                 <Text
                   numberOfLines={1}
@@ -84,6 +108,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
                     isTall && styles.keyLabelTall,
                     isMiddleC && styles.middleCLabel,
                     isTarget && !isActive && styles.targetKeyLabel,
+                    isUpcoming && !isActive && styles.upcomingKeyLabel,
                     (isActive || isWrong) && styles.activeWhiteKeyLabel,
                   ]}
                 >
@@ -99,16 +124,20 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
       {blackKeys.map((k) => {
         const isActive = activeMidis.has(k.midi);
         const isTarget = targetMidis.has(k.midi);
+        const isUpcoming = !isTarget && Boolean(upcomingMidis?.has(k.midi));
+        const isLeftTarget = isTarget && Boolean(leftHandTargetMidis?.has(k.midi));
         const isWrong = wrongMidi === k.midi;
         const conf = Math.max(0.45, Math.min(1, activeConfidences?.[k.midi] ?? 0.92));
-        const showBlackLabel = isActive || isWrong || isTarget;
+        const showBlackLabel = isActive || isWrong || isTarget || isUpcoming;
         const prettyBlackName = k.name.replace('#', '♯');
 
         let bg = '#1E293B';
         if (isWrong) bg = '#E11D48';
         else if (isActive && isTarget) bg = conf >= 0.72 ? '#059669' : '#10B981';
         else if (isActive) bg = conf >= 0.72 ? '#0284C7' : '#0EA5E9';
+        else if (isLeftTarget) bg = '#D97706';
         else if (isTarget) bg = '#2563EB';
+        else if (isUpcoming) bg = '#1E40AF';
 
         const leftPct = k.whiteIndexBefore * whitePct - whitePct * 0.32;
         return (
@@ -189,6 +218,20 @@ const styles = StyleSheet.create({
     borderRadius: 5,
     marginBottom: 6,
   },
+  upcomingDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#38BDF8',
+    opacity: 0.78,
+    marginBottom: 4,
+  },
+  upcomingDotTall: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    marginBottom: 6,
+  },
   keyLabel: {
     fontSize: 9,
     fontWeight: '700',
@@ -204,6 +247,10 @@ const styles = StyleSheet.create({
   targetKeyLabel: {
     color: '#1E3A8A',
     fontWeight: '900',
+  },
+  upcomingKeyLabel: {
+    color: '#0369A1',
+    fontWeight: '800',
   },
   activeWhiteKeyLabel: {
     color: '#0F172A',

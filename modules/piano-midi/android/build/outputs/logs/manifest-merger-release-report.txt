@@ -1,0 +1,16 @@
+-- Merging decision tree log ---
+manifest
+ADDED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml:2:13-83
+INJECTED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml:2:13-83
+	package
+		INJECTED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml
+	xmlns:android
+		ADDED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml:2:23-81
+uses-sdk
+INJECTED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml reason: use-sdk injection requested
+INJECTED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml
+INJECTED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml
+	android:targetSdkVersion
+		INJECTED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml
+	android:minSdkVersion
+		INJECTED from /home/antigravity/tduerig/piano-buddy/modules/piano-midi/android/build/intermediates/tmp/ProcessLibraryManifest/release/tempAndroidManifest14892292548420117844.xml

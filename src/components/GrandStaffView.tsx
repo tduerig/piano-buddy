@@ -18,7 +18,9 @@ import {
   PracticeMode,
   WrongNoteStamp,
   beatsPerMeasure,
+  computeHalfPageSystemSlots,
   effectiveMeasuresPerSystem,
+  getUpcomingBeatNotes,
   totalSystemsForSong,
 } from '../engine/practiceEngine';
 import { SheetNote, SheetSong, StaffHand } from '../songs/types';
@@ -55,6 +57,12 @@ export interface GrandStaffViewProps {
   isPortrait?: boolean;
   /** Compact header/padding mode for landscape phones */
   compact?: boolean;
+  /** Enables concert half-page look-ahead turns so the next line pre-loads before every page flip */
+  enableHalfPageTurn?: boolean;
+  /** Forces a compact single-system scrolling strip (e.g. top bar of Note Highway mode) */
+  forceSingleLine?: boolean;
+  /** Hides the parchment header bar (for embedded compact staff strips) */
+  hideHeader?: boolean;
   showNoteLabels: boolean;
   showFingers: boolean;
   loopMeasureRange: [number, number] | null;
@@ -236,6 +244,9 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   measuresPerSystemOverride,
   isPortrait = false,
   compact = false,
+  enableHalfPageTurn = false,
+  forceSingleLine = false,
+  hideHeader = false,
   showNoteLabels,
   showFingers,
   loopMeasureRange,
@@ -249,7 +260,8 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const [measuredBox, setMeasuredBox] = React.useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const boxW = Math.max(300, measuredBox.w > 100 ? measuredBox.w : width);
-  const boxH = Math.max(110, measuredBox.h > 80 ? measuredBox.h : height);
+  const minBoxH = forceSingleLine ? 84 : 110;
+  const boxH = Math.max(minBoxH, measuredBox.h > 60 ? measuredBox.h : height);
 
   const isFreePlayBook = mode === 'freeplay' && song.notes.length > 0;
   const showSheetContent = mode !== 'freeplay' || isFreePlayBook;
@@ -258,11 +270,17 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const measuresCount = effectiveMeasuresPerSystem(song, measuresPerSystemOverride);
   const totalSystems = totalSystemsForSong(song, measuresPerSystemOverride);
   const safeSystemIndex = Math.max(0, Math.min(totalSystems - 1, systemIndex));
+  const systemBeats = measuresCount * bpmMeasure;
+  const activeSysStartBeat = safeSystemIndex * systemBeats;
+  const progressInSystem = Math.max(
+    0,
+    Math.min(1, (currentBeat - activeSysStartBeat) / Math.max(0.01, systemBeats)),
+  );
 
   // Automatically show 2–3 stacked Grand Staff lines on iPads/tablets in BOTH portrait & landscape
-  // (including recorded Free Play Music Book pages!), while staying at 1 giant staff when Free Play is blank.
+  // (including recorded Free Play Music Book pages!), while staying at 1 staff when forced or blank.
   const maxLinesFit =
-    !showSheetContent
+    forceSingleLine || !showSheetContent
       ? 1
       : compact && boxH < 320
         ? 1
@@ -270,26 +288,70 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const linesPerPage = Math.min(totalSystems, maxLinesFit);
   const totalPages = Math.max(1, Math.ceil(totalSystems / linesPerPage));
   const currentPage = Math.min(totalPages - 1, Math.floor(safeSystemIndex / linesPerPage));
-  const pageStartSystem = currentPage * linesPerPage;
-  const visibleSystemsCount = Math.min(linesPerPage, totalSystems - pageStartSystem);
-  const visibleSystemIndices = useMemo(
-    () => Array.from({ length: visibleSystemsCount }, (_, i) => pageStartSystem + i),
-    [pageStartSystem, visibleSystemsCount],
+  const halfPageActive =
+    enableHalfPageTurn && showSheetContent && !forceSingleLine && linesPerPage >= 2;
+
+  const visibleSlots = useMemo(
+    () =>
+      computeHalfPageSystemSlots(
+        safeSystemIndex,
+        progressInSystem,
+        linesPerPage,
+        totalSystems,
+        halfPageActive,
+      ),
+    [halfPageActive, linesPerPage, progressInSystem, safeSystemIndex, totalSystems],
   );
+  const visibleSystemsCount = visibleSlots.length;
+  const activeSlotIdx = visibleSlots.findIndex((s) => s.role === 'active');
+
+  // 1-line screen look-ahead preview (last ~32% of the active line when another line follows)
+  const nextLinePreview = useMemo(() => {
+    if (
+      !showSheetContent ||
+      !enableHalfPageTurn ||
+      forceSingleLine ||
+      visibleSystemsCount > 1 ||
+      safeSystemIndex >= totalSystems - 1 ||
+      progressInSystem < 0.62
+    ) {
+      return null;
+    }
+    const nextSysBeat = (safeSystemIndex + 1) * systemBeats;
+    const notes = getUpcomingBeatNotes(song, nextSysBeat - 0.25, bpmMeasure);
+    if (notes.length === 0) return null;
+    const names = notes.map((n) => formatPrettyNoteName(n.name)).join(' + ');
+    const nextMeasureNum = (safeSystemIndex + 1) * measuresCount + 1;
+    return { nextMeasureNum, names };
+  }, [
+    bpmMeasure,
+    enableHalfPageTurn,
+    forceSingleLine,
+    measuresCount,
+    progressInSystem,
+    safeSystemIndex,
+    showSheetContent,
+    song,
+    systemBeats,
+    totalSystems,
+    visibleSystemsCount,
+  ]);
 
   // Uniform scale across all lines on the page keeps noteheads large & readable from 2.5 ft away;
   // when Free Play is blank, double the grand-staff scale so live notes fill the parchment cleanly!
-  const slotCountForScale = linesPerPage;
+  const slotCountForScale = Math.max(1, linesPerPage);
   const totalLogicalHeight =
     slotCountForScale * LOGICAL_HEIGHT + Math.max(0, slotCountForScale - 1) * SYSTEM_GAP;
   const maxScale =
-    !showSheetContent
-      ? isPortrait
-        ? 2.75
-        : 2.45
-      : isPortrait
-        ? 2.0
-        : 1.65;
+    forceSingleLine
+      ? 1.5
+      : !showSheetContent
+        ? isPortrait
+          ? 2.75
+          : 2.45
+        : isPortrait
+          ? 2.0
+          : 1.65;
   const scale = Math.min(maxScale, boxH / totalLogicalHeight);
   const vbW = Math.max(360, boxW / scale);
   const vbH = Math.max(totalLogicalHeight, boxH / scale);
@@ -304,7 +366,6 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const musicEndX = vbW - 22;
   const musicWidth = Math.max(140, musicEndX - musicStartX);
   const measureWidth = musicWidth / measuresCount;
-  const systemBeats = measuresCount * bpmMeasure;
 
   // Map a beat within a given system's start beat to logical SVG X coordinate
   const beatToXForSystem = (beat: number, sysStartBeat: number): number => {
@@ -322,12 +383,17 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   const durationBadgeAnchorIds = useMemo(() => {
     const anchors = new Set<string>();
     if (!showReviewStamps || mode === 'freeplay') return anchors;
-    const pageStartBeat = pageStartSystem * systemBeats;
-    const pageEndBeat = (pageStartSystem + visibleSystemsCount) * systemBeats;
+    const visibleRanges = visibleSlots.map((s) => ({
+      start: s.sysIdx * systemBeats,
+      end: (s.sysIdx + 1) * systemBeats,
+    }));
 
     const groups = new Map<string, SheetNote[]>();
     for (const note of song.notes) {
-      if (note.beat < pageStartBeat - 0.01 || note.beat >= pageEndBeat - 0.01) continue;
+      const inVisible = visibleRanges.some(
+        (r) => note.beat >= r.start - 0.01 && note.beat < r.end - 0.01,
+      );
+      if (!inVisible) continue;
       const grade = outcomes[note.id]?.durationGrade;
       if (grade !== 'too_short' && grade !== 'too_long') continue;
       const gKey = `${Math.round(note.beat * 16)}:${note.hand}:${grade}`;
@@ -343,7 +409,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
       if (sorted[0]) anchors.add(sorted[0].id);
     }
     return anchors;
-  }, [mode, outcomes, pageStartSystem, showReviewStamps, song.notes, systemBeats, visibleSystemsCount]);
+  }, [mode, outcomes, showReviewStamps, song.notes, systemBeats, visibleSlots]);
 
   // Review summary counts for the subtle sheet-header legend strip
   const reviewCounts = useMemo(() => {
@@ -419,124 +485,137 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
   };
 
   return (
-    <View style={[styles.sheetCard, compact && styles.sheetCardCompact]}>
+    <View
+      style={[
+        styles.sheetCard,
+        compact && styles.sheetCardCompact,
+        hideHeader && styles.sheetCardFrameless,
+      ]}
+    >
       {/* Compact Sheet Header Bar */}
-      <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
-        <View style={styles.sheetTitleGroup}>
-          <View style={styles.sheetTitleLine}>
-            <Text
-              style={[styles.sheetTitle, compact && styles.sheetTitleCompact]}
-              numberOfLines={1}
-            >
-              {mode === 'freeplay'
-                ? isFreePlayBook
-                  ? `📖 ${song.title}`
-                  : '📖 Free-Play Music Book'
-                : song.title}
-            </Text>
-            {mode === 'freeplay' && isReplayingBook && (
-              <View style={styles.bookBadgeReplay}>
-                <Text style={styles.bookBadgeReplayText}>▶ REPLAY</Text>
-              </View>
-            )}
-            {mode === 'freeplay' && !isReplayingBook && freePlayRecording && (
-              <View style={styles.bookBadgeRec}>
-                <Text style={styles.bookBadgeRecText}>● REC</Text>
-              </View>
-            )}
-            {compact && mode !== 'freeplay' && !showReviewStamps && (
-              <Text style={styles.sheetMetaInline} numberOfLines={1}>
-                • {song.keyName} {song.timeSignature[0]}/{song.timeSignature[1]}
+      {!hideHeader && (
+        <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
+          <View style={styles.sheetTitleGroup}>
+            <View style={styles.sheetTitleLine}>
+              <Text
+                style={[styles.sheetTitle, compact && styles.sheetTitleCompact]}
+                numberOfLines={1}
+              >
+                {mode === 'freeplay'
+                  ? isFreePlayBook
+                    ? `📖 ${song.title}`
+                    : '📖 Free-Play Music Book'
+                  : song.title}
               </Text>
-            )}
-            {compact && isFreePlayBook && (
-              <Text style={styles.sheetMetaInline} numberOfLines={1}>
-                • {song.notes.length} notes
+              {mode === 'freeplay' && isReplayingBook && (
+                <View style={styles.bookBadgeReplay}>
+                  <Text style={styles.bookBadgeReplayText}>▶ REPLAY</Text>
+                </View>
+              )}
+              {mode === 'freeplay' && !isReplayingBook && freePlayRecording && (
+                <View style={styles.bookBadgeRec}>
+                  <Text style={styles.bookBadgeRecText}>● REC</Text>
+                </View>
+              )}
+              {halfPageActive && totalSystems > linesPerPage && (
+                <View style={styles.lookAheadBadge}>
+                  <Text style={styles.lookAheadBadgeText}>AUTO-TURN</Text>
+                </View>
+              )}
+              {compact && mode !== 'freeplay' && !showReviewStamps && (
+                <Text style={styles.sheetMetaInline} numberOfLines={1}>
+                  • {song.keyName} {song.timeSignature[0]}/{song.timeSignature[1]}
+                </Text>
+              )}
+              {compact && isFreePlayBook && (
+                <Text style={styles.sheetMetaInline} numberOfLines={1}>
+                  • {song.notes.length} notes
+                </Text>
+              )}
+            </View>
+            {!compact && (
+              <Text style={styles.sheetMeta} numberOfLines={1}>
+                {mode === 'freeplay'
+                  ? isFreePlayBook
+                    ? `${song.notes.length} ${song.notes.length === 1 ? 'note' : 'notes'}  •  ${totalPages} ${totalPages === 1 ? 'page' : 'pages'}  •  Tap any measure to jump & replay`
+                    : 'Play any keys — your notes become pages in a playable Music Book!'
+                  : `${song.composer}  •  ${song.keyName}  •  ${song.timeSignature[0]}/${song.timeSignature[1]}${
+                      visibleSystemsCount > 1 ? `  •  ${visibleSystemsCount} lines` : ''
+                    }`}
               </Text>
             )}
           </View>
-          {!compact && (
-            <Text style={styles.sheetMeta} numberOfLines={1}>
-              {mode === 'freeplay'
-                ? isFreePlayBook
-                  ? `${song.notes.length} ${song.notes.length === 1 ? 'note' : 'notes'}  •  ${totalPages} ${totalPages === 1 ? 'page' : 'pages'}  •  Tap any measure to jump & replay`
-                  : 'Play any keys — your notes become pages in a playable Music Book!'
-                : `${song.composer}  •  ${song.keyName}  •  ${song.timeSignature[0]}/${song.timeSignature[1]}${
-                    visibleSystemsCount > 1 ? `  •  ${visibleSystemsCount} lines` : ''
-                  }`}
-            </Text>
+
+          {/* Subtle Review Mode Legend Strip when active */}
+          {showReviewStamps && mode !== 'freeplay' && (
+            <View style={[styles.reviewLegend, compact && styles.reviewLegendCompact]}>
+              <View style={styles.legendBadgeWrong}>
+                <Text style={styles.legendTextWrong}>
+                  ✕ Wrong{reviewCounts.wrong > 0 ? ` (${reviewCounts.wrong})` : ''}
+                </Text>
+              </View>
+              <View style={styles.legendBadgeShort}>
+                <Text style={styles.legendTextShort}>
+                  ▲ Short{reviewCounts.short > 0 ? ` (${reviewCounts.short})` : ''}
+                </Text>
+              </View>
+              <View style={styles.legendBadgeLong}>
+                <Text style={styles.legendTextLong}>
+                  ━ Long{reviewCounts.long > 0 ? ` (${reviewCounts.long})` : ''}
+                </Text>
+              </View>
+            </View>
+          )}
+
+          {showSheetContent && totalPages > 1 && (
+            <View style={styles.systemPager}>
+              <Pressable
+                onPress={() => onChangeSystem?.(Math.max(0, (currentPage - 1) * linesPerPage))}
+                disabled={currentPage === 0}
+                style={[
+                  styles.pagerBtn,
+                  compact && styles.pagerBtnCompact,
+                  currentPage === 0 && styles.pagerBtnDisabled,
+                ]}
+              >
+                <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
+                  {compact ? '‹' : '‹ Prev'}
+                </Text>
+              </Pressable>
+              <Text style={[styles.pagerLabel, compact && styles.pagerLabelCompact]}>
+                {compact
+                  ? `${currentPage + 1}/${totalPages}`
+                  : `Page ${currentPage + 1}/${totalPages}`}
+              </Text>
+              <Pressable
+                onPress={() =>
+                  onChangeSystem?.(Math.min(totalSystems - 1, (currentPage + 1) * linesPerPage))
+                }
+                disabled={currentPage >= totalPages - 1}
+                style={[
+                  styles.pagerBtn,
+                  compact && styles.pagerBtnCompact,
+                  currentPage >= totalPages - 1 && styles.pagerBtnDisabled,
+                ]}
+              >
+                <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
+                  {compact ? '›' : 'Next ›'}
+                </Text>
+              </Pressable>
+            </View>
           )}
         </View>
-
-        {/* Subtle Review Mode Legend Strip when active */}
-        {showReviewStamps && mode !== 'freeplay' && (
-          <View style={[styles.reviewLegend, compact && styles.reviewLegendCompact]}>
-            <View style={styles.legendBadgeWrong}>
-              <Text style={styles.legendTextWrong}>
-                ✕ Wrong{reviewCounts.wrong > 0 ? ` (${reviewCounts.wrong})` : ''}
-              </Text>
-            </View>
-            <View style={styles.legendBadgeShort}>
-              <Text style={styles.legendTextShort}>
-                ▲ Short{reviewCounts.short > 0 ? ` (${reviewCounts.short})` : ''}
-              </Text>
-            </View>
-            <View style={styles.legendBadgeLong}>
-              <Text style={styles.legendTextLong}>
-                ━ Long{reviewCounts.long > 0 ? ` (${reviewCounts.long})` : ''}
-              </Text>
-            </View>
-          </View>
-        )}
-
-        {showSheetContent && totalPages > 1 && (
-          <View style={styles.systemPager}>
-            <Pressable
-              onPress={() => onChangeSystem?.(Math.max(0, (currentPage - 1) * linesPerPage))}
-              disabled={currentPage === 0}
-              style={[
-                styles.pagerBtn,
-                compact && styles.pagerBtnCompact,
-                currentPage === 0 && styles.pagerBtnDisabled,
-              ]}
-            >
-              <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
-                {compact ? '‹' : '‹ Prev'}
-              </Text>
-            </Pressable>
-            <Text style={[styles.pagerLabel, compact && styles.pagerLabelCompact]}>
-              {compact
-                ? `${currentPage + 1}/${totalPages}`
-                : `Page ${currentPage + 1}/${totalPages}`}
-            </Text>
-            <Pressable
-              onPress={() =>
-                onChangeSystem?.(Math.min(totalSystems - 1, (currentPage + 1) * linesPerPage))
-              }
-              disabled={currentPage >= totalPages - 1}
-              style={[
-                styles.pagerBtn,
-                compact && styles.pagerBtnCompact,
-                currentPage >= totalPages - 1 && styles.pagerBtnDisabled,
-              ]}
-            >
-              <Text style={[styles.pagerBtnText, compact && styles.pagerBtnTextCompact]}>
-                {compact ? '›' : 'Next ›'}
-              </Text>
-            </Pressable>
-          </View>
-        )}
-      </View>
+      )}
 
       {/* Static Grand Staff SVG (1–3 stacked lines) + Moving Playhead */}
       <View
-        style={styles.svgStage}
+        style={[styles.svgStage, forceSingleLine && styles.svgStageStrip]}
         onLayout={(e) => {
           const w = Math.floor(e.nativeEvent.layout.width);
           const h = Math.floor(e.nativeEvent.layout.height);
           if (
             w > 100 &&
-            h > 80 &&
+            h > (forceSingleLine ? 55 : 80) &&
             (Math.abs(w - measuredBox.w) > 2 || Math.abs(h - measuredBox.h) > 2)
           ) {
             setMeasuredBox({ w, h });
@@ -591,14 +670,18 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
             {/* Warm concert-paper background */}
             <Rect x={0} y={0} width={vbW} height={vbH} fill="#FAF8F3" />
 
-            {visibleSystemIndices.map((sysIdx, slotIdx) => {
+            {visibleSlots.map((slot, slotIdx) => {
+              const sysIdx = slot.sysIdx;
               const slotYOffset = pageTopPad + slotIdx * (LOGICAL_HEIGHT + SYSTEM_GAP);
               const trebleTopY = BASE_TREBLE_TOP_Y + slotYOffset;
               const bassTopY = BASE_BASS_TOP_Y + slotYOffset;
               const sysStartMeasure = sysIdx * measuresCount;
               const sysStartBeat = sysStartMeasure * bpmMeasure;
               const sysEndBeat = sysStartBeat + systemBeats;
-              const isActiveLine = sysIdx === safeSystemIndex;
+              const isActiveLine = slot.role === 'active';
+              const isUpNextLine = slot.role === 'up_next' && halfPageActive && visibleSystemsCount > 1;
+              const isPreviousLine = slot.role === 'previous' && halfPageActive && visibleSystemsCount > 1;
+              const upNextWrapsAbove = isUpNextLine && activeSlotIdx >= 0 && slotIdx < activeSlotIdx;
 
               const sysNotes =
                 !showSheetContent
@@ -634,7 +717,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
               }
 
               return (
-                <G key={`sys-slot-${sysIdx}`}>
+                <G key={`sys-slot-${slotIdx}-${sysIdx}`} opacity={isPreviousLine ? 0.55 : 1}>
                   {/* Subtle hairline divider between stacked sheet lines */}
                   {slotIdx > 0 && (
                     <Line
@@ -647,17 +730,52 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
                     />
                   )}
 
-                  {/* Subtle active-line indicator strip when showing multiple lines */}
+                  {/* Active-line gold/blue accent strip when showing multiple lines */}
                   {visibleSystemsCount > 1 && isActiveLine && showSheetContent && (
                     <Rect
                       x={4}
-                      y={trebleTopY - 12}
-                      width={3.5}
-                      height={bassTopY + STAFF_HEIGHT - trebleTopY + 24}
+                      y={trebleTopY - 14}
+                      width={4}
+                      height={bassTopY + STAFF_HEIGHT - trebleTopY + 28}
                       rx={2}
                       fill={isWaitingForInput ? '#2563EB' : '#F59E0B'}
-                      opacity={0.75}
+                      opacity={0.85}
                     />
+                  )}
+
+                  {/* Concert Half-Page Turn "UP NEXT" cue bar & pill badge */}
+                  {isUpNextLine && (
+                    <G>
+                      <Rect
+                        x={4}
+                        y={trebleTopY - 14}
+                        width={3.5}
+                        height={bassTopY + STAFF_HEIGHT - trebleTopY + 28}
+                        rx={2}
+                        fill="#0EA5E9"
+                        opacity={0.78}
+                      />
+                      <Rect
+                        x={musicEndX - 116}
+                        y={trebleTopY - 30}
+                        width={116}
+                        height={16}
+                        rx={8}
+                        fill="#E0F2FE"
+                        stroke="#38BDF8"
+                        strokeWidth={1}
+                      />
+                      <SvgText
+                        x={musicEndX - 58}
+                        y={trebleTopY - 19}
+                        fontSize={8.5}
+                        fontWeight="900"
+                        fill="#0369A1"
+                        textAnchor="middle"
+                      >
+                        {`${upNextWrapsAbove ? 'UP NEXT ↗' : 'UP NEXT ↘'} LINE ${sysIdx + 1}`}
+                      </SvgText>
+                    </G>
                   )}
 
                   {/* Highlight looped measure range if active */}
@@ -1372,10 +1490,20 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
           </Svg>
         </View>
 
+        {/* 1-Line Compact Screen Look-Ahead Banner before page flip */}
+        {nextLinePreview && (
+          <View style={styles.nextLineToast} pointerEvents="none">
+            <Text style={styles.nextLineToastText} numberOfLines={1}>
+              NEXT LINE (M{nextLinePreview.nextMeasureNum}) → {nextLinePreview.names}
+            </Text>
+          </View>
+        )}
+
         {/* Full-System Tappable Measure Hotspots across ALL visible lines (tap any measure to jump!) */}
         {showSheetContent && onSelectMeasure && (
           <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
-            {visibleSystemIndices.map((sysIdx, slotIdx) => {
+            {visibleSlots.map((slot, slotIdx) => {
+              const sysIdx = slot.sysIdx;
               const slotYOffset = pageTopPad + slotIdx * (LOGICAL_HEIGHT + SYSTEM_GAP);
               const rowTop = Math.max(0, slotYOffset * scale);
               const rowHeight = Math.max(60, LOGICAL_HEIGHT * scale);
@@ -1383,7 +1511,7 @@ export const GrandStaffView: React.FC<GrandStaffViewProps> = React.memo(({
 
               return (
                 <View
-                  key={`m-hit-row-${sysIdx}`}
+                  key={`m-hit-row-${slotIdx}-${sysIdx}`}
                   style={[styles.measureHitRow, { top: rowTop, height: rowHeight }]}
                   pointerEvents="box-none"
                 >
@@ -1428,6 +1556,11 @@ const styles = StyleSheet.create({
   },
   sheetCardCompact: {
     borderRadius: 12,
+  },
+  sheetCardFrameless: {
+    borderRadius: 10,
+    shadowOpacity: 0.14,
+    shadowRadius: 6,
   },
   sheetHeader: {
     flexDirection: 'row',
@@ -1490,6 +1623,20 @@ const styles = StyleSheet.create({
     fontSize: 9.5,
     fontWeight: '900',
     letterSpacing: 0.4,
+  },
+  lookAheadBadge: {
+    backgroundColor: '#E0F2FE',
+    borderWidth: 1,
+    borderColor: '#38BDF8',
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 999,
+  },
+  lookAheadBadgeText: {
+    color: '#0369A1',
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.3,
   },
   sheetMetaInline: {
     color: '#64748B',
@@ -1591,6 +1738,30 @@ const styles = StyleSheet.create({
     minHeight: 110,
     overflow: 'hidden',
     backgroundColor: '#FAF8F3',
+  },
+  svgStageStrip: {
+    minHeight: 76,
+  },
+  nextLineToast: {
+    position: 'absolute',
+    right: 10,
+    bottom: 8,
+    backgroundColor: 'rgba(14, 165, 233, 0.94)',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: '#7DD3FC',
+    shadowColor: '#000',
+    shadowOpacity: 0.18,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  nextLineToastText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '900',
+    letterSpacing: 0.2,
   },
   measureHitRow: {
     position: 'absolute',

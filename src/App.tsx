@@ -25,7 +25,10 @@ import { AcousticLabModal } from './components/AcousticLabModal';
 import { CalibratorModal } from './components/CalibratorModal';
 import { CompactKeyboard } from './components/CompactKeyboard';
 import { GrandStaffView, TransientWrongGhost } from './components/GrandStaffView';
+import { ModePickerModal } from './components/ModePickerModal';
+import { NoteHighwayView } from './components/NoteHighwayView';
 import { SessionSummaryModal } from './components/SessionSummaryModal';
+import { SettingsDrawerModal } from './components/SettingsDrawerModal';
 import { SongBestStats, SongPickerModal } from './components/SongPickerModal';
 import { midiToName } from './dsp/musicTheory';
 import { MidiNoteEvent } from './dsp/polyphonicDetector';
@@ -41,9 +44,11 @@ import {
   buildSessionSummary,
   comboMultiplierForStreak,
   comboTierLabel,
+  computeCatchUpRewindBeat,
   computeFlowStartBeat,
   computeHonestAccuracyPct,
   computeLeadInStatus,
+  getUpcomingBeatNotes,
   gradeNoteDuration,
   groupSongByBeat,
   isTransientAcousticGhost,
@@ -61,12 +66,15 @@ import {
   parseBookSongs,
   serializeBookSongs,
 } from './engine/freePlayBook';
+import { getPlayExperience } from './modes/registry';
+import { PlayExperienceId } from './modes/types';
 import { ACOUSTIC_ENVIRONMENTS, AcousticEnvironmentPreset } from './sim/acousticPianoSim';
 import { SONG_LIBRARY } from './songs/library';
 import { SheetSong, songTotalBeats } from './songs/types';
 
 const STORAGE_KEY_STATS = 'piano_buddy_stats_v1';
 const STORAGE_KEY_FLOW_LEADIN = 'piano_remora_flow_leadin_v1';
+const STORAGE_KEY_ELASTIC_FLOW = 'piano_remora_elastic_flow_v1';
 
 interface SavedStats {
   totalXp: number;
@@ -192,17 +200,23 @@ export default function PianoBuddyApp() {
 
   // --- Song & Practice Mode State ---
   const [selectedSongId, setSelectedSongId] = useState<string>(SONG_LIBRARY[0].id);
+  const [playExperience, setPlayExperience] = useState<PlayExperienceId>('staff');
   const [mode, setMode] = useState<PracticeMode>('wait');
   const [tempoScale, setTempoScale] = useState<number>(1.0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [metronomeOn, setMetronomeOn] = useState<boolean>(false);
   const [leadInMeasures, setLeadInMeasures] = useState<LeadInMeasures>(1);
+  const [elasticFlow, setElasticFlow] = useState<boolean>(false);
+  const [showFlowCatchUpPill, setShowFlowCatchUpPill] = useState<boolean>(false);
+  const [isElasticHolding, setIsElasticHolding] = useState<boolean>(false);
   const [showNoteLabels, setShowNoteLabels] = useState<boolean>(true);
   const [showFingers, setShowFingers] = useState<boolean>(true);
   const [showKeyboard, setShowKeyboard] = useState<boolean>(() => winHeight >= 470);
   const userToggledKeyboardRef = useRef<boolean>(false);
   const [loopMeasureRange, setLoopMeasureRange] = useState<[number, number] | null>(null);
   const [isSongPickerOpen, setIsSongPickerOpen] = useState<boolean>(false);
+  const [isModePickerOpen, setIsModePickerOpen] = useState<boolean>(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [isCalibratorOpen, setIsCalibratorOpen] = useState<boolean>(false);
 
   // Sync default keyboard visibility on mount / viewport resize unless user explicitly toggled it
@@ -300,6 +314,9 @@ export default function PianoBuddyApp() {
   const ghostFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastMetronomeBeatRef = useRef<number>(Number.NEGATIVE_INFINITY);
   const flowAnchorBeatRef = useRef<number>(0);
+  const flowConsecutiveMissedRef = useRef<number>(0);
+  const elasticFlowRef = useRef<boolean>(elasticFlow);
+  const isElasticHoldingRef = useRef<boolean>(isElasticHolding);
   const loopRangeRef = useRef(loopMeasureRange);
   const freePlayRecordingRef = useRef(freePlayRecording);
   const isReplayingBookRef = useRef(isReplayingBook);
@@ -319,13 +336,15 @@ export default function PianoBuddyApp() {
     effectiveBpmRef.current = effectiveBpm;
     songRef.current = song;
     chordGroupsRef.current = chordGroups;
+    elasticFlowRef.current = elasticFlow;
+    isElasticHoldingRef.current = isElasticHolding;
     loopRangeRef.current = loopMeasureRange;
     freePlayRecordingRef.current = freePlayRecording;
     isReplayingBookRef.current = isReplayingBook;
     freePlaySongRef.current = freePlaySong;
   });
 
-  // Load persisted XP / best accuracy, score, grade, Flow lead-in & saved Free Play Music Book songs
+  // Load persisted XP / best accuracy, score, grade, Flow lead-in, Elastic Flow & saved Free Play Music Book songs
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY_STATS)
       .then((raw) => {
@@ -346,6 +365,13 @@ export default function PianoBuddyApp() {
         if (raw === '0' || raw === '1' || raw === '2') {
           setLeadInMeasures(Number(raw) as LeadInMeasures);
         }
+      })
+      .catch(() => {});
+
+    AsyncStorage.getItem(STORAGE_KEY_ELASTIC_FLOW)
+      .then((raw) => {
+        if (raw === 'true') setElasticFlow(true);
+        else if (raw === 'false') setElasticFlow(false);
       })
       .catch(() => {});
 
@@ -504,6 +530,10 @@ export default function PianoBuddyApp() {
       setRetryNoteIds(new Set());
       setShowWarmupToast(false);
       consecutiveWrongRef.current = 0;
+      flowConsecutiveMissedRef.current = 0;
+      setShowFlowCatchUpPill(false);
+      isElasticHoldingRef.current = false;
+      setIsElasticHolding(false);
       setManualSystemIndex(null);
       setShowReviewStamps(false);
       setLastCompletedSummary(null);
@@ -951,6 +981,12 @@ export default function PianoBuddyApp() {
 
       if (bestNote) {
         consecutiveWrongRef.current = 0;
+        flowConsecutiveMissedRef.current = 0;
+        setShowFlowCatchUpPill(false);
+        if (isElasticHoldingRef.current) {
+          isElasticHoldingRef.current = false;
+          setIsElasticHolding(false);
+        }
         setShowWarmupToast(false);
         recentHitNotesRef.current = [
           ...recentHitNotesRef.current.filter((h) => nowMs - h.ts < 850),
@@ -1331,13 +1367,43 @@ export default function PianoBuddyApp() {
       // Mark notes whose hit window has passed as missed (never during lead-in count-in!)
       if (!isInLeadIn) {
         const missLagBeats = (0.34 * bpm) / 60;
+
+        // Optional Elastic Flow Catch-Up: NEVER pauses between lines when hitting cleanly;
+        // ONLY gently waits if the player has already missed a note and reaches the next unhit beat.
+        if (elasticFlowRef.current && flowConsecutiveMissedRef.current >= 1) {
+          const blockingNote = curSong.notes.find(
+            (n) =>
+              n.beat >= anchorBeat - 0.01 &&
+              !outcomesRef.current[n.id] &&
+              nextBeat >= n.beat + missLagBeats * 0.55 &&
+              n.beat >= prevBeat - missLagBeats,
+          );
+          if (blockingNote) {
+            const holdBeat = blockingNote.beat + missLagBeats * 0.45;
+            currentBeatRef.current = holdBeat;
+            setCurrentBeat(holdBeat);
+            if (!isElasticHoldingRef.current) {
+              isElasticHoldingRef.current = true;
+              setIsElasticHolding(true);
+              setShowFlowCatchUpPill(true);
+              setCoachBanner(
+                `Elastic Catch-Up: play ${blockingNote.name} to resume flow (or tap ↺ −1 Bar)!`,
+              );
+            }
+            rafId = requestAnimationFrame(tick);
+            return;
+          }
+        }
+
         let changed = false;
+        let missedThisFrame = 0;
         const nextOutcomes = { ...outcomesRef.current };
         for (const note of curSong.notes) {
           if (note.beat < anchorBeat - 0.01) continue;
           if (!nextOutcomes[note.id] && nextBeat > note.beat + missLagBeats) {
             nextOutcomes[note.id] = { noteId: note.id, status: 'missed' };
             changed = true;
+            missedThisFrame += 1;
             if (comboRef.current !== 0) {
               comboRef.current = 0;
               setCombo(0);
@@ -1347,6 +1413,10 @@ export default function PianoBuddyApp() {
         if (changed) {
           outcomesRef.current = nextOutcomes;
           setOutcomes(nextOutcomes);
+          flowConsecutiveMissedRef.current += missedThisFrame;
+          if (flowConsecutiveMissedRef.current >= 2) {
+            setShowFlowCatchUpPill(true);
+          }
         }
       }
 
@@ -1382,6 +1452,72 @@ export default function PianoBuddyApp() {
   }, [finishRun, isPlaying, metronomeOn, mode, resetPracticeState]);
 
   // --- Handlers ---
+  const handleSelectPlayExperience = (nextExp: PlayExperienceId) => {
+    if (isReplayingBookRef.current) stopBookReplay();
+    const def = getPlayExperience(nextExp);
+    setPlayExperience(nextExp);
+    setIsPlaying(false);
+    if (nextExp === 'freeplay') {
+      setMode('freeplay');
+      resetPracticeState(song, 0);
+      setCoachBanner(
+        freePlaySongRef.current.notes.length > 0
+          ? `📖 Free Play Music Book (${freePlaySongRef.current.notes.length} notes) — keep playing to add pages, or tap Replay!`
+          : '📖 Free Play Music Book: bang out some notes — they become pages you can replay!',
+      );
+      return;
+    }
+    const nextPracticeMode: PracticeMode =
+      mode === 'freeplay' ? def.defaultPracticeMode : mode;
+    setMode(nextPracticeMode);
+    resetPracticeState(song, 0);
+    setCoachBanner(
+      nextExp === 'highway'
+        ? `⚡ Note Highway ready (${nextPracticeMode === 'flow' ? 'Flow' : 'Wait'}) — match the falling letters to your keys!`
+        : nextPracticeMode === 'flow'
+          ? '🎼 Grand Staff Flow Mode — concert half-page look-ahead active!'
+          : '🎼 Grand Staff Wait Mode — play highlighted notes to advance.',
+    );
+  };
+
+  /**
+   * 1-tap Flow Mode Catch-Up ("↺ −1 Bar"): snaps cleanly back to the current or previous measure
+   * with a crisp 2-beat pickup click while preserving earlier progress in the song.
+   */
+  const handleCatchUpRewindBar = () => {
+    const curSong = songRef.current;
+    const minAnchor = loopRangeRef.current ? loopRangeRef.current[0] * beatsPerMeasure(curSong) : 0;
+    const rewindBeat = computeCatchUpRewindBeat(curSong, currentBeatRef.current, minAnchor);
+
+    // Clear only outcomes from the rewound bar onward so earlier hits stay intact
+    const pruned: Record<string, NoteOutcome> = {};
+    for (const n of curSong.notes) {
+      if (n.beat < rewindBeat - 0.01 && outcomesRef.current[n.id]) {
+        pruned[n.id] = outcomesRef.current[n.id];
+      }
+    }
+    outcomesRef.current = pruned;
+    setOutcomes(pruned);
+    flowConsecutiveMissedRef.current = 0;
+    setShowFlowCatchUpPill(false);
+    isElasticHoldingRef.current = false;
+    setIsElasticHolding(false);
+    setManualSystemIndex(null);
+
+    flowAnchorBeatRef.current = rewindBeat;
+    const pickupBeats = Math.min(2, Math.max(1, Math.round(beatsPerMeasure(curSong) / 2)));
+    const pickupStart = rewindBeat - pickupBeats;
+    currentBeatRef.current = pickupStart;
+    setCurrentBeat(pickupStart);
+    lastMetronomeBeatRef.current = Math.floor(pickupStart);
+    webPianoSynth.playMetronomeClick(false);
+    if (!isPlayingRef.current) {
+      setIsPlaying(true);
+    }
+    const barNum = measureNumberForBeat(curSong, rewindBeat);
+    setCoachBanner(`↺ Catch-Up to Bar ${barNum} (${pickupBeats}-beat pickup) — jump right back in!`);
+  };
+
   const handleSelectSong = (nextSong: SheetSong) => {
     if (isReplayingBookRef.current) stopBookReplay();
     setSelectedSongId(nextSong.id);
@@ -1498,6 +1634,18 @@ export default function PianoBuddyApp() {
       setCoachBanner(`A–B Loop set: Measures ${loopMeasureRange[0] + 1}–${measureIdx + 1}.`);
       return;
     }
+    if (mode === 'flow' && isPlayingRef.current) {
+      resetPracticeState(song, startBeat);
+      flowAnchorBeatRef.current = startBeat;
+      const pickupBeats = Math.min(2, Math.max(1, Math.round(beatsPerMeasure(song) / 2)));
+      const pickupStart = startBeat - pickupBeats;
+      currentBeatRef.current = pickupStart;
+      setCurrentBeat(pickupStart);
+      lastMetronomeBeatRef.current = Math.floor(pickupStart);
+      webPianoSynth.playMetronomeClick(false);
+      setCoachBanner(`Jumped to Measure ${measureIdx + 1} (${pickupBeats}-beat pickup)!`);
+      return;
+    }
     resetPracticeState(song, startBeat);
     setCoachBanner(`Jumped to Measure ${measureIdx + 1}. Tap A–B Loop to drill it.`);
   };
@@ -1601,6 +1749,12 @@ export default function PianoBuddyApp() {
         ? manualSystemIndex
         : beatToSystemIndex(song, displayedBeat, effectiveMeasures);
 
+  const activeExperience = useMemo(
+    () => getPlayExperience(playExperience),
+    [playExperience],
+  );
+  const effectiveShowKeyboard = activeExperience.requiresKeyboard || showKeyboard;
+
   const targetNoteIds = useMemo(() => {
     if (!isPlaying) return new Set<string>();
     if (mode === 'wait') {
@@ -1608,24 +1762,29 @@ export default function PianoBuddyApp() {
       if (!group) return new Set<string>();
       return new Set(group.notes.filter((n) => !outcomes[n.id]).map((n) => n.id));
     }
-    if (mode === 'flow' && leadInStatus) {
-      const anchorBeat = flowAnchorBeatRef.current;
+    if (mode === 'flow') {
+      const refBeat = leadInStatus ? flowAnchorBeatRef.current : currentBeat;
+      const tol = leadInStatus ? 0.05 : 0.32;
       return new Set(
         song.notes
-          .filter((n) => Math.abs(n.beat - anchorBeat) <= 0.05 && !outcomes[n.id])
+          .filter((n) => Math.abs(n.beat - refBeat) <= tol && !outcomes[n.id])
           .map((n) => n.id),
       );
     }
     return new Set<string>();
-  }, [chordGroups, isPlaying, leadInStatus, mode, outcomes, song.notes, waitGroupIdx]);
+  }, [chordGroups, currentBeat, isPlaying, leadInStatus, mode, outcomes, song.notes, waitGroupIdx]);
 
-  const targetMidis = useMemo(() => {
-    const set = new Set<number>();
+  const { targetMidis, leftHandTargetMidis } = useMemo(() => {
+    const all = new Set<number>();
+    const lh = new Set<number>();
     if (mode === 'wait') {
       const group = chordGroups[waitGroupIdx];
       if (group) {
         for (const n of group.notes) {
-          if (!outcomes[n.id]) set.add(n.midi);
+          if (!outcomes[n.id]) {
+            all.add(n.midi);
+            if (n.hand === 'bass') lh.add(n.midi);
+          }
         }
       }
     } else if (mode === 'flow' && isPlaying) {
@@ -1633,12 +1792,27 @@ export default function PianoBuddyApp() {
       const tol = leadInStatus ? 0.05 : 0.35;
       for (const n of song.notes) {
         if (Math.abs(n.beat - refBeat) <= tol && !outcomes[n.id]) {
-          set.add(n.midi);
+          all.add(n.midi);
+          if (n.hand === 'bass') lh.add(n.midi);
         }
       }
     }
-    return set;
+    return { targetMidis: all, leftHandTargetMidis: lh };
   }, [chordGroups, currentBeat, isPlaying, leadInStatus, mode, outcomes, song.notes, waitGroupIdx]);
+
+  // Soft upcoming-key preview on the keyboard (1–2.25 beats ahead in Flow & Wait modes!)
+  const upcomingMidis = useMemo(() => {
+    const set = new Set<number>();
+    if (mode === 'freeplay' || !isPlaying) return set;
+    const refBeat = leadInStatus ? flowAnchorBeatRef.current : displayedBeat;
+    const nextNotes = getUpcomingBeatNotes(song, refBeat, 2.25);
+    for (const n of nextNotes) {
+      if (!targetMidis.has(n.midi)) {
+        set.add(n.midi);
+      }
+    }
+    return set;
+  }, [displayedBeat, isPlaying, leadInStatus, mode, song, targetMidis]);
 
   const activeMidiSet = useMemo(() => {
     if (isReplayingBook && replayActiveMidis.length > 0) {
@@ -1737,21 +1911,38 @@ export default function PianoBuddyApp() {
         },
       ]}
     >
-      {/* SINGLE-ROW TOP MUSIC-STAND TOOLBAR (never wraps into 2 rows) */}
+      {/* STREAMLINED SINGLE-ROW TOP TOOLBAR — generous full song title + Mode Picker + Gear Settings */}
       <View style={[styles.topBar, isPhoneCompact && styles.topBarCompact]}>
-        {/* Brand + Song Picker Button */}
+        {/* Left Cluster: Play Mode Selector Pill + Spacious Song Picker */}
         <View style={styles.brandCluster}>
-          {!isPhoneCompact && (
-            <View style={styles.logoDot}>
-              <Text style={styles.logoGlyph}>𝄞</Text>
-            </View>
-          )}
+          <Pressable
+            onPress={() => setIsModePickerOpen(true)}
+            style={[
+              styles.modePickerPill,
+              isPhoneCompact && styles.modePickerPillCompact,
+              { borderColor: activeExperience.accentColor },
+            ]}
+            accessibilityLabel="Switch play mode"
+          >
+            <Text style={styles.modePickerIcon}>{activeExperience.icon}</Text>
+            <Text
+              style={[
+                styles.modePickerLabel,
+                isPhoneCompact && styles.modePickerLabelCompact,
+              ]}
+              numberOfLines={1}
+            >
+              {activeExperience.shortTitle}
+            </Text>
+            <Text style={styles.songPickerCaret}>▾</Text>
+          </Pressable>
+
           <Pressable
             onPress={() => setIsSongPickerOpen(true)}
             style={[styles.songPickerBtn, isPhoneCompact && styles.songPickerBtnCompact]}
             accessibilityLabel="Choose song"
           >
-            {isPhoneCompact && <Text style={styles.compactClef}>𝄞</Text>}
+            <Text style={styles.compactClef}>𝄞</Text>
             <Text
               style={[styles.songPickerTitle, isPhoneCompact && styles.songPickerTitleCompact]}
               numberOfLines={1}
@@ -1762,56 +1953,54 @@ export default function PianoBuddyApp() {
           </Pressable>
         </View>
 
-        {/* Mode Segmented Control */}
-        <View style={[styles.segmented, isPhoneCompact && styles.segmentedCompact]}>
-          {(
-            [
-              ['wait', 'Wait'],
-              ['flow', 'Flow'],
-              ['freeplay', isPhoneCompact ? 'Free' : 'Free Play'],
-            ] as const
-          ).map(([m, label]) => {
-            const active = mode === m;
-            return (
-              <Pressable
-                key={m}
-                onPress={() => {
-                  if (isReplayingBookRef.current) stopBookReplay();
-                  setMode(m);
-                  setIsPlaying(false);
-                  resetPracticeState(song, 0);
-                  setCoachBanner(
-                    m === 'wait'
-                      ? 'Wait Mode: the bar pauses on each chord until your piano plays it.'
-                      : m === 'flow'
-                        ? 'Flow Mode: play in tempo with the sweeping golden bar.'
-                        : freePlaySongRef.current.notes.length > 0
-                          ? `📖 Free Play Music Book (${freePlaySongRef.current.notes.length} notes) — keep playing to add pages, or tap Replay!`
-                          : '📖 Free Play Music Book: bang out some notes — they become pages you can replay!',
-                  );
-                }}
-                style={[
-                  styles.segBtn,
-                  isPhoneCompact && styles.segBtnCompact,
-                  active && styles.segBtnActive,
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.segText,
-                    isPhoneCompact && styles.segTextCompact,
-                    active && styles.segTextActive,
-                  ]}
-                >
-                  {label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-
-        {/* Transport & Mic / MIDI Controls */}
+        {/* Right Cluster: Wait/Flow sub-mode + Start/Pause + Mic/MIDI + Gear Settings */}
         <View style={[styles.transportCluster, isPhoneCompact && styles.transportClusterCompact]}>
+          {activeExperience.supportsScoredPractice && (
+            <View style={[styles.segmented, isPhoneCompact && styles.segmentedCompact]}>
+              {(
+                [
+                  ['wait', 'Wait'],
+                  ['flow', 'Flow'],
+                ] as const
+              ).map(([m, label]) => {
+                const active = mode === m;
+                return (
+                  <Pressable
+                    key={m}
+                    onPress={() => {
+                      if (isReplayingBookRef.current) stopBookReplay();
+                      setMode(m);
+                      setIsPlaying(false);
+                      resetPracticeState(song, 0);
+                      setCoachBanner(
+                        m === 'wait'
+                          ? 'Wait Mode: pauses on each chord until your piano plays it.'
+                          : playExperience === 'highway'
+                            ? '⚡ Note Highway Flow: match the falling letters in tempo!'
+                            : 'Flow Mode: play in tempo with concert half-page look-ahead & 1-tap catch-up!',
+                      );
+                    }}
+                    style={[
+                      styles.segBtn,
+                      isPhoneCompact && styles.segBtnCompact,
+                      active && styles.segBtnActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.segText,
+                        isPhoneCompact && styles.segTextCompact,
+                        active && styles.segTextActive,
+                      ]}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+
           <Pressable
             onPress={handleTogglePlay}
             style={[
@@ -1845,153 +2034,66 @@ export default function PianoBuddyApp() {
             </Pressable>
           )}
 
-          {mode === 'flow' && (
-            <>
-              <Pressable
-                onPress={() => {
-                  const idx = TEMPO_SCALES.indexOf(tempoScale as (typeof TEMPO_SCALES)[number]);
-                  const next = TEMPO_SCALES[(idx + 1) % TEMPO_SCALES.length];
-                  setTempoScale(next);
-                }}
-                style={[styles.pillBtn, isPhoneCompact && styles.pillBtnCompact]}
-              >
-                <Text style={[styles.pillBtnText, isPhoneCompact && styles.pillBtnTextCompact]}>
-                  {isPhoneCompact ? `${effectiveBpm}` : `${effectiveBpm} BPM`}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => {
-                  const next: LeadInMeasures =
-                    leadInMeasures === 1 ? 2 : leadInMeasures === 2 ? 0 : 1;
-                  setLeadInMeasures(next);
-                  AsyncStorage.setItem(STORAGE_KEY_FLOW_LEADIN, String(next)).catch(() => {});
-                  setCoachBanner(
-                    next === 0
-                      ? 'Flow Count-In OFF — song starts immediately on Beat 1.'
-                      : `Flow Count-In set to ${next} ${next === 1 ? 'bar' : 'bars'} (${next * Math.round(beatsPerMeasure(song))} beats) before Beat 1.`,
-                  );
-                }}
-                style={[
-                  styles.pillBtn,
-                  isPhoneCompact && styles.pillBtnCompact,
-                  leadInMeasures > 0 && styles.leadInPillActive,
-                ]}
-                accessibilityLabel="Cycle Flow count-in measures"
-              >
-                <Text
-                  style={[
-                    styles.pillBtnText,
-                    isPhoneCompact && styles.pillBtnTextCompact,
-                    leadInMeasures > 0 && styles.leadInPillTextActive,
-                  ]}
-                >
-                  {leadInLabel(leadInMeasures, isPhoneCompact)}
-                </Text>
-              </Pressable>
-            </>
-          )}
-
-          {/* 3-Way Input Selector when USB/BLE MIDI is detected, else single 🎤 Mic toggle pill */}
-          {audio.midiDeviceName ? (
-            <View style={styles.inputModeGroup}>
-              {(
-                [
-                  ['mic', '🎤 Mic'],
-                  ['midi', '🎹 MIDI'],
-                  ['dual', isPhoneCompact ? '🔬' : '🔬 Dual'],
-                ] as Array<[InputPreference, string]>
-              ).map(([pref, label]) => {
-                const active = audio.inputPreference === pref;
-                return (
-                  <Pressable
-                    key={pref}
-                    onPress={() => {
-                      audio.setInputPreference(pref).catch(() => {});
-                      if (pref === 'dual') {
-                        setShowDebugOverlay(true);
-                      }
-                    }}
-                    style={[
-                      styles.inputModeBtn,
-                      active && (pref === 'dual' ? styles.inputModeBtnDual : styles.inputModeBtnActive),
-                    ]}
-                  >
-                    <Text style={[styles.inputModeText, active && styles.inputModeTextActive]}>
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : (
-            <Pressable
-              onPress={() => (audio.sourceMode === 'mic' ? audio.stopAll() : audio.startMic())}
-              style={[
-                styles.micBtn,
-                isPhoneCompact && styles.micBtnCompact,
-                audio.sourceMode === 'mic' && styles.micBtnLive,
-                audio.sourceMode === 'dual' && styles.micBtnDual,
-                audio.sourceMode === 'sim' && styles.micBtnSim,
-              ]}
-            >
-              <View
-                style={[
-                  styles.micDot,
-                  audio.sourceMode === 'mic' && styles.micDotLive,
-                  audio.sourceMode === 'dual' && styles.micDotDual,
-                  audio.sourceMode === 'sim' && styles.micDotSim,
-                ]}
-              />
-              <Text style={[styles.micBtnText, isPhoneCompact && styles.micBtnTextCompact]}>
-                {audio.sourceMode === 'mic'
-                  ? isPhoneCompact
-                    ? '🎤 ON'
-                    : '🎤 Mic ON'
-                  : audio.sourceMode === 'sim'
-                    ? isPhoneCompact
-                      ? 'Sim'
-                      : 'Sim Live'
-                    : isPhoneCompact
-                      ? '🎤'
-                      : '🎤 Mic Off'}
-              </Text>
-            </Pressable>
-          )}
-
-          {/* Compact Live Input Level + Pitch Confidence Spark-Meter right next to Input Pill */}
+          {/* Compact Input Status Pill (Mic / MIDI / Dual / Sim) */}
           <Pressable
-            onPress={() => setShowDebugOverlay((v) => !v)}
-            accessibilityLabel="Toggle Acoustic Debug Overlay"
+            onPress={() => {
+              if (audio.midiDeviceName) {
+                setIsSettingsOpen(true);
+              } else {
+                audio.sourceMode === 'mic' ? audio.stopAll() : audio.startMic();
+              }
+            }}
+            style={[
+              styles.micBtn,
+              isPhoneCompact && styles.micBtnCompact,
+              audio.sourceMode === 'mic' && styles.micBtnLive,
+              audio.sourceMode === 'midi' && styles.micBtnMidi,
+              audio.sourceMode === 'dual' && styles.micBtnDual,
+              audio.sourceMode === 'sim' && styles.micBtnSim,
+            ]}
+            accessibilityLabel="Audio input status"
           >
-            <LiveSignalMeter
-              getTelemetry={audio.getTelemetry}
-              subscribeTelemetry={audio.subscribeTelemetry}
-              compact={isPhoneCompact}
+            <View
+              style={[
+                styles.micDot,
+                audio.sourceMode === 'mic' && styles.micDotLive,
+                audio.sourceMode === 'midi' && styles.micDotMidi,
+                audio.sourceMode === 'dual' && styles.micDotDual,
+                audio.sourceMode === 'sim' && styles.micDotSim,
+              ]}
             />
+            <Text style={[styles.micBtnText, isPhoneCompact && styles.micBtnTextCompact]}>
+              {audio.sourceMode === 'midi'
+                ? '🎹 MIDI'
+                : audio.sourceMode === 'dual'
+                  ? '🔬 Dual'
+                  : audio.sourceMode === 'mic'
+                    ? isPhoneCompact
+                      ? '🎤 ON'
+                      : audio.instrumentProfile.locked && audio.voiceFilterMode !== 'off'
+                        ? '🎤 🔒'
+                        : '🎤 ON'
+                    : audio.sourceMode === 'sim'
+                      ? 'Sim'
+                      : isPhoneCompact
+                        ? '🎤'
+                        : '🎤 Off'}
+            </Text>
           </Pressable>
 
-          {/* Quick Mic & Note Calibrator + Sim Lab stay in topBar on tablets; move to bottom chip bar on phones */}
-          {!isPhoneCompact && (
-            <Pressable
-              onPress={() => setIsCalibratorOpen(true)}
-              style={styles.calBtn}
-              accessibilityLabel="Calibrate microphone and notes"
-            >
-              <Text style={styles.calBtnText}>
-                {audio.instrumentProfile.locked && audio.voiceFilterMode !== 'off' ? '🔒 ' : ''}
-                {Math.abs(audio.inputGain - 1) >= 0.2
-                  ? `Calibrate · ${audio.inputGain.toFixed(1)}×`
-                  : 'Calibrate'}
-              </Text>
-            </Pressable>
-          )}
-
-          {!isPhoneCompact && (
-            <Pressable onPress={() => setIsLabOpen(true)} style={styles.labBtn}>
-              <Text style={styles.labBtnText}>Sim Lab</Text>
-            </Pressable>
-          )}
+          {/* Gear Settings Button (houses Calibrator, Sim Lab, Debug, Lead-In, Elastic Flow & Display) */}
+          <Pressable
+            onPress={() => setIsSettingsOpen(true)}
+            style={[
+              styles.gearBtn,
+              isPhoneCompact && styles.gearBtnCompact,
+              (showDebugOverlay || elasticFlow) && styles.gearBtnActive,
+            ]}
+            accessibilityLabel="Open settings and tools"
+          >
+            <Text style={styles.gearBtnText}>⚙️</Text>
+            {(showDebugOverlay || elasticFlow) && <View style={styles.gearBadgeDot} />}
+          </Pressable>
         </View>
       </View>
 
@@ -2102,35 +2204,98 @@ export default function PianoBuddyApp() {
         </View>
       </View>
 
-      {/* CENTERPIECE: RESPONSIVE MULTI-SYSTEM GRAND STAFF + NON-BLOCKING WARM-UP TOAST */}
+      {/* CENTERPIECE: MULTI-MODE STAGE (Grand Staff Walkthrough / Note Highway / Free-Play Book) */}
       <View style={styles.stageArea}>
-        <GrandStaffView
-          song={displayedSong}
-          currentBeat={displayedBeat}
-          systemIndex={activeSystemIndex}
-          mode={mode}
-          isWaitingForInput={mode === 'wait' && isPlaying}
-          isReplayingBook={mode === 'freeplay' && isReplayingBook}
-          freePlayRecording={mode === 'freeplay' && freePlayRecording}
-          outcomes={mode === 'freeplay' ? {} : outcomes}
-          targetNoteIds={targetNoteIds}
-          retryNoteIds={retryNoteIds}
-          liveHeardMidis={audio.activeMidis}
-          wrongHeardMidi={wrongHeardMidi}
-          transientWrongGhosts={transientWrongGhosts}
-          wrongNoteStamps={wrongNoteStamps}
-          showReviewStamps={showReviewStamps}
-          measuresPerSystemOverride={effectiveMeasures}
-          isPortrait={isPortrait}
-          compact={isPhoneCompact}
-          showNoteLabels={showNoteLabels}
-          showFingers={showFingers}
-          loopMeasureRange={loopMeasureRange}
-          onSelectMeasure={handleSelectMeasure}
-          onChangeSystem={handleChangeSystem}
-          width={sheetWidth}
-          height={isShortHeight ? 210 : isPortrait ? 680 : 480}
-        />
+        {playExperience === 'highway' && mode !== 'freeplay' ? (
+          <View style={styles.highwayStage}>
+            {/* Top Live Scrolling Grand Staff Strip (shows real sheet music overhead as notes cascade!) */}
+            <View
+              style={[
+                styles.highwayStaffStrip,
+                { height: isShortHeight ? 86 : isPortrait ? 128 : 114 },
+              ]}
+            >
+              <GrandStaffView
+                song={song}
+                currentBeat={displayedBeat}
+                systemIndex={activeSystemIndex}
+                mode={mode}
+                isWaitingForInput={mode === 'wait' && isPlaying}
+                outcomes={outcomes}
+                targetNoteIds={targetNoteIds}
+                retryNoteIds={retryNoteIds}
+                liveHeardMidis={audio.activeMidis}
+                wrongHeardMidi={wrongHeardMidi}
+                transientWrongGhosts={transientWrongGhosts}
+                wrongNoteStamps={wrongNoteStamps}
+                showReviewStamps={showReviewStamps}
+                measuresPerSystemOverride={effectiveMeasures}
+                isPortrait={isPortrait}
+                compact
+                forceSingleLine
+                hideHeader
+                enableHalfPageTurn={false}
+                showNoteLabels={showNoteLabels}
+                showFingers={showFingers}
+                loopMeasureRange={loopMeasureRange}
+                onSelectMeasure={handleSelectMeasure}
+                onChangeSystem={handleChangeSystem}
+                width={sheetWidth}
+                height={isShortHeight ? 86 : isPortrait ? 128 : 114}
+              />
+            </View>
+
+            {/* Pop-Out Beat Saber / Rock Band Falling-Notes Highway aligned 1-to-1 with CompactKeyboard */}
+            <NoteHighwayView
+              song={song}
+              currentBeat={displayedBeat}
+              mode={mode}
+              isPlaying={isPlaying}
+              isWaitingForInput={mode === 'wait' && isPlaying}
+              outcomes={outcomes}
+              targetNoteIds={targetNoteIds}
+              retryNoteIds={retryNoteIds}
+              activeMidis={activeMidiSet}
+              wrongMidi={wrongHeardMidi}
+              combo={combo}
+              score={score}
+              showNoteLabels={showNoteLabels}
+              showFingers={showFingers}
+              lastFeedback={coachBanner}
+            />
+          </View>
+        ) : (
+          <GrandStaffView
+            song={displayedSong}
+            currentBeat={displayedBeat}
+            systemIndex={activeSystemIndex}
+            mode={mode}
+            isWaitingForInput={mode === 'wait' && isPlaying}
+            isReplayingBook={mode === 'freeplay' && isReplayingBook}
+            freePlayRecording={mode === 'freeplay' && freePlayRecording}
+            outcomes={mode === 'freeplay' ? {} : outcomes}
+            targetNoteIds={targetNoteIds}
+            retryNoteIds={retryNoteIds}
+            liveHeardMidis={audio.activeMidis}
+            wrongHeardMidi={wrongHeardMidi}
+            transientWrongGhosts={transientWrongGhosts}
+            wrongNoteStamps={wrongNoteStamps}
+            showReviewStamps={showReviewStamps}
+            measuresPerSystemOverride={effectiveMeasures}
+            isPortrait={isPortrait}
+            compact={isPhoneCompact}
+            enableHalfPageTurn={
+              mode !== 'freeplay' && isPlaying && !showReviewStamps && manualSystemIndex === null
+            }
+            showNoteLabels={showNoteLabels}
+            showFingers={showFingers}
+            loopMeasureRange={loopMeasureRange}
+            onSelectMeasure={handleSelectMeasure}
+            onChangeSystem={handleChangeSystem}
+            width={sheetWidth}
+            height={isShortHeight ? 210 : isPortrait ? 680 : 480}
+          />
+        )}
 
         {/* Non-blocking Flow Mode Lead-In Count-In Overlay (so the player sees Beat 1 notes clearly!) */}
         {leadInStatus && (
@@ -2178,6 +2343,33 @@ export default function PianoBuddyApp() {
           </View>
         )}
 
+        {/* Non-blocking 1-Tap Flow Catch-Up Rescue Pill (appears after 2+ missed notes — never interrupts!) */}
+        {mode === 'flow' && isPlaying && (showFlowCatchUpPill || isElasticHolding) && !leadInStatus && (
+          <View style={styles.catchUpFloat} pointerEvents="box-none">
+            <View style={styles.catchUpCard}>
+              <Pressable onPress={handleCatchUpRewindBar} style={styles.catchUpBtn}>
+                <Text style={styles.catchUpBtnText}>
+                  ↺ Back 1 Bar {isElasticHolding ? '(Resume)' : '(2-beat pickup)'}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  setShowFlowCatchUpPill(false);
+                  flowConsecutiveMissedRef.current = 0;
+                  if (isElasticHoldingRef.current) {
+                    isElasticHoldingRef.current = false;
+                    setIsElasticHolding(false);
+                  }
+                }}
+                style={styles.catchUpDismissBtn}
+                accessibilityLabel="Dismiss catch-up button"
+              >
+                <Text style={styles.catchUpDismissText}>✕</Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
+
         {showWarmupToast && mode !== 'freeplay' && (
           <View style={styles.warmupToast} pointerEvents="box-none">
             <View style={styles.warmupToastCard}>
@@ -2189,10 +2381,7 @@ export default function PianoBuddyApp() {
                   onPress={() => {
                     setShowWarmupToast(false);
                     consecutiveWrongRef.current = 0;
-                    setMode('freeplay');
-                    setIsPlaying(false);
-                    resetPracticeState(song, 0);
-                    setCoachBanner('📖 Free Play Music Book: bang out notes to build pages you can replay!');
+                    handleSelectPlayExperience('freeplay');
                   }}
                   style={styles.warmupToastPrimaryBtn}
                 >
@@ -2452,66 +2641,110 @@ export default function PianoBuddyApp() {
           )}
 
           {mode === 'flow' && (
+            <>
+              <Pressable
+                onPress={() => {
+                  const idx = TEMPO_SCALES.indexOf(tempoScale as (typeof TEMPO_SCALES)[number]);
+                  const next = TEMPO_SCALES[(idx + 1) % TEMPO_SCALES.length];
+                  setTempoScale(next);
+                }}
+                style={[styles.toggleChip, isPhoneCompact && styles.toggleChipCompact]}
+              >
+                <Text style={[styles.toggleText, isPhoneCompact && styles.toggleTextCompact]}>
+                  {effectiveBpm} BPM
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  const next: LeadInMeasures =
+                    leadInMeasures === 1 ? 2 : leadInMeasures === 2 ? 0 : 1;
+                  setLeadInMeasures(next);
+                  AsyncStorage.setItem(STORAGE_KEY_FLOW_LEADIN, String(next)).catch(() => {});
+                  setCoachBanner(
+                    next === 0
+                      ? 'Flow Count-In OFF — song starts immediately on Beat 1.'
+                      : `Flow Count-In set to ${next} ${next === 1 ? 'bar' : 'bars'} before Beat 1.`,
+                  );
+                }}
+                style={[
+                  styles.toggleChip,
+                  isPhoneCompact && styles.toggleChipCompact,
+                  leadInMeasures > 0 && styles.toggleChipActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.toggleText,
+                    isPhoneCompact && styles.toggleTextCompact,
+                    leadInMeasures > 0 && styles.toggleTextActive,
+                  ]}
+                >
+                  {leadInLabel(leadInMeasures, isPhoneCompact)}
+                </Text>
+              </Pressable>
+
+              {isPlaying && (
+                <Pressable
+                  onPress={handleCatchUpRewindBar}
+                  style={[styles.toggleChip, isPhoneCompact && styles.toggleChipCompact, styles.toggleChipWarn]}
+                >
+                  <Text
+                    style={[
+                      styles.toggleText,
+                      isPhoneCompact && styles.toggleTextCompact,
+                      styles.toggleTextWarn,
+                    ]}
+                  >
+                    ↺ −1 Bar
+                  </Text>
+                </Pressable>
+              )}
+
+              <Pressable
+                onPress={() => setMetronomeOn((v) => !v)}
+                style={[
+                  styles.toggleChip,
+                  isPhoneCompact && styles.toggleChipCompact,
+                  metronomeOn && styles.toggleChipActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.toggleText,
+                    isPhoneCompact && styles.toggleTextCompact,
+                    metronomeOn && styles.toggleTextActive,
+                  ]}
+                >
+                  Metronome
+                </Text>
+              </Pressable>
+            </>
+          )}
+
+          {!activeExperience.requiresKeyboard && (
             <Pressable
-              onPress={() => setMetronomeOn((v) => !v)}
+              onPress={() => {
+                userToggledKeyboardRef.current = true;
+                setShowKeyboard((v) => !v);
+              }}
               style={[
                 styles.toggleChip,
                 isPhoneCompact && styles.toggleChipCompact,
-                metronomeOn && styles.toggleChipActive,
+                showKeyboard && styles.toggleChipActive,
               ]}
             >
               <Text
                 style={[
                   styles.toggleText,
                   isPhoneCompact && styles.toggleTextCompact,
-                  metronomeOn && styles.toggleTextActive,
+                  showKeyboard && styles.toggleTextActive,
                 ]}
               >
-                Metronome
+                Keys
               </Text>
             </Pressable>
           )}
-
-          <Pressable
-            onPress={() => {
-              userToggledKeyboardRef.current = true;
-              setShowKeyboard((v) => !v);
-            }}
-            style={[
-              styles.toggleChip,
-              isPhoneCompact && styles.toggleChipCompact,
-              showKeyboard && styles.toggleChipActive,
-            ]}
-          >
-            <Text
-              style={[
-                styles.toggleText,
-                isPhoneCompact && styles.toggleTextCompact,
-                showKeyboard && styles.toggleTextActive,
-              ]}
-            >
-              Keys
-            </Text>
-          </Pressable>
-
-          <Pressable
-            onPress={() => setShowDebugOverlay((v) => !v)}
-            style={[
-              styles.toggleChip,
-              isPhoneCompact && styles.toggleChipCompact,
-              showDebugOverlay && styles.toggleChipActive,
-            ]}
-          >
-            <Text
-              style={[
-                styles.toggleText,
-                isPhoneCompact && styles.toggleTextCompact,
-                showDebugOverlay && styles.toggleTextActive,
-              ]}
-            >
-              🔬 Debug
-            </Text>
-          </Pressable>
 
           {hasReviewData && mode !== 'freeplay' && (
             <Pressable
@@ -2544,51 +2777,15 @@ export default function PianoBuddyApp() {
               </Text>
             </Pressable>
           )}
-
-          {isPhoneCompact && (
-            <Pressable
-              onPress={() => setIsCalibratorOpen(true)}
-              style={[styles.toggleChip, styles.toggleChipCompact, styles.calChip]}
-            >
-              <Text style={[styles.calChipText, styles.toggleTextCompact]}>
-                {Math.abs(audio.inputGain - 1) >= 0.2
-                  ? `Calibrate (${audio.inputGain.toFixed(1)}×)`
-                  : 'Calibrate'}
-              </Text>
-            </Pressable>
-          )}
-
-          {isPhoneCompact && (
-            <Pressable
-              onPress={() => setIsLabOpen(true)}
-              style={[styles.toggleChip, styles.toggleChipCompact, styles.simLabChip]}
-            >
-              <Text style={[styles.simLabChipText, styles.toggleTextCompact]}>Sim Lab</Text>
-            </Pressable>
-          )}
-
-          {mode !== 'freeplay' && (
-            <Pressable
-              onPress={() => {
-                const env =
-                  ACOUSTIC_ENVIRONMENTS.find((e) => e.id === selectedEnvId) ??
-                  ACOUSTIC_ENVIRONMENTS[1];
-                handleStartLiveSim(env);
-              }}
-              style={[styles.quickSimBtn, isPhoneCompact && styles.toggleChipCompact]}
-            >
-              <Text style={[styles.quickSimText, isPhoneCompact && styles.toggleTextCompact]}>
-                ▶ Test Sim
-              </Text>
-            </Pressable>
-          )}
         </ScrollView>
 
-        {showKeyboard && (
+        {effectiveShowKeyboard && (
           <CompactKeyboard
             activeMidis={activeMidiSet}
             activeConfidences={audio.activeConfidences}
             targetMidis={targetMidis}
+            upcomingMidis={upcomingMidis}
+            leftHandTargetMidis={leftHandTargetMidis}
             wrongMidi={wrongHeardMidi}
             onPressKey={audio.injectManualNoteOn}
             onReleaseKey={audio.injectManualNoteOff}
@@ -2596,6 +2793,77 @@ export default function PianoBuddyApp() {
           />
         )}
       </View>
+
+      {/* PLAY MODE SELECTOR MODAL (Extensible Multi-Mode Registry) */}
+      <ModePickerModal
+        visible={isModePickerOpen}
+        selectedMode={playExperience}
+        onSelectMode={handleSelectPlayExperience}
+        onClose={() => setIsModePickerOpen(false)}
+      />
+
+      {/* GEAR SETTINGS & ADVANCED STUDIO TOOLS MODAL */}
+      <SettingsDrawerModal
+        visible={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        leadInMeasures={leadInMeasures}
+        onChangeLeadInMeasures={(bars) => {
+          setLeadInMeasures(bars);
+          AsyncStorage.setItem(STORAGE_KEY_FLOW_LEADIN, String(bars)).catch(() => {});
+        }}
+        elasticFlow={elasticFlow}
+        onToggleElasticFlow={() => {
+          setElasticFlow((prev) => {
+            const next = !prev;
+            AsyncStorage.setItem(STORAGE_KEY_ELASTIC_FLOW, String(next)).catch(() => {});
+            setCoachBanner(
+              next
+                ? 'Elastic Flow ON — never pauses while hitting; gently waits if you fall behind.'
+                : 'Elastic Flow OFF — pure steady tempo with 1-tap ↺ −1 Bar catch-up.',
+            );
+            return next;
+          });
+        }}
+        metronomeOn={metronomeOn}
+        onToggleMetronome={() => setMetronomeOn((v) => !v)}
+        bpm={effectiveBpm}
+        defaultBpm={song.bpm}
+        onAdjustBpm={(delta) => {
+          const targetBpm = Math.max(40, Math.min(200, effectiveBpm + delta));
+          setTempoScale(targetBpm / Math.max(1, song.bpm));
+        }}
+        onResetBpm={() => setTempoScale(1.0)}
+        showNoteLabels={showNoteLabels}
+        onToggleNoteLabels={() => setShowNoteLabels((v) => !v)}
+        showFingers={showFingers}
+        onToggleFingers={() => setShowFingers((v) => !v)}
+        showKeyboard={effectiveShowKeyboard}
+        onToggleKeyboard={() => {
+          userToggledKeyboardRef.current = true;
+          setShowKeyboard((v) => !v);
+        }}
+        keyboardLockedOn={activeExperience.requiresKeyboard}
+        showReviewStamps={showReviewStamps}
+        onToggleReviewStamps={() => setShowReviewStamps((v) => !v)}
+        canShowReviewStamps={hasReviewData && mode !== 'freeplay'}
+        inputMode={audio.inputPreference}
+        midiDeviceCount={audio.midiDeviceName ? 1 : 0}
+        midiDeviceNames={audio.midiDeviceName ? [audio.midiDeviceName] : []}
+        onChangeInputMode={(pref) => {
+          audio.setInputPreference(pref).catch(() => {});
+          if (pref === 'dual') setShowDebugOverlay(true);
+        }}
+        voiceRejectionMode={audio.voiceFilterMode}
+        onChangeVoiceRejectionMode={(vr) => audio.setVoiceFilterMode(vr)}
+        instrumentLabel={audio.instrumentProfile.label}
+        instrumentSamples={audio.instrumentProfile.sampleCount}
+        instrumentLocked={audio.instrumentProfile.locked}
+        onResetInstrumentProfile={audio.resetInstrumentProfile}
+        showAcousticDebug={showDebugOverlay}
+        onToggleAcousticDebug={() => setShowDebugOverlay((v) => !v)}
+        onOpenCalibrator={() => setIsCalibratorOpen(true)}
+        onOpenSimLab={() => setIsLabOpen(true)}
+      />
 
       {/* SPACIOUS SONG PICKER MODAL (includes saved "My Book" songs + built-in catalog) */}
       <SongPickerModal
@@ -2698,8 +2966,125 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    flexShrink: 1,
+    flex: 1,
     minWidth: 0,
+  },
+  modePickerPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#131C31',
+    borderWidth: 1.5,
+    borderColor: '#38BDF8',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    flexShrink: 0,
+  },
+  modePickerPillCompact: {
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 8,
+    gap: 3,
+  },
+  modePickerIcon: {
+    fontSize: 13,
+  },
+  modePickerLabel: {
+    color: '#F8FAFC',
+    fontSize: 12.5,
+    fontWeight: '900',
+  },
+  modePickerLabelCompact: {
+    fontSize: 11,
+  },
+  gearBtn: {
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#334155',
+    paddingHorizontal: 9,
+    paddingVertical: 5.5,
+    borderRadius: 10,
+    position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gearBtnCompact: {
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  gearBtnActive: {
+    backgroundColor: '#172554',
+    borderColor: '#38BDF8',
+  },
+  gearBtnText: {
+    fontSize: 14,
+  },
+  gearBadgeDot: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#38BDF8',
+  },
+  highwayStage: {
+    flex: 1,
+    minHeight: 0,
+    gap: 6,
+  },
+  highwayStaffStrip: {
+    width: '100%',
+    flexShrink: 0,
+  },
+  catchUpFloat: {
+    position: 'absolute',
+    right: 12,
+    bottom: 12,
+    zIndex: 45,
+  },
+  catchUpCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+    borderWidth: 1.5,
+    borderColor: '#F59E0B',
+    borderRadius: 999,
+    paddingLeft: 4,
+    paddingRight: 6,
+    paddingVertical: 4,
+    shadowColor: '#000',
+    shadowOpacity: 0.35,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
+  },
+  catchUpBtn: {
+    backgroundColor: '#F59E0B',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  catchUpBtnText: {
+    color: '#0F172A',
+    fontSize: 12,
+    fontWeight: '900',
+  },
+  catchUpDismissBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#1E293B',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  catchUpDismissText: {
+    color: '#94A3B8',
+    fontSize: 11,
+    fontWeight: '900',
   },
   logoDot: {
     width: 32,
@@ -2727,25 +3112,27 @@ const styles = StyleSheet.create({
     backgroundColor: '#151C2C',
     borderWidth: 1,
     borderColor: '#334155',
-    paddingHorizontal: 11,
+    paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 10,
     gap: 6,
-    maxWidth: 230,
-    flexShrink: 1,
+    flex: 1,
+    minWidth: 110,
+    maxWidth: 440,
   },
   songPickerBtnCompact: {
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 8,
-    maxWidth: 185,
+    minWidth: 86,
+    maxWidth: 280,
     gap: 4,
   },
   songPickerTitle: {
     color: '#F8FAFC',
-    fontSize: 13.5,
+    fontSize: 14,
     fontWeight: '800',
-    flexShrink: 1,
+    flex: 1,
   },
   songPickerTitleCompact: {
     fontSize: 12,

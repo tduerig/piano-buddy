@@ -1038,3 +1038,164 @@ export function leadInLabel(measures: LeadInMeasures, compact = false): string {
   if (measures === 1) return compact ? 'Lead: 1 Bar' : 'Lead-in: 1 Bar';
   return compact ? 'Lead: 2 Bars' : 'Lead-in: 2 Bars';
 }
+
+export type SystemSlotRole = 'active' | 'up_next' | 'upcoming' | 'previous';
+
+export interface SystemSlotInfo {
+  /** Which grand-staff system (0-based) renders in this vertical slot */
+  sysIdx: number;
+  /** Semantic role so the renderer can style active, pre-loaded up-next, and finished systems clearly */
+  role: SystemSlotRole;
+}
+
+/**
+ * Computes which Grand Staff systems occupy each vertical slot on screen.
+ *
+ * When `enableHalfPageTurn` is true (active Flow/Wait playing on 2- or 3-line tablet layouts),
+ * uses the classic concert **Half-Page Turn** algorithm:
+ * - Each system `s` ALWAYS stays pinned to slot `s % linesPerPage` — the line you're reading NEVER
+ *   jumps out from under your eyes!
+ * - Once you pass 42% of the active line, the already-finished slot quietly pre-loads the NEXT line
+ *   ahead (`role: 'up_next'`) so you ALWAYS have 4–8+ beats of look-ahead before every line change!
+ */
+export function computeHalfPageSystemSlots(
+  activeSystem: number,
+  progressInSystem: number,
+  linesPerPage: number,
+  totalSystems: number,
+  enableHalfPageTurn: boolean,
+): SystemSlotInfo[] {
+  const safeTotal = Math.max(1, totalSystems);
+  const safeActive = Math.max(0, Math.min(safeTotal - 1, activeSystem));
+  const safeLines = Math.max(1, Math.min(safeTotal, linesPerPage));
+
+  if (!enableHalfPageTurn || safeLines < 2 || safeTotal <= safeLines) {
+    const currentPage = Math.floor(safeActive / safeLines);
+    const pageStart = currentPage * safeLines;
+    const count = Math.min(safeLines, safeTotal - pageStart);
+    const out: SystemSlotInfo[] = [];
+    for (let i = 0; i < count; i++) {
+      const idx = pageStart + i;
+      out.push({
+        sysIdx: idx,
+        role:
+          idx === safeActive
+            ? 'active'
+            : idx === safeActive + 1
+              ? 'up_next'
+              : idx > safeActive
+                ? 'upcoming'
+                : 'previous',
+      });
+    }
+    return out;
+  }
+
+  const pastHalf = progressInSystem >= 0.42;
+
+  if (safeLines === 2) {
+    const activeSlot = safeActive % 2;
+    const otherSlot = 1 - activeSlot;
+    const slots: SystemSlotInfo[] = new Array(2);
+    slots[activeSlot] = { sysIdx: safeActive, role: 'active' };
+
+    // Always pre-load `safeActive + 1` once we're past 42% (or from beat 0 on system 0!)
+    const showNextInOther =
+      (safeActive === 0 || pastHalf) && safeActive + 1 < safeTotal;
+    if (showNextInOther) {
+      slots[otherSlot] = { sysIdx: safeActive + 1, role: 'up_next' };
+    } else if (safeActive > 0) {
+      slots[otherSlot] = { sysIdx: safeActive - 1, role: 'previous' };
+    } else if (safeActive + 1 < safeTotal) {
+      slots[otherSlot] = { sysIdx: safeActive + 1, role: 'up_next' };
+    }
+    return slots.filter(Boolean);
+  }
+
+  // 3+ lines per page: `active` in `active % N`, `active + 1` ALWAYS pre-loaded in `(active + 1) % N`,
+  // and the remaining slot(s) flip from `previous` to `upcoming` once past 42% of the active line!
+  const slots: SystemSlotInfo[] = new Array(safeLines);
+  slots[safeActive % safeLines] = { sysIdx: safeActive, role: 'active' };
+
+  if (safeActive + 1 < safeTotal) {
+    slots[(safeActive + 1) % safeLines] = { sysIdx: safeActive + 1, role: 'up_next' };
+  }
+
+  for (let offset = 2; offset < safeLines; offset++) {
+    const aheadIdx = safeActive + offset;
+    const behindIdx = safeActive - (safeLines - offset);
+    const slot = aheadIdx % safeLines;
+    if (slots[slot]) continue;
+    const wantAhead = (safeActive === 0 || pastHalf) && aheadIdx < safeTotal;
+    if (wantAhead) {
+      slots[slot] = { sysIdx: aheadIdx, role: 'upcoming' };
+    } else if (behindIdx >= 0) {
+      slots[slot] = { sysIdx: behindIdx, role: 'previous' };
+    } else if (aheadIdx < safeTotal) {
+      slots[slot] = { sysIdx: aheadIdx, role: 'upcoming' };
+    }
+  }
+
+  // Fill any edge slot on the very last system of the piece with the most recent prior system for that slot
+  for (let s = 0; s < safeLines; s++) {
+    if (!slots[s]) {
+      // Find largest idx < safeTotal matching idx % safeLines === s not already in slots
+      let fallback = -1;
+      for (let cand = safeTotal - 1; cand >= 0; cand--) {
+        if (cand % safeLines === s && cand !== safeActive) {
+          fallback = cand;
+          break;
+        }
+      }
+      if (fallback >= 0) {
+        slots[s] = {
+          sysIdx: fallback,
+          role: fallback < safeActive ? 'previous' : 'upcoming',
+        };
+      }
+    }
+  }
+
+  return slots.filter(Boolean);
+}
+
+/**
+ * Computes a musical measure-aligned rewind beat for Flow Mode Catch-Up ("↺ -1 Bar").
+ * If the player is less than 1.25 beats into a measure, rewinds to the start of the previous measure;
+ * otherwise snaps cleanly to the start of the current measure (clamped >= minAnchorBeat).
+ */
+export function computeCatchUpRewindBeat(
+  song: SheetSong,
+  currentBeat: number,
+  minAnchorBeat = 0,
+): number {
+  const bpmMeasure = beatsPerMeasure(song);
+  if (bpmMeasure <= 0) return Math.max(0, minAnchorBeat);
+  const clampedCur = Math.max(minAnchorBeat, currentBeat);
+  const curBar = Math.floor(clampedCur / bpmMeasure);
+  const beatInBar = clampedCur - curBar * bpmMeasure;
+  const targetBar = beatInBar < 1.25 ? Math.max(0, curBar - 1) : curBar;
+  return Math.max(minAnchorBeat, targetBar * bpmMeasure);
+}
+
+/**
+ * Returns the next upcoming chord group's notes strictly ahead of `currentBeat` within `lookAheadBeats`,
+ * used for soft keyboard key previews and 1-line "Next Up →" look-ahead strips.
+ */
+export function getUpcomingBeatNotes(
+  song: SheetSong,
+  currentBeat: number,
+  lookAheadBeats = 2.5,
+): SheetNote[] {
+  let nextBeat = Infinity;
+  for (const n of song.notes) {
+    if (n.beat > currentBeat + 0.12 && n.beat <= currentBeat + lookAheadBeats + 0.01) {
+      if (n.beat < nextBeat) nextBeat = n.beat;
+    }
+  }
+  if (!Number.isFinite(nextBeat)) return [];
+  return song.notes
+    .filter((n) => Math.abs(n.beat - nextBeat) < 0.05)
+    .sort((a, b) => a.midi - b.midi);
+}
+
