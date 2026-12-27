@@ -27,3 +27,6 @@ web-dist.tar.gz
 *.ipa
 signing.properties
 /eval-artifacts
+
+# Local Expo module Android build caches
+modules/*/android/build/
