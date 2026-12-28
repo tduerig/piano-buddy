@@ -17,7 +17,7 @@ export interface KeyboardLane {
  * Shared between CompactKeyboard and NoteHighwayView so falling notes land 1-to-1 on every key.
  */
 export function computeKeyboardLaneGeometry(
-  startMidi = 41,
+  startMidi = 40,
   endMidi = 84,
 ): {
   lanes: KeyboardLane[];

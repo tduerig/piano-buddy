@@ -6,7 +6,7 @@ export { computeKeyboardLaneGeometry } from '../modes/keyboardGeometry';
 export type { KeyboardLane } from '../modes/keyboardGeometry';
 
 export interface CompactKeyboardProps {
-  startMidi?: number; // default 41 (F2)
+  startMidi?: number; // default 40 (E2)
   endMidi?: number; // default 84 (C6)
   activeMidis: Set<number>;
   activeConfidences?: Record<number, number>;
@@ -24,7 +24,7 @@ export interface CompactKeyboardProps {
 }
 
 export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
-  startMidi = 41, // F2
+  startMidi = 40, // E2
   endMidi = 84, // C6
   activeMidis,
   activeConfidences,

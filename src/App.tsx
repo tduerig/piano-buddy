@@ -1961,6 +1961,23 @@ export default function PianoBuddyApp() {
       : mode === 'freeplay'
         ? 136
         : 124;
+
+  // Ensure every note of the active song (e.g., low E2 in Für Elise & Rain) fits on-screen on both
+  // CompactKeyboard and NoteHighwayView with 1-to-1 white-key boundaries.
+  const keyboardRange = useMemo(() => {
+    let minM = 40; // E2 default (includes Für Elise & Rain low E2)
+    let maxM = 84; // C6 default
+    for (const n of displayedSong.notes) {
+      if (n.midi < minM) minM = n.midi;
+      if (n.midi > maxM) maxM = n.midi;
+    }
+    const isBlack = (m: number) => ((1 << (((m % 12) + 12) % 12)) & 0b010101001010) !== 0;
+    let startMidi = Math.max(21, minM);
+    while (startMidi > 21 && isBlack(startMidi)) startMidi--;
+    let endMidi = Math.min(108, maxM);
+    while (endMidi < 108 && isBlack(endMidi)) endMidi++;
+    return { startMidi, endMidi };
+  }, [displayedSong.notes]);
   const handleChangeSystem = useCallback((nextSys: number) => {
     if (modeRef.current === 'freeplay') {
       setFreePlaySystemIndex(nextSys);
@@ -2364,6 +2381,8 @@ export default function PianoBuddyApp() {
                   showNoteLabels={showNoteLabels}
                   showFingers={showFingers}
                   noteColorMode={noteColorMode}
+                  startMidi={keyboardRange.startMidi}
+                  endMidi={keyboardRange.endMidi}
                   lastFeedback={coachBanner}
                 />
               </View>
@@ -2930,6 +2949,8 @@ export default function PianoBuddyApp() {
 
         {effectiveShowKeyboard && (
           <CompactKeyboard
+            startMidi={keyboardRange.startMidi}
+            endMidi={keyboardRange.endMidi}
             activeMidis={activeMidiSet}
             activeConfidences={audio.activeConfidences}
             targetMidis={targetMidis}

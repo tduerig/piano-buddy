@@ -25,7 +25,8 @@ private const val CQT_BINS_PER_SEMITONE = 3
 private const val ONE_OCTAVE_HALF = 18
 
 private const val LOW_WINDOW_SIZE = 8192
-private const val LOW_FFT_SIZE = 2048
+private const val LOW_DECIM_SAMPLES = 2048
+private const val LOW_FFT_SIZE = 4096
 private const val HIGH_WINDOW_SIZE = 2048
 private const val HIGH_FFT_SIZE = 4096
 
@@ -42,7 +43,7 @@ private const val NEURAL_H2_DIM = 16
 private const val NEURAL_OUT_DIM = 3
 private val NEURAL_LAT_OFFSETS = intArrayOf(-12, -1, 0, 1, 12)
 
-private class FastRealFft(val size: Int) {
+private class FastRealFft(val size: Int, val normWindowSize: Int = size) {
   private val half = size shr 1
   private val bitRev = IntArray(half)
   private val cosHalf = FloatArray(half shr 1)
@@ -81,8 +82,8 @@ private class FastRealFft(val size: Int) {
       sinUnpack[k] = sin(a).toFloat()
     }
     var sumHann = 0.0
-    for (i in 0 until size) {
-      sumHann += 0.5 * (1.0 - cos((2.0 * PI * i) / (size - 1)))
+    for (i in 0 until normWindowSize) {
+      sumHann += 0.5 * (1.0 - cos((2.0 * PI * i) / (normWindowSize - 1)))
     }
     norm = (2.0 / sumHann).toFloat()
   }
@@ -156,10 +157,10 @@ private class FastRealFft(val size: Int) {
 }
 
 class PianoDspModule : Module() {
-  private val lowFft = FastRealFft(LOW_FFT_SIZE)
-  private val highFft = FastRealFft(HIGH_FFT_SIZE)
+  private val lowFft = FastRealFft(LOW_FFT_SIZE, LOW_DECIM_SAMPLES)
+  private val highFft = FastRealFft(HIGH_FFT_SIZE, HIGH_FFT_SIZE)
 
-  private val lowCombinedWin = FloatArray(LOW_FFT_SIZE)
+  private val lowCombinedWin = FloatArray(LOW_DECIM_SAMPLES)
   private val highCombinedWin = FloatArray(HIGH_WINDOW_SIZE)
   private val ringScratch = FloatArray(LOW_WINDOW_SIZE)
   private val lowFrame = FloatArray(LOW_FFT_SIZE)
@@ -354,8 +355,8 @@ class PianoDspModule : Module() {
     noiseAlphaFast = (1.0 - (1.0 - 0.06).pow(hopScale.toDouble())).toFloat()
     noiseAlphaSlow = (1.0 - (1.0 - 0.004).pow(hopScale.toDouble())).toFloat()
 
-    for (i in 0 until LOW_FFT_SIZE) {
-      val h = 0.5 * (1.0 - cos((2.0 * PI * i) / (LOW_FFT_SIZE - 1)))
+    for (i in 0 until LOW_DECIM_SAMPLES) {
+      val h = 0.5 * (1.0 - cos((2.0 * PI * i) / (LOW_DECIM_SAMPLES - 1)))
       lowCombinedWin[i] = ((1.0 / 16.0) * h * h).toFloat()
     }
     for (i in 0 until HIGH_WINDOW_SIZE) {
@@ -364,7 +365,7 @@ class PianoDspModule : Module() {
       highCombinedWin[i] = (2.0 * h2048 * h4096).toFloat()
     }
 
-    val lowBinHz = sr / LOW_WINDOW_SIZE.toFloat()
+    val lowBinHz = sr / (4f * LOW_FFT_SIZE.toFloat())
     val highBinHz = sr / HIGH_FFT_SIZE.toFloat()
     lowSpecLimit = min(LOW_FFT_SIZE / 2 - 2, ceil(750f / lowBinHz).toInt() + 4)
     highSpecLimit = min(HIGH_FFT_SIZE / 2 - 2, ceil(7200f / highBinHz).toInt() + 4)
@@ -442,7 +443,7 @@ class PianoDspModule : Module() {
     }
 
     lowFrame[0] = 0f
-    val lastDecim = LOW_FFT_SIZE - 1
+    val lastDecim = LOW_DECIM_SAMPLES - 1
     for (k in 1 until lastDecim) {
       val p = k shl 2
       val filtered =
@@ -452,7 +453,7 @@ class PianoDspModule : Module() {
           4f * ringScratch[p]
       lowFrame[k] = filtered * lowCombinedWin[k]
     }
-    lowFrame[lastDecim] = 0f
+    lowFrame.fill(0f, lastDecim, LOW_FFT_SIZE)
     lowFft.computeMagnitude(lowFrame, lowMag, lowSpecLimit)
 
     for (i in 0 until HIGH_WINDOW_SIZE) {
@@ -684,7 +685,7 @@ class PianoDspModule : Module() {
     val wavFile = File(cacheDir, "$prefix-$stamp.wav")
     val jsonFile = File(cacheDir, "$prefix-$stamp.json")
 
-    writePcm16Wav(wavFile, pcm, sr)
+    writePcm16Wav(wavFile, pcm, sr, metadataJson)
     jsonFile.writeText(metadataJson)
 
     return mapOf(
@@ -696,11 +697,16 @@ class PianoDspModule : Module() {
     )
   }
 
-  private fun writePcm16Wav(file: File, pcm: ShortArray, sampleRate: Int) {
+  private fun writePcm16Wav(file: File, pcm: ShortArray, sampleRate: Int, metadataJson: String) {
     val dataBytes = pcm.size * 2
+    val metaBytes = metadataJson.toByteArray(Charsets.UTF_8)
+    val hasMeta = metaBytes.isNotEmpty()
+    val metaPad = metaBytes.size and 1
+    val extraBytes = if (hasMeta) 8 + metaBytes.size + metaPad else 0
+
     val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
     header.put("RIFF".toByteArray(Charsets.US_ASCII))
-    header.putInt(36 + dataBytes)
+    header.putInt(36 + dataBytes + extraBytes)
     header.put("WAVE".toByteArray(Charsets.US_ASCII))
     header.put("fmt ".toByteArray(Charsets.US_ASCII))
     header.putInt(16)
@@ -719,6 +725,14 @@ class PianoDspModule : Module() {
     FileOutputStream(file).use { out ->
       out.write(header.array())
       out.write(body.array())
+      if (hasMeta) {
+        val jdatHeader = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        jdatHeader.put("JDAT".toByteArray(Charsets.US_ASCII))
+        jdatHeader.putInt(metaBytes.size)
+        out.write(jdatHeader.array())
+        out.write(metaBytes)
+        if (metaPad == 1) out.write(0)
+      }
     }
   }
 }

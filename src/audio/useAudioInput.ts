@@ -952,10 +952,11 @@ export function useAudioInput({
     setLastQaExportStatus(`Saved ${label} (${durLabel})`);
     try {
       if (Platform.OS === 'ios' && res.wavPath) {
+        // Share ONLY the WAV URL: synchronized MIDI+DSP+Neural JSON is embedded directly inside
+        // the WAV's standard RIFF `JDAT` chunk, so Google Drive / Files saves ONE clean file
+        // (no stray `text.txt` or dropped sidecar!).
         await Share.share({
-          title: `Piano Remora ${label}`,
           url: res.wavPath,
-          message: `Piano Remora ${label} (${durLabel}) · JSON sidecar saved beside WAV`,
         });
       } else if (Platform.OS === 'android' && res.wavPath) {
         await Share.share({

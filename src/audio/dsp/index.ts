@@ -47,7 +47,11 @@ export {
   PRETRAINED_NEURAL_WEIGHTS,
 } from './neuralWeights';
 export type { TrainedNeuralWeights } from './neuralWeights';
-export { QaSessionRecorder, encodePcm16Wav } from './qaSessionRecorder';
+export {
+  QaSessionRecorder,
+  encodePcm16Wav,
+  extractEmbeddedWavMetadata,
+} from './qaSessionRecorder';
 export type {
   QaBundleMetadata,
   QaClipExportOutcome,

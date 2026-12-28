@@ -9,8 +9,9 @@ private let kCqtBinsPerOctave = 36
 private let kOneOctaveHalf = 18
 
 private let kLowWindowSize = 8192
-private let kLowFftSize = 2048
-private let kLowLog2N: vDSP_Length = 11 // 2^11 = 2048
+private let kLowDecimSamples = 2048
+private let kLowFftSize = 4096
+private let kLowLog2N: vDSP_Length = 12 // 2^12 = 4096 (2x zero-padded -> 2.93 Hz/bin @ 48 kHz!)
 
 private let kHighWindowSize = 2048
 private let kHighFftSize = 4096
@@ -37,14 +38,14 @@ private final class NativeAccelerateCqtEngine {
   private var noiseAlphaFast: Float = 0.088
   private var noiseAlphaSlow: Float = 0.006
   private var nyquistLimit: Float = 23040.0
-  private var lowSpecLimit: Int = 200
+  private var lowSpecLimit: Int = 300
   private var highSpecLimit: Int = 700
 
   private var lowFftSetup: FFTSetup?
   private var highFftSetup: FFTSetup?
 
   // Combined windows matching LogFreqCqtAnalyzer * RealFFT double-Hann windowing
-  private var lowCombinedWindow = [Float](repeating: 0, count: kLowFftSize)
+  private var lowCombinedWindow = [Float](repeating: 0, count: kLowDecimSamples)
   private var highCombinedWindow = [Float](repeating: 0, count: kHighWindowSize)
   private var lowMagScale: Float = 1.0
   private var highMagScale: Float = 1.0
@@ -116,10 +117,10 @@ private final class NativeAccelerateCqtEngine {
     self.noiseAlphaSlow = 1.0 - powf(1.0 - 0.004, self.hopScale)
     self.nyquistLimit = sr * 0.48
 
-    // Match LogFreqCqtAnalyzer * RealFFT double-Hann windowing & exact normalization
+    // Match LogFreqCqtAnalyzer * RealFFT(4096, 2048) double-Hann windowing & exact normalization
     var sumHannLow: Double = 0.0
-    for i in 0..<kLowFftSize {
-      let h = 0.5 * (1.0 - cos((2.0 * Double.pi * Double(i)) / Double(kLowFftSize - 1)))
+    for i in 0..<kLowDecimSamples {
+      let h = 0.5 * (1.0 - cos((2.0 * Double.pi * Double(i)) / Double(kLowDecimSamples - 1)))
       sumHannLow += h
       lowCombinedWindow[i] = Float((1.0 / 16.0) * h * h)
     }
@@ -137,7 +138,8 @@ private final class NativeAccelerateCqtEngine {
     }
     self.highMagScale = Float(1.0 / sumHannHigh)
 
-    let lowBinHz = sr / Float(kLowWindowSize)
+    // Zero-padded decimated low FFT bin width: (sr / 4) / 4096 = sr / 16384 (2.93 Hz/bin @ 48 kHz)
+    let lowBinHz = sr / Float(4 * kLowFftSize)
     let highBinHz = sr / Float(kHighFftSize)
     self.lowSpecLimit = min(kLowFftSize / 2 - 2, Int(ceilf(750.0 / lowBinHz)) + 4)
     self.highSpecLimit = min(kHighFftSize / 2 - 2, Int(ceilf(7200.0 / highBinHz)) + 4)
@@ -235,9 +237,9 @@ private final class NativeAccelerateCqtEngine {
       }
     }
 
-    // 2. 7-tap sinc^2 decimation 8192 -> 2048 + hardware vDSP_fft_zrip (2048-pt)
+    // 2. 7-tap sinc^2 decimation 8192 -> 2048, zero-padded to 4096 + hardware vDSP_fft_zrip
     lowFrame[0] = 0.0
-    let lastDecim = kLowFftSize - 1
+    let lastDecim = kLowDecimSamples - 1
     for k in 1..<lastDecim {
       let p = k << 2
       let filtered =
@@ -248,6 +250,10 @@ private final class NativeAccelerateCqtEngine {
       lowFrame[k] = filtered * lowCombinedWindow[k]
     }
     lowFrame[lastDecim] = 0.0
+    lowFrame.withUnsafeMutableBufferPointer { lfBuf in
+      var zero: Float = 0.0
+      vDSP_vfill(&zero, lfBuf.baseAddress!.advanced(by: kLowDecimSamples), 1, vDSP_Length(kLowFftSize - kLowDecimSamples))
+    }
 
     let lowHalf = kLowFftSize / 2
     lowSplitR.withUnsafeMutableBufferPointer { rBuf in
@@ -650,7 +656,7 @@ private final class NativeQaAudioRing {
     let wavUrl = dir.appendingPathComponent("\(prefix)-\(stamp).wav")
     let jsonUrl = dir.appendingPathComponent("\(prefix)-\(stamp).json")
 
-    let wavData = Self.encodePcm16Wav(samples: pcm, sampleRate: sr)
+    let wavData = Self.encodePcm16Wav(samples: pcm, sampleRate: sr, metadataJson: metadataJson)
     try wavData.write(to: wavUrl, options: .atomic)
     try metadataJson.data(using: .utf8)?.write(to: jsonUrl, options: .atomic)
 
@@ -663,15 +669,19 @@ private final class NativeQaAudioRing {
     ]
   }
 
-  private static func encodePcm16Wav(samples: [Int16], sampleRate: Int) -> Data {
+  private static func encodePcm16Wav(samples: [Int16], sampleRate: Int, metadataJson: String) -> Data {
     let numChannels: UInt16 = 1
     let bitsPerSample: UInt16 = 16
     let byteRate = UInt32(sampleRate) * UInt32(numChannels) * UInt32(bitsPerSample / 8)
     let blockAlign = numChannels * (bitsPerSample / 8)
     let dataBytes = UInt32(samples.count * 2)
-    let riffSize = UInt32(36) + dataBytes
+    let metaBytes = metadataJson.data(using: .utf8) ?? Data()
+    let hasMeta = !metaBytes.isEmpty
+    let metaPaddedLen = metaBytes.count + (metaBytes.count & 1)
+    let extraChunkBytes: UInt32 = hasMeta ? UInt32(8 + metaPaddedLen) : 0
+    let riffSize = UInt32(36) + dataBytes + extraChunkBytes
 
-    var data = Data(capacity: 44 + Int(dataBytes))
+    var data = Data(capacity: 44 + Int(dataBytes) + Int(extraChunkBytes))
     data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // RIFF
     var leRiff = riffSize.littleEndian
     data.append(Data(bytes: &leRiff, count: 4))
@@ -698,6 +708,17 @@ private final class NativeQaAudioRing {
     samples.withUnsafeBytes { rawBuf in
       if let base = rawBuf.baseAddress {
         data.append(base.assumingMemoryBound(to: UInt8.self), count: rawBuf.count)
+      }
+    }
+
+    if hasMeta {
+      // Standard RIFF custom metadata chunk "JDAT" carrying synchronized MIDI + DSP + Neural JSON
+      data.append(contentsOf: [0x4A, 0x44, 0x41, 0x54]) // JDAT
+      var metaLenLE = UInt32(metaBytes.count).littleEndian
+      data.append(Data(bytes: &metaLenLE, count: 4))
+      data.append(metaBytes)
+      if (metaBytes.count & 1) == 1 {
+        data.append(0)
       }
     }
     return data

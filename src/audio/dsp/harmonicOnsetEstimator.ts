@@ -723,8 +723,13 @@ export class AcousticPolyphonicEngine {
       const hasPreSharedSupport =
         f0SnrDb >= 10.0 &&
         f0Energy >= 0.0022 &&
-        (preP[1] > 0.0020 || preP[2] > 0.0018) &&
-        (partials[3] > 0.0006 || this.jointActivations[idx] >= 0.0035);
+        (((preP[1] > 0.0020 || preP[2] > 0.0018) &&
+          (partials[3] > 0.0006 || this.jointActivations[idx] >= 0.0035)) ||
+          (f0SnrDb >= 14.0 &&
+            f0Energy >= 0.0025 &&
+            f0Energy >= bestPeakVal * 0.90 &&
+            preP[1] > 0.0022 &&
+            preP[2] > 0.0018));
       if ((!has2nd && !has3rd && !hasPreSharedSupport) || (matchedHarmonics < 2 && !hasPreSharedSupport)) {
         return null;
       }
@@ -1367,6 +1372,7 @@ export class AcousticPolyphonicEngine {
         // On iter === 0, res === cqt.whitened so REUSE Pass 0's scored candidates directly!
         // On iter >= 1, rescore ONLY Pass 0 indices + unpicked 55..69 residual-peak recovery candidates!
         let best: RawCandidate | null = null;
+        let hasRecentChordOnset = false;
         roundCandidates.fill(null);
 
         if (iter === 0) {
@@ -1385,7 +1391,6 @@ export class AcousticPolyphonicEngine {
         } else {
           // Relax per-voice peak-to-floor thresholds slightly for low chords (C2–B3) when >= 1 chord
           // member onset within the last 35 ms so chord members don't starve during 1-octave whitening!
-          let hasRecentChordOnset = false;
           for (let pk = 0; pk < picked.length; pk++) {
             const pTr = this.trackers[picked[pk].idx];
             if (!pTr.active || timeMs - pTr.lastOnsetMs <= 35) {
@@ -1583,13 +1588,21 @@ export class AcousticPolyphonicEngine {
             bestFluxDb - pFluxDb >= minStaggerDiff;
           // Dying old-parent override: a piano note's upper partials decay faster than its 1f0,
           // so if L is >220 ms old & decaying while H rises (>1.8dB) and towers >1.65x above L's dying 1f0
-          // (or >2.2x regardless of flux, e.g. new G3 over dying G2), H is a fresh chord tone!
+          // (or >2.2x regardless of flux, e.g. new G3 over dying G2), or a brand-new chord just landed over
+          // a >=350ms decaying previous-chord bass note (e.g. B3 in Cmaj7 after G7), H is a fresh chord tone!
+          const pC0 = (parentMidi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
+          const pCenterRaw = pC0 >= 0 && pC0 < CQT_NUM_BINS ? cqt.raw[pC0] : pCurRaw;
           const towersOverDyingParent =
             parentIsDecaying &&
             parentAgeMs >= 220 &&
             best.f0SnrDb >= 7.0 &&
             (best.f0Raw > pCurRaw * 2.2 ||
-              (best.f0Raw > pCurRaw * 1.65 && (bestFluxDb >= 1.8 || trBest.presentFrames >= 1)));
+              (best.f0Raw > pCurRaw * 1.65 && (bestFluxDb >= 1.8 || trBest.presentFrames >= 1)) ||
+              (parentAgeMs >= 350 &&
+                hasRecentChordOnset &&
+                picked.length >= 1 &&
+                best.f0SnrDb >= 7.5 &&
+                best.f0Raw > pCenterRaw * 1.25));
           if (
             isStaggeredIndependentOnset ||
             towersOverDyingParent ||
@@ -1930,14 +1943,17 @@ export class AcousticPolyphonicEngine {
               (rawSubSnr >= 2.0 || fp >= prevFp * 0.92);
             const subHasEvidence =
               (rawSubSnr >= 4.5 && isRawNotSkirt) ||
-              (subFastPeakOk && fp > prevFp * 1.08 && fp > med * 2.0 && fp > 0.0018) ||
+              (subFastPeakOk &&
+                fp > prevFp * 1.08 &&
+                ((fp > med * 2.0 && fp > 0.0018) ||
+                  (fp > prevFp * 1.35 && fp > med * 1.65 && fp > 0.003))) ||
               strongMidFastPresent;
             const subNewlyAttacking =
-              !subTr.active && subHasEvidence && fp > med * 1.9 && fp > 0.0014;
+              !subTr.active && subHasEvidence && fp > med * 1.65 && fp > 0.0014;
             const subRestriking =
               subTr.active &&
               subHasEvidence &&
-              (fp > prevFp * 1.30 || strongMidFastPresent) &&
+              ((subFastPeakOk && fp > prevFp * 1.30) || strongMidFastPresent) &&
               fp > med * 2.2 &&
               fp > 0.0018;
             const subInEarlyAttack = subTr.active && timeMs - subTr.lastOnsetMs < 90;
@@ -2039,10 +2055,28 @@ export class AcousticPolyphonicEngine {
             tr.pendingPrevFast = echoCurFast;
             tr.pendingSwellFrames = 0;
           } else {
-            const stepCents = Math.abs(cand.centsOffset - tr.prevPendingCents);
-            if (stepCents > tr.pendingMaxStepCents) tr.pendingMaxStepCents = stepCents;
-            tr.prev2PendingCents = tr.prevPendingCents;
-            tr.prevPendingCents = cand.centsOffset;
+            // Real piano hammer attacks enter the 8192-sample Hann window on frame 1 mixed with broadband
+            // impact noise / decaying neighbor skirts, causing a spurious 10-25¢ jump into frame 2 when
+            // the true fundamental rises sharply. Re-anchor the glide baseline ONLY on sharp percussive
+            // rising attacks (>1.8x f0 jump & >=6.5 dB flux) so slow gliding vocal vowels stay 100% caught!
+            const isSharpRisingAttack =
+              tr.presentFrames === 2 &&
+              cand.f0Raw > tr.prevRawF0 * 1.8 &&
+              curOnsetFlux >= 6.5 &&
+              cand.f0SnrDb >= 17.0 &&
+              absGridOffsetCents <= 14.0 &&
+              cand.formantRatio <= (midi <= 55 ? 1.85 : 0.95);
+            if (isSharpRisingAttack) {
+              tr.firstPendingCents = cand.centsOffset;
+              tr.prevPendingCents = cand.centsOffset;
+              tr.prev2PendingCents = cand.centsOffset;
+              tr.pendingMaxStepCents = 0;
+            } else {
+              const stepCents = Math.abs(cand.centsOffset - tr.prevPendingCents);
+              if (stepCents > tr.pendingMaxStepCents) tr.pendingMaxStepCents = stepCents;
+              tr.prev2PendingCents = tr.prevPendingCents;
+              tr.prevPendingCents = cand.centsOffset;
+            }
             if (absGridOffsetCents > 25) {
               tr.pendingOffGridFrames++;
             } else {
@@ -2092,6 +2126,20 @@ export class AcousticPolyphonicEngine {
               (cand.timbreSimilarity >= 0.78 &&
                 cand.salience >= activeLock.typicalSalience * 0.42));
 
+          // Real acoustic/sampled piano strikes (like Casio CDP-S360) exhibit sharp percussive attack flux
+          // (>= 7 dB) + high SNR (>= 19 dB) + on-grid tuning (<= 14¢) alongside ±10-14¢ unison-string wobble.
+          // Conversational speech lacks percussive hammer flux, swells slowly, and carries high vocal formants!
+          const isStrongOnGridPiano =
+            !isStrictVoice &&
+            cand.f0SnrDb >= 19.0 &&
+            tr.pendingPeakFluxDb >= 7.0 &&
+            tr.pendingSwellFrames === 0 &&
+            absGridOffsetCents <= 14.0 &&
+            cand.matchedHarmonics >= 3 &&
+            cand.formantRatio <= (midi <= 55 ? 1.85 : 0.95) &&
+            cand.peakToValleyContrastDb >= 7.0 &&
+            (!activeLock || cand.timbreSimilarity >= 0.72);
+
           if (
             voiceFilterOn &&
             midi >= VOCAL_FUND_MIN_MIDI &&
@@ -2104,18 +2152,22 @@ export class AcousticPolyphonicEngine {
               tr.presentFrames >= 3 ? Math.abs(cand.centsOffset - tr.prev2PendingCents) : totalDrift;
             const maxAllowedStep = isStrictVoice
               ? 5.2
-              : isConfirmedPoly
-                ? activeLock
-                  ? 8.5
-                  : 10.5
-                : 6.8;
+              : isStrongOnGridPiano
+                ? 14.5
+                : isConfirmedPoly
+                  ? activeLock
+                    ? 8.5
+                    : 10.5
+                  : 6.8;
             const maxAllowedDrift = isStrictVoice
               ? 7.5
-              : isConfirmedPoly
-                ? activeLock
-                  ? 11.5
-                  : 14.0
-                : 9.8;
+              : isStrongOnGridPiano
+                ? 19.0
+                : isConfirmedPoly
+                  ? activeLock
+                    ? 11.5
+                    : 14.0
+                  : 9.8;
 
             if (
               tr.presentFrames >= 2 &&
@@ -2147,15 +2199,17 @@ export class AcousticPolyphonicEngine {
             midi <= VOCAL_FUND_MAX_MIDI &&
             !isExpectedNote &&
             !isCleanLegatoNeighborEntry &&
+            !isStrongOnGridPiano &&
             neuralOut !== null
           ) {
             const nIdx = midi - NEURAL_MIN_MIDI;
             if (
               nIdx >= 0 &&
               nIdx < NEURAL_NUM_PITCHES &&
-              neuralOut.frameSpeechProb >= 0.72 &&
-              neuralOut.speechProb[nIdx] >= 0.68 &&
-              neuralOut.frameProb[nIdx] < 0.28
+              neuralOut.frameSpeechProb >= 0.82 &&
+              neuralOut.speechProb[nIdx] >= 0.78 &&
+              neuralOut.frameProb[nIdx] < 0.20 &&
+              tr.pendingPeakFluxDb < 8.0
             ) {
               blockedAsVoice = true;
               voiceBlockReason = `Neural speech (${Math.round(neuralOut.speechProb[nIdx] * 100)}%)`;
@@ -2174,8 +2228,19 @@ export class AcousticPolyphonicEngine {
 
             // Feature 2: Formant Envelope vs. Monotonic String Decay + Peak-to-Valley Harmonic Contrast
             // Spoken vowels exhibit broad F1/F2 formants with elevated interharmonic energy at (n+0.5)*f0;
-            // require median Peak-to-Valley Contrast >= 9 dB across partials n = 1..4 on solo vocal-band onsets!
-            const lowValleyContrast = !isPolyChord && cand.peakToValleyContrastDb < 9.0;
+            // require median Peak-to-Valley Contrast >= 9 dB across partials n = 1..4 on normal vocal-band onsets,
+            // while allowing reverberant living-room decay tails (down to 4.0 dB) on crisp +21 dB percussive strikes!
+            const minValleyDb =
+              !isStrictVoice &&
+              cand.f0SnrDb >= 21.0 &&
+              tr.pendingPeakFluxDb >= 7.5 &&
+              tr.pendingSwellFrames === 0 &&
+              absGridOffsetCents <= 12.0 &&
+              cand.matchedHarmonics >= 3 &&
+              cand.formantRatio <= 0.95
+                ? 4.0
+                : 9.0;
+            const lowValleyContrast = !isPolyChord && cand.peakToValleyContrastDb < minValleyDb;
             if (lowValleyContrast) {
               blockedAsVoice = true;
               voiceBlockReason = `Low harmonic contrast (${cand.peakToValleyContrastDb.toFixed(1)} dB)`;
@@ -2187,24 +2252,36 @@ export class AcousticPolyphonicEngine {
               tr.pendingSwellFrames = 0;
             }
 
-            const formantLim = isConfirmedPoly
-              ? isStrictVoice
-                ? 1.10
-                : activeLock
-                  ? 1.18
-                  : 1.50
-              : isStrictVoice
-                ? 0.72
-                : 0.88;
-            const upperMaxLim = isConfirmedPoly
-              ? isStrictVoice
-                ? 1.05
-                : activeLock
-                  ? 1.12
-                  : 1.38
-              : isStrictVoice
-                ? 0.74
-                : 0.86;
+            const isStrongBassSoundboard =
+              !isStrictVoice &&
+              midi <= 55 &&
+              cand.f0SnrDb >= 20.0 &&
+              absGridOffsetCents <= 14.0 &&
+              cand.matchedHarmonics >= 4 &&
+              tr.pendingPeakFluxDb >= 7.0 &&
+              tr.pendingSwellFrames === 0;
+            const formantLim = isStrongBassSoundboard
+              ? 1.95
+              : isConfirmedPoly
+                ? isStrictVoice
+                  ? 1.10
+                  : activeLock
+                    ? 1.18
+                    : 1.50
+                : isStrictVoice
+                  ? 0.72
+                  : 0.88;
+            const upperMaxLim = isStrongBassSoundboard
+              ? 1.95
+              : isConfirmedPoly
+                ? isStrictVoice
+                  ? 1.05
+                  : activeLock
+                    ? 1.12
+                    : 1.38
+                : isStrictVoice
+                  ? 0.74
+                  : 0.86;
             const isFormantBulge =
               cand.formantRatio > formantLim || cand.maxUpperOverBase > upperMaxLim;
 
@@ -2238,9 +2315,11 @@ export class AcousticPolyphonicEngine {
               tr.pendingMaxStepCents = 0;
               tr.pendingSwellFrames = 0;
             } else if (!blockedAsVoice && isFormantBulge) {
-              // Strong vocal formant bulge: demand >= 80ms rock-steady hold (<= 4¢ step / <= 5.5¢ drift)!
+              // Strong vocal formant bulge: demand >= 80ms rock-steady hold!
+              const formStepLim = isStrongOnGridPiano ? 11.0 : 4.0;
+              const formDriftLim = isStrongOnGridPiano ? 15.0 : 5.5;
               extraVoiceFrames = Math.max(extraVoiceFrames, Math.max(5, Math.round(80 / this.hopMs)));
-              if (tr.presentFrames >= 2 && (tr.pendingMaxStepCents > 4.0 || totalDrift > 5.5)) {
+              if (tr.presentFrames >= 2 && (tr.pendingMaxStepCents > formStepLim || totalDrift > formDriftLim)) {
                 blockedAsVoice = true;
                 voiceBlockReason = `Voice formant (${cand.formantRatio.toFixed(2)})`;
                 tr.presentFrames = 1;
@@ -2538,13 +2617,22 @@ export class AcousticPolyphonicEngine {
             // Track consecutive rising frames on the fast 2048-sample / salience envelope:
             // Smooth 2-8 Hz sinusoidal acoustic beating climbs for 5-9 consecutive frames, whereas a
             // crisp hammer re-strike spikes on broadband HF & upper partials within 1-4 frames!
+            const prevRisingFrames = tr.activeRisingFrames;
             if (
               curFast > prevFast * 1.03 ||
               cand.salience > tr.prevSal * 1.03 ||
               curP23 > tr.prevP23 * 1.04
             ) {
               tr.activeRisingFrames++;
+              if (tr.activeRisingFrames >= 5) {
+                tr.recentHammerImpulseAtMs = -10000;
+                tr.lastBroadbandHammerDb = 0;
+              }
             } else {
+              if (prevRisingFrames >= 5) {
+                tr.recentHammerImpulseAtMs = -10000;
+                tr.lastBroadbandHammerDb = 0;
+              }
               tr.activeRisingFrames = 0;
             }
 
@@ -2573,12 +2661,17 @@ export class AcousticPolyphonicEngine {
               const aTr = this.trackers[aIdx];
               const aC0 = (midi + adjDelta - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
               const aCenterRaw = aC0 >= 1 && aC0 < CQT_NUM_BINS - 1 ? cqt.raw[aC0] : 0;
+              const aCenterFast = aC0 >= 1 && aC0 < CQT_NUM_BINS - 1 ? cqt.fastPreview[aC0] : 0;
               const aIsPeak =
                 aC0 >= 1 &&
                 aC0 < CQT_NUM_BINS - 1 &&
                 aCenterRaw >= cqt.raw[aC0 - 1] &&
                 aCenterRaw >= cqt.raw[aC0 + 1];
-              if (aTr.active || (aIsPeak && aCenterRaw > curRawF0 * 0.72 && aCenterRaw > 0.0025)) {
+              if (
+                aTr.active ||
+                (aIsPeak && aCenterRaw > curRawF0 * 0.72 && aCenterRaw > 0.0025) ||
+                (aCenterFast > curFast * 0.92 && aCenterFast > 0.015)
+              ) {
                 hasActiveSemitoneNeighbor = true;
               } else if (
                 !neighborOrParentJustAttacked &&

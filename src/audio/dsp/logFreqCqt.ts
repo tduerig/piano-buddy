@@ -23,7 +23,8 @@ export const CQT_NUM_BINS = (CQT_TOP_MIDI - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITO
 
 const LOW_WINDOW_SIZE = 8192;
 const LOW_DECIM = 4;
-const LOW_FFT_SIZE = LOW_WINDOW_SIZE / LOW_DECIM; // 2048-pt FFT at sampleRate/4 -> identical 5.86 Hz/bin!
+const LOW_DECIM_SAMPLES = LOW_WINDOW_SIZE / LOW_DECIM; // 2048 decimated samples @ sampleRate/4
+const LOW_FFT_SIZE = 4096; // 2x zero-padded -> 2.93 Hz/bin @ 48 kHz (eliminates -17¢ C3 linear-interp bias, 0 extra latency!)
 const HIGH_WINDOW_SIZE = 2048;
 const HIGH_FFT_SIZE = 4096;
 // Clean crossover sitting strictly between A4 (440.0 Hz) and A#4 (466.2 Hz) so NO MIDI pitch
@@ -85,7 +86,7 @@ export class LogFreqCqtAnalyzer {
   private readonly binFreqs: Float32Array;
   private readonly lowBinPos: Float32Array;
   private readonly highBinPos: Float32Array;
-  private readonly highBlend: Float32Array; // 0 = pure decimated 2048 lowFft, 1 = pure 2048/4096 highFft
+  private readonly highBlend: Float32Array; // 0 = pure decimated 2048/4096 lowFft, 1 = pure 2048/4096 highFft
   private readonly tiltComp: Float32Array; // gentle speaker roll-off compensation
 
   // Per-frame reusable output & state buffers (subarray views over packedOut -> zero GC, 1 native write!)
@@ -131,16 +132,16 @@ export class LogFreqCqtAnalyzer {
     this.isNativeAccelerated = nativeReady;
     this.backendName = nativeReady ? getNativeDspBackendInfo().engineName : 'TypeScript CQT JS';
 
-    this.lowFft = new RealFFT(LOW_FFT_SIZE);
+    this.lowFft = new RealFFT(LOW_FFT_SIZE, LOW_DECIM_SAMPLES);
     this.highFft = new RealFFT(HIGH_FFT_SIZE);
 
     // Hann windows normalized so a unit-amplitude sine produces identical magnitude in BOTH FFTs!
     // Pre-fold the 1/16 anti-aliasing filter scale into lowWindow for zero extra multiplies per sample.
-    this.lowWindow = new Float32Array(LOW_FFT_SIZE);
+    this.lowWindow = new Float32Array(LOW_DECIM_SAMPLES);
     const lowScale = 1 / 16;
-    for (let i = 0; i < LOW_FFT_SIZE; i++) {
+    for (let i = 0; i < LOW_DECIM_SAMPLES; i++) {
       this.lowWindow[i] =
-        lowScale * 0.5 * (1 - Math.cos((2 * Math.PI * i) / (LOW_FFT_SIZE - 1)));
+        lowScale * 0.5 * (1 - Math.cos((2 * Math.PI * i) / (LOW_DECIM_SAMPLES - 1)));
     }
     this.highWindow = new Float32Array(HIGH_WINDOW_SIZE);
     const highNorm = HIGH_FFT_SIZE / HIGH_WINDOW_SIZE; // 2.0 compensating 2x zero-padding
@@ -149,13 +150,13 @@ export class LogFreqCqtAnalyzer {
         highNorm * 0.5 * (1 - Math.cos((2 * Math.PI * i) / (HIGH_WINDOW_SIZE - 1)));
     }
 
-    this.lowFrame = new Float32Array(LOW_FFT_SIZE);
+    this.lowFrame = new Float32Array(LOW_DECIM_SAMPLES);
     this.highFrame = new Float32Array(HIGH_FFT_SIZE);
     this.lowMag = new Float32Array(LOW_FFT_SIZE / 2);
     this.highMag = new Float32Array(HIGH_FFT_SIZE / 2);
 
-    // Decimated low FFT bin width: (sampleRate / 4) / 2048 === sampleRate / 8192 (exact 5.86 Hz/bin @ 48kHz!)
-    const lowBinHz = sampleRate / LOW_WINDOW_SIZE;
+    // Zero-padded decimated low FFT bin width: (sampleRate / 4) / 4096 === sampleRate / 16384 (2.93 Hz/bin @ 48kHz!)
+    const lowBinHz = sampleRate / (LOW_DECIM * LOW_FFT_SIZE);
     const highBinHz = sampleRate / HIGH_FFT_SIZE;
     this.lowSpecLimit = Math.min(LOW_FFT_SIZE / 2 - 2, Math.ceil(750 / lowBinHz) + 4);
     this.highSpecLimit = Math.min(HIGH_FFT_SIZE / 2 - 2, Math.ceil(7200 / highBinHz) + 4);
@@ -312,12 +313,12 @@ export class LogFreqCqtAnalyzer {
     }
 
     // 2. Decimate 8192 -> 2048 with 7-tap sinc² anti-aliasing kernel ([1,2,3,4,3,2,1]/16,
-    //    double zeros at fs/4 & fs/2 -> >50 dB alias rejection, -0.08 dB at 450 Hz) + compute 2048-pt FFT!
+    //    double zeros at fs/4 & fs/2 -> >50 dB alias rejection, -0.08 dB at 450 Hz) + compute 4096-pt zero-padded FFT!
     const lowW = this.lowWindow;
     const lowF = this.lowFrame;
     // Boundary sample 0 (lowW[0] === 0 so strictly 0)
     lowF[0] = 0;
-    const lastDecim = LOW_FFT_SIZE - 1;
+    const lastDecim = LOW_DECIM_SAMPLES - 1;
     for (let k = 1; k < lastDecim; k++) {
       const p = k << 2;
       const filtered =

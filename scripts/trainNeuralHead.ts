@@ -224,23 +224,65 @@ function extractFramesFromClip(
 }
 
 function buildDataset(rng: Rng): { train: TrainingFrame[]; val: TrainingFrame[] } {
+  // Real-world digital piano speaker + iPad living-room presets (modeled directly from real Casio CDP-S360
+  // hardware recordings: 185-220 Hz speaker bass roll-off where 2f0/3f0 exceed 1f0, diffuse room reverb
+  // filling inter-harmonic valleys, and 5-6.5¢ unison-string chorus wobble).
+  const digitalPianoRoom: AcousticEnvironmentPreset = {
+    id: 'digital_piano_living_room',
+    name: 'Digital Piano Living Room',
+    description: 'Built-in digital piano speakers on iPad music stand with bass roll-off and diffuse room reverb.',
+    sampleRate: SR,
+    globalDetuneCents: 0,
+    perKeyDetuneJitterCents: 2.5,
+    honkyTonkUnisonCents: 6.5,
+    partialAmpJitter: 0.34,
+    inharmonicityScale: 1.05,
+    reverbWet: 0.46,
+    reverbDecay: 0.62,
+    roomNoiseLevel: 0.0055,
+    hum60HzLevel: 0.001,
+    micHighPassHz: 185,
+    sustainTailSec: 0.52,
+    hammerNoiseLevel: 0.30,
+  };
+  const brightDigitalReverb: AcousticEnvironmentPreset = {
+    id: 'bright_digital_piano_reverb',
+    name: 'Bright Digital Piano Reverb',
+    description: 'High-reverb living room with stronger bass speaker roll-off and rich overtone coloration.',
+    sampleRate: SR,
+    globalDetuneCents: 3,
+    perKeyDetuneJitterCents: 3.5,
+    honkyTonkUnisonCents: 5.0,
+    partialAmpJitter: 0.38,
+    inharmonicityScale: 1.15,
+    reverbWet: 0.54,
+    reverbDecay: 0.68,
+    roomNoiseLevel: 0.004,
+    hum60HzLevel: 0.0015,
+    micHighPassHz: 220,
+    sustainTailSec: 0.60,
+    hammerNoiseLevel: 0.34,
+  };
+
   const presets: AcousticEnvironmentPreset[] = [
     ACOUSTIC_ENVIRONMENTS[0], // studio_48k
     ACOUSTIC_ENVIRONMENTS[1], // living_room_upright
+    digitalPianoRoom,
     ACOUSTIC_ENVIRONMENTS[2], // old_detuned_piano
+    brightDigitalReverb,
     ACOUSTIC_ENVIRONMENTS[3], // noisy_family_room
     ACOUSTIC_ENVIRONMENTS[5], // sustain_pedal_legato
   ];
 
   const allFrames: TrainingFrame[] = [];
 
-  // 1. Chromatic & random solo notes C2..C6 across varied environments & velocities
-  for (let pass = 0; pass < 3; pass++) {
+  // 1. Chromatic & random solo notes C2..C6 across varied environments & velocities (incl. Casio-style reverb rooms)
+  for (let pass = 0; pass < 5; pass++) {
     const preset = presets[pass % presets.length];
     const events: SimNoteEvent[] = [];
     let t = 0.12;
-    for (let m = 36; m <= 84; m += pass === 0 ? 1 : 2) {
-      const dur = rng.range(0.28, 0.55);
+    for (let m = 36; m <= 84; m += pass < 3 ? 1 : 2) {
+      const dur = rng.range(0.32, 0.62);
       events.push({ midi: m, startSec: t, durationSec: dur, velocity: rng.range(0.42, 0.92) });
       t += dur + rng.range(0.08, 0.18);
     }
@@ -321,8 +363,12 @@ function buildDataset(rng: Rng): { train: TrainingFrame[]; val: TrainingFrame[] 
         velocity: 0.70,
       });
     }
-    const audio = renderAcousticPianoAudio(events, presets[1], { leadInSec: 0, tailPadSec: 0.5, seed: 300 });
-    extractFramesFromClip(audio, events, false, 2, allFrames);
+    const audio1 = renderAcousticPianoAudio(events, presets[1], { leadInSec: 0, tailPadSec: 0.5, seed: 300 });
+    extractFramesFromClip(audio1, events, false, 2, allFrames);
+    const audio2 = renderAcousticPianoAudio(events, digitalPianoRoom, { leadInSec: 0, tailPadSec: 0.5, seed: 301 });
+    extractFramesFromClip(audio2, events, false, 2, allFrames);
+    const audio3 = renderAcousticPianoAudio(events, brightDigitalReverb, { leadInSec: 0, tailPadSec: 0.5, seed: 302 });
+    extractFramesFromClip(audio3, events, false, 2, allFrames);
   }
 
   // 4. Conversational speech clips (negative music class, positive speech class!)
@@ -389,7 +435,7 @@ function trainModel(): void {
   const dH2 = new Float32Array(NEURAL_NUM_PITCHES * NEURAL_H2_DIM);
   const dH1 = new Float32Array(NEURAL_NUM_PITCHES * NEURAL_H1_DIM);
 
-  const epochs = 26;
+  const epochs = 22;
   const batchSize = 32;
   const baseLr = 0.0055;
   const weightDecay = 1.5e-4;
