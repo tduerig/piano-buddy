@@ -366,8 +366,11 @@ export class NeuralPolyphonicHead {
     const wL = this.deSmearLeft;
     const wR = this.deSmearRight;
 
-    // Step 0a: Smooth log compression of raw CQT magnitude
-    const invRef = 1 / LOG_SCALE_REF;
+    // Step 0a: Smooth frame-AGC log compression of raw CQT magnitude.
+    // Tracks quiet (-6 to -18 dB) playing automatically down to agcScale = 0.14 (~+17 dB boost)
+    // while remaining 100% identical at normal volume and preserving full Layer 0 EQ-notch gradients!
+    const agcScale = clamp(cqt.rms / 0.055, 0.14, 1.0);
+    const invRef = 1 / (LOG_SCALE_REF * agcScale);
     for (let b = 0; b < CQT_NUM_BINS; b++) {
       const v = raw[b];
       u[b] = v > 0 ? Math.log(1 + v * invRef) * LOG_SCALE_GAIN : 0;

@@ -488,7 +488,7 @@ export class AcousticPolyphonicEngine {
     learningRate = 0.018,
   ): OnlineAdaptationResult | null {
     if (!this.lastCqt || !this.neuralHead.isTrained) return null;
-    if (this.lastCqt.rmsDb < -56) return null;
+    if (this.lastCqt.rmsDb < -70) return null;
     return this.neuralHead.adaptFromMidiGroundTruth(this.lastCqt, activeMidis, onsetMidis, {
       learningRate,
       updateTemporalState: false,
@@ -565,13 +565,20 @@ export class AcousticPolyphonicEngine {
     isActive: boolean,
     destPool: RawCandidate[],
     relaxLowChordSnr = false,
+    relaxNeuralLowSnr = false,
   ): RawCandidate | null {
     const idx = midi - this.minMidi;
     const c0 = (midi - CQT_BASE_MIDI) * CQT_BINS_PER_SEMITONE;
     if (c0 < 2 || c0 >= CQT_NUM_BINS - 2) return null;
 
     // Fast SNR pre-filter: skips ~85% of quiet MIDI keys in 3 float comparisons before peak/harmonic math
-    const minSnrDb = isActive ? 4.8 : relaxLowChordSnr && midi <= 59 ? 5.6 : 6.8;
+    const minSnrDb = isActive
+      ? 4.8
+      : relaxNeuralLowSnr && midi <= 59
+        ? 5.0
+        : relaxLowChordSnr && midi <= 59
+          ? 5.6
+          : 6.8;
     const snrDbArr = cqt.snrDb;
     if (snrDbArr[c0] < minSnrDb && snrDbArr[c0 - 1] < minSnrDb && snrDbArr[c0 + 1] < minSnrDb) {
       return null;
@@ -603,9 +610,10 @@ export class AcousticPolyphonicEngine {
     }
 
     let usedResidualPeak = false;
+    const cqtQuietScale = Math.max(0.16, Math.min(1.0, cqt.rms / 0.030));
     if (bestPeakBin < 0) {
       // If note is already active and sustaining smoothly inside a chord, allow exact c0 bin if SNR >= +5 dB
-      if (isActive && snrDbArr[c0] >= 5.0 && res[c0] > 0.0012) {
+      if (isActive && snrDbArr[c0] >= 5.0 && res[c0] > 0.0012 * cqtQuietScale) {
         bestPeakBin = c0;
         bestPeakVal = raw[c0];
       } else if (
@@ -616,7 +624,7 @@ export class AcousticPolyphonicEngine {
         midi < 70 &&
         !(idx > 0 && this.pickedMask[idx - 1] === 1) &&
         !(idx + 1 < this.numNotes && this.pickedMask[idx + 1] === 1) &&
-        res[c0] > 0.0020 &&
+        res[c0] > 0.0020 * cqtQuietScale &&
         res[c0] >= raw[c0] * 0.60 &&
         snrDbArr[c0] >= 7.0 &&
         res[c0] > res[c0 - 1] &&
@@ -639,7 +647,7 @@ export class AcousticPolyphonicEngine {
     const resBest = res[bestPeakBin];
     const resC0Scaled = res[c0] * 0.85;
     const f0Energy = resBest > resC0Scaled ? resBest : resC0Scaled;
-    if (f0Energy <= 0.0007) return null;
+    if (f0Energy <= 0.0007 * cqtQuietScale) return null;
 
     // Parabolic log-magnitude peak refinement around bestPeakBin
     const eps = 1e-8;
@@ -697,7 +705,7 @@ export class AcousticPolyphonicEngine {
       partials[n - 1] = pVal;
       partialBins[n - 1] = pBin;
 
-      const isPresent = pVal > 0.0006 && snrDbArr[pBin] >= 3.5;
+      const isPresent = pVal > 0.0006 * cqtQuietScale && snrDbArr[pBin] >= 3.5;
       if (n <= 6) {
         activeHarmCount = n;
         if (isPresent) {
@@ -717,19 +725,19 @@ export class AcousticPolyphonicEngine {
     // In open chords (e.g. C3+G3+E4), 5*C3 (= 2*E4) and 5*G3 (= 3*E4) can erase E4's 2f0/3f0 from `res`,
     // so if an uncollided +10 dB fundamental STILL sits untouched in `res`, allow pre-subtraction 2f0/3f0 evidence!
     if (midi < 72 && !isActive) {
-      const has2nd = partials[1] > 0.0008 && snrDbArr[partialBins[1] | 0] >= 3.5;
-      const has3rd = partials[2] > 0.0008 && snrDbArr[partialBins[2] | 0] >= 3.5;
+      const has2nd = partials[1] > 0.0008 * cqtQuietScale && snrDbArr[partialBins[1] | 0] >= 3.5;
+      const has3rd = partials[2] > 0.0008 * cqtQuietScale && snrDbArr[partialBins[2] | 0] >= 3.5;
       const preP = this.prePartialPool[idx];
       const hasPreSharedSupport =
         f0SnrDb >= 10.0 &&
-        f0Energy >= 0.0022 &&
-        (((preP[1] > 0.0020 || preP[2] > 0.0018) &&
-          (partials[3] > 0.0006 || this.jointActivations[idx] >= 0.0035)) ||
+        f0Energy >= 0.0022 * cqtQuietScale &&
+        (((preP[1] > 0.0020 * cqtQuietScale || preP[2] > 0.0018 * cqtQuietScale) &&
+          (partials[3] > 0.0006 * cqtQuietScale || this.jointActivations[idx] >= 0.0035 * cqtQuietScale)) ||
           (f0SnrDb >= 14.0 &&
-            f0Energy >= 0.0025 &&
+            f0Energy >= 0.0025 * cqtQuietScale &&
             f0Energy >= bestPeakVal * 0.90 &&
-            preP[1] > 0.0022 &&
-            preP[2] > 0.0018));
+            preP[1] > 0.0022 * cqtQuietScale &&
+            preP[2] > 0.0018 * cqtQuietScale));
       if ((!has2nd && !has3rd && !hasPreSharedSupport) || (matchedHarmonics < 2 && !hasPreSharedSupport)) {
         return null;
       }
@@ -800,7 +808,7 @@ export class AcousticPolyphonicEngine {
       let sharpCount = 0;
       for (let hIdx = 1; hIdx <= 3; hIdx++) {
         const hb = Math.round(partialBins[hIdx]);
-        if (hb >= 58 && hb + 2 < CQT_NUM_BINS && partials[hIdx] > 0.001) {
+        if (hb >= 58 && hb + 2 < CQT_NUM_BINS && partials[hIdx] > 0.001 * cqtQuietScale) {
           const pk = raw[hb];
           if (pk > 1e-6) {
             const flank = 0.5 * (raw[hb - 2] + raw[hb + 2]);
@@ -828,7 +836,7 @@ export class AcousticPolyphonicEngine {
           hb < CQT_NUM_BINS - 1 &&
           vb >= 1 &&
           vb < CQT_NUM_BINS - 1 &&
-          partials[nIdx] > 0.0008
+          partials[nIdx] > 0.0008 * cqtQuietScale
         ) {
           const pk = raw[hb];
           const vMid = (raw[vb - 1] + raw[vb] + raw[vb + 1]) * (1 / 3);
@@ -1252,12 +1260,15 @@ export class AcousticPolyphonicEngine {
       this.rawNoteFluxDb[i] = f0 > f1 ? (f0 > f2 ? f0 : f2) : (f1 > f2 ? f1 : f2);
     }
 
-    // Dynamic salience floor scales with room noise & echoGuard
+    // Scale-invariant dynamic salience floor:
+    // - At normal volume (rms >= 0.030): quietScale = 1.0 (100% identical to proven v1.19.0!)
+    // - At quiet/distant volume (rms < 0.030, -6..-18 dB low notes): scales down cleanly to 0.18x (+15 dB)!
     let noiseFactor = (cqt.noiseFloorDb + 58) / 28;
     if (noiseFactor < 0) noiseFactor = 0;
     else if (noiseFactor > 1) noiseFactor = 1;
+    const quietScale = Math.max(0.18, Math.min(1.0, cqt.rms / 0.030));
     const baseMinSalience =
-      (this.echoGuard === 'strong' ? 0.0095 : 0.0072) * (1 + noiseFactor * 1.15);
+      (this.echoGuard === 'strong' ? 0.0095 : 0.0072) * quietScale * (1 + noiseFactor * 1.15);
 
     this.pickedMask.fill(0);
     this.pass0Mask.fill(0);
@@ -1272,7 +1283,7 @@ export class AcousticPolyphonicEngine {
 
     // Guard against broadband chatter / unpitched noise frames
     const isSilentOrUnpitched =
-      cqt.rmsDb < -64 || (cqt.tonalityScore < 0.14 && noiseFactor > 0.45 && cqt.globalFluxRatio < 1.35);
+      cqt.rmsDb < -70 || (cqt.tonalityScore < 0.14 && noiseFactor > 0.45 && cqt.globalFluxRatio < 1.35);
 
     // Hybrid Compact Neural Polyphonic Head (Layer 0 Linear Adapter -> Shared MLP -> Lateral Conv1D -> Heads)
     let neuralOut: NeuralInferenceOutput | null = null;
@@ -1296,7 +1307,24 @@ export class AcousticPolyphonicEngine {
       for (let i = 0; i < numNotes; i++) {
         const midi = this.minMidi + i;
         const tr = this.trackers[i];
-        const cand = this.scoreCandidate(midi, cqt.whitened, cqt, tr.active, pass0CandPool);
+        const nIdx0 = midi - NEURAL_MIN_MIDI;
+        const relaxNeuralLow =
+          midi <= 59 &&
+          neuralOut !== null &&
+          nIdx0 >= 0 &&
+          nIdx0 < NEURAL_NUM_PITCHES &&
+          neuralOut.frameSpeechProb < 0.45 &&
+          neuralOut.speechProb[nIdx0] < 0.20 &&
+          neuralOut.frameProb[nIdx0] >= 0.62;
+        const cand = this.scoreCandidate(
+          midi,
+          cqt.whitened,
+          cqt,
+          tr.active,
+          pass0CandPool,
+          false,
+          relaxNeuralLow,
+        );
         if (!cand) {
           const pp = this.prePartialPool[i];
           pp[0] = 0;
@@ -1405,10 +1433,26 @@ export class AcousticPolyphonicEngine {
             const midi = this.minMidi + i;
             const tr = this.trackers[i];
             const relaxLow = hasRecentChordOnset && midi <= 59;
-            const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool, relaxLow);
+            const neuralIdx = midi - NEURAL_MIN_MIDI;
+            const relaxNeuralLow =
+              midi <= 59 &&
+              neuralOut !== null &&
+              neuralIdx >= 0 &&
+              neuralIdx < NEURAL_NUM_PITCHES &&
+              neuralOut.frameSpeechProb < 0.45 &&
+              neuralOut.speechProb[neuralIdx] < 0.20 &&
+              neuralOut.frameProb[neuralIdx] >= 0.62;
+            const cand = this.scoreCandidate(
+              midi,
+              res,
+              cqt,
+              tr.active,
+              this.candPool,
+              relaxLow,
+              relaxNeuralLow,
+            );
             if (!cand) continue;
 
-            const neuralIdx = midi - NEURAL_MIN_MIDI;
             const hasNeuralSupport =
               neuralOut !== null &&
               neuralIdx >= 0 &&
@@ -1462,7 +1506,8 @@ export class AcousticPolyphonicEngine {
               neuralOut.frameProb[neuralIdx] >= 0.80 &&
               neuralOut.speechProb[neuralIdx] < 0.20;
             const minRecSnr = hasNeuralRec ? 5.0 : picked.length >= 2 ? 5.8 : 7.0;
-            if (res[c0] <= (hasNeuralRec ? 0.0014 : 0.0018) || cqt.snrDb[c0] < minRecSnr) continue;
+            const minRecRes = (hasNeuralRec ? 0.0014 : 0.0018) * quietScale;
+            if (res[c0] <= minRecRes || cqt.snrDb[c0] < minRecSnr) continue;
             const tr = this.trackers[i];
             const cand = this.scoreCandidate(midi, res, cqt, tr.active, this.candPool, picked.length >= 2 || hasNeuralRec);
             if (!cand) continue;
@@ -2170,11 +2215,12 @@ export class AcousticPolyphonicEngine {
           const isNeuralConfirmedPiano =
             !isStrictVoice &&
             neuralOut !== null &&
-            neuralOut.frameSpeechProb < 0.22 &&
+            neuralOut.frameSpeechProb < 0.25 &&
             neuralPitchSpeechProb < 0.10 &&
             neuralPitchProb >= 0.55 &&
             cand.f0SnrDb >= 11.0 &&
-            absGridOffsetCents <= 24.0;
+            absGridOffsetCents <= 24.0 &&
+            (!activeLock || cand.timbreSimilarity >= 0.75);
 
           const isVerifiedPianoAttack =
             isStrongOnGridPiano || isOnGridPolyChordStrike || isNeuralConfirmedPiano;
@@ -2260,9 +2306,20 @@ export class AcousticPolyphonicEngine {
               (midi > VOCAL_FUND_MAX_MIDI || !inNeuralRange || pitchSpeechProb >= 0.35) &&
               cand.fluxDb < 6.0 &&
               tr.pendingPeakFluxDb < 12.0;
+            const isCleanLowBassPiano =
+              midi <= 59 &&
+              absGridOffsetCents <= 10.0 &&
+              cand.peakToValleyContrastDb >= 10.5 &&
+              cand.formantRatio <= 1.20 &&
+              cand.matchedHarmonics >= 3 &&
+              tr.pendingSwellFrames === 0 &&
+              pitchSpeechProb < 0.15 &&
+              pitchFrameProb >= 0.45 &&
+              (!activeLock || cand.timbreSimilarity >= 0.80);
             const highSpeechFrameVeto =
-              neuralOut.frameSpeechProb >= 0.74 &&
-              pitchFrameProb < 0.55 &&
+              !isCleanLowBassPiano &&
+              neuralOut.frameSpeechProb >= 0.75 &&
+              pitchFrameProb < 0.50 &&
               cand.fluxDb < 5.0;
             if (perPitchSpeechVeto || frameSpeechVeto || highSpeechFrameVeto) {
               blockedAsVoice = true;
@@ -3230,10 +3287,10 @@ export class AcousticPolyphonicEngine {
             activeVoiceCountBefore >= 2 &&
             curRawF0 >= tr.peakRawF0 * 0.25 &&
             curRawF0 >= tr.prevRawF0 * 0.88 &&
-            curRawF0 > 0.005;
+            curRawF0 > 0.005 * quietScale;
           const rawStillAudible =
             curRawF0 >= tr.peakRawF0 * (activeVoiceCountBefore >= 2 ? 0.12 : 0.18) &&
-            curRawF0 > 0.0014;
+            curRawF0 > 0.0014 * quietScale;
           if ((rawStillAudible && upperPartialsAlive) || strongRawRebounding) {
             holdAcrossBeatingValley = true;
           }

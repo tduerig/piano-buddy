@@ -291,7 +291,7 @@ describe('Neural Polyphonic Head, Online Linear Input Layer Tuning & QA WAV Reco
     // Verify embedded RIFF JDAT chunk inside the WAV round-trips exact MIDI+DSP JSON!
     const embedded = extractEmbeddedWavMetadata(wav);
     expect(embedded).not.toBeNull();
-    expect(embedded!.version).toBe('1.18.0');
+    expect(embedded!.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(embedded!.songTitle).toBe('Casio CDP-S360 Calibration');
     expect(embedded!.events.length).toBe(2);
     expect(embedded!.events[0].source).toBe('midi');
@@ -320,5 +320,77 @@ describe('Neural Polyphonic Head, Online Linear Input Layer Tuning & QA WAV Reco
     expect(frames.length).toBeGreaterThan(30);
     expect(msPerHop).toBeLessThan(4.0); // <4ms/hop in pure JS (native vDSP is <0.4ms/hop on iPad!)
     expect(frames[frames.length - 1].debug.neuralAssist).toBe(true);
+  });
+
+  it('5. Detects quiet (-12 dB) low-register notes (E2..B3) cleanly under injected pink room noise', () => {
+    const pitches = [40, 43, 45, 48, 50, 52, 53, 55, 57, 59]; // E2..B3
+    const events: SimNoteEvent[] = pitches.map((midi, idx) => ({
+      midi,
+      startSec: 0.35 + idx * 0.55,
+      durationSec: 0.42,
+      velocity: 0.34,
+    }));
+    const raw = renderAcousticPianoAudio(events, ACOUSTIC_ENVIRONMENTS[1], {
+      leadInSec: 0,
+      tailPadSec: 0.5,
+      seed: 99,
+    });
+
+    // Attenuate by -12 dB and inject -46 dB pink noise (1/f low-end weighted room noise)
+    const gain = Math.pow(10, -12 / 20);
+    const noiseRms = Math.pow(10, -46 / 20);
+    let s = 424242 >>> 0;
+    const nextRand = () => {
+      s ^= s << 13;
+      s ^= s >>> 17;
+      s ^= s << 5;
+      return ((s >>> 0) / 4294967296) * 2 - 1;
+    };
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    const pink = new Float32Array(raw.length);
+    let sumSq = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const w = nextRand();
+      b0 = 0.99886 * b0 + w * 0.0555179;
+      b1 = 0.99332 * b1 + w * 0.0750759;
+      b2 = 0.96900 * b2 + w * 0.1538520;
+      b3 = 0.86650 * b3 + w * 0.3104856;
+      b4 = 0.55000 * b4 + w * 0.5329522;
+      b5 = -0.7616 * b5 - w * 0.0168980;
+      const v = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+      b6 = w * 0.115926;
+      pink[i] = v;
+      sumSq += v * v;
+    }
+    const pinkScale = noiseRms / Math.sqrt(sumSq / Math.max(1, raw.length));
+    const quietNoisy = new Float32Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      quietNoisy[i] = Math.max(-0.99, Math.min(0.99, raw[i] * gain + pink[i] * pinkScale));
+    }
+
+    const engine = new AcousticPolyphonicEngine({ sampleRate: SR, hopSize: HOP, neuralAssist: true });
+    const detected: Array<{ midi: number; timeMs: number }> = [];
+    for (let i = 0; i < quietNoisy.length; i += HOP) {
+      for (const fr of engine.processSamples(quietNoisy.subarray(i, Math.min(quietNoisy.length, i + HOP)))) {
+        for (const ev of fr.events) {
+          if (ev.type === 'noteOn') detected.push({ midi: ev.midi, timeMs: ev.timeMs });
+        }
+      }
+    }
+
+    let tp = 0;
+    const used = new Set<number>();
+    for (const ev of events) {
+      const idx = detected.findIndex(
+        (d, j) => !used.has(j) && d.midi === ev.midi && Math.abs(d.timeMs - ev.startSec * 1000) <= 180,
+      );
+      if (idx >= 0) {
+        used.add(idx);
+        tp++;
+      }
+    }
+    const fp = detected.length - tp;
+    expect(tp).toBeGreaterThanOrEqual(6); // Previously 0/10 at -12 dB + pink noise!
+    expect(fp).toBeLessThanOrEqual(1);
   });
 });

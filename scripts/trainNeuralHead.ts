@@ -16,6 +16,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { LogFreqCqtAnalyzer } from '../src/audio/dsp/logFreqCqt';
 import { NeuralPolyphonicHead } from '../src/audio/dsp/neuralPolyphonicHead';
+import { extractEmbeddedWavMetadata } from '../src/audio/dsp/qaSessionRecorder';
 import {
   NEURAL_H1_DIM,
   NEURAL_H2_DIM,
@@ -70,6 +71,7 @@ interface TrainingFrame {
   yOnset: Uint8Array; // 61
   ySpeech: Uint8Array; // 61 (1 on voiced/active bins during speech-only frames)
   isSpeechClip: boolean;
+  skipSpeechLoss?: boolean;
 }
 
 /**
@@ -145,6 +147,7 @@ function extractFramesFromClip(
   isSpeechClip: boolean,
   strideHops: number,
   out: TrainingFrame[],
+  skipSpeechLoss = false,
 ): void {
   const cqt = new LogFreqCqtAnalyzer(SR, 440, HOP);
   const head = new NeuralPolyphonicHead();
@@ -198,7 +201,7 @@ function extractFramesFromClip(
       }
     }
 
-    if (isSpeechClip && res.rmsDb > -48) {
+    if (isSpeechClip && res.rmsDb > -58) {
       for (let p = 0; p < NEURAL_NUM_PITCHES; p++) {
         // Flag voiced/energetic pitches during speech clips
         const f0Feat = feat[p * NEURAL_IN_DIM];
@@ -209,18 +212,67 @@ function extractFramesFromClip(
     }
 
     // Keep all onset frames (valuable for sharp attacks!) and stride steady/sustain frames
-    if (hasOnset || hopIdx % strideHops === 0 || (isSpeechClip && res.rmsDb > -46 && hopIdx % 2 === 0)) {
-      if (hasActive || hasOnset || isSpeechClip || hopIdx % (strideHops * 2) === 0) {
+    const keep = skipSpeechLoss
+      ? (hasOnset && hopIdx % 2 === 0) || (hasActive && hopIdx % strideHops === 0)
+      : (hasOnset && hopIdx % 2 === 0) ||
+        hopIdx % strideHops === 0 ||
+        (isSpeechClip && res.rmsDb > -56 && hopIdx % 3 === 0);
+    if (keep) {
+      if (hasActive || hasOnset || isSpeechClip || hopIdx % (strideHops * 3) === 0) {
         out.push({
           feat: new Float32Array(feat),
           yFrame,
           yOnset,
           ySpeech,
           isSpeechClip,
+          skipSpeechLoss,
         });
       }
     }
   }
+}
+
+/**
+ * Scales audio by `gainDb` and injects deterministic pink room noise at `noiseRmsDb` (dBFS)
+ * so the neural head generalizes cleanly to quiet playing (-6..-18 dB) in noisy rooms.
+ */
+function applyGainAndPinkNoise(
+  pcm: Float32Array,
+  gainDb: number,
+  noiseRmsDb: number | null,
+  rng: Rng,
+): Float32Array {
+  const gain = Math.pow(10, gainDb / 20);
+  const out = new Float32Array(pcm.length);
+  if (noiseRmsDb === null) {
+    for (let i = 0; i < pcm.length; i++) {
+      out[i] = Math.max(-0.99, Math.min(0.99, pcm[i] * gain));
+    }
+    return out;
+  }
+  let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+  const noise = new Float32Array(pcm.length);
+  let sumSq = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const w = rng.next() * 2 - 1;
+    b0 = 0.99886 * b0 + w * 0.0555179;
+    b1 = 0.99332 * b1 + w * 0.0750759;
+    b2 = 0.96900 * b2 + w * 0.1538520;
+    b3 = 0.86650 * b3 + w * 0.3104856;
+    b4 = 0.55000 * b4 + w * 0.5329522;
+    b5 = -0.7616 * b5 - w * 0.0168980;
+    const v = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+    b6 = w * 0.115926;
+    noise[i] = v;
+    sumSq += v * v;
+  }
+  const targetRms = Math.pow(10, noiseRmsDb / 20);
+  const curRms = Math.sqrt(sumSq / Math.max(1, pcm.length));
+  const nScale = curRms > 1e-8 ? targetRms / curRms : 0;
+  for (let i = 0; i < pcm.length; i++) {
+    out[i] = Math.max(-0.99, Math.min(0.99, pcm[i] * gain + noise[i] * nScale));
+  }
+  return out;
 }
 
 function buildDataset(rng: Rng): { train: TrainingFrame[]; val: TrainingFrame[] } {
@@ -371,13 +423,135 @@ function buildDataset(rng: Rng): { train: TrainingFrame[]; val: TrainingFrame[] 
     extractFramesFromClip(audio3, events, false, 2, allFrames);
   }
 
-  // 4. Conversational speech clips (negative music class, positive speech class!)
+  // 4. Conversational speech clips (negative music class, positive speech class — full & quiet volumes!)
   for (let s = 0; s < 6; s++) {
     const speech = synthesizeSpeechClip(4.5, rng, s % 2 === 0 ? 1 : 2);
-    extractFramesFromClip(speech, [], true, 2, allFrames);
+    const gainDb = s < 3 ? 0 : s < 5 ? -8 : -14;
+    const noiseDb = s % 2 === 0 ? null : -44;
+    const augSpeech = applyGainAndPinkNoise(speech, gainDb, noiseDb, rng);
+    extractFramesFromClip(augSpeech, [], true, 2, allFrames);
   }
 
-  // Shuffle deterministically & split 85% train / 15% validation
+  // 5. Dedicated Quiet & Noise-Injected Low-Register Piano (C2..B3 / E2..E4 at -6, -12, -18 dB + pink noise)
+  //    Teaches the neural head to recognize quiet bass notes cleanly WITHOUT confusing them with speech!
+  const quietAugConfigs: Array<{ gainDb: number; noiseDb: number; velLo: number; velHi: number }> = [
+    { gainDb: -6, noiseDb: -46, velLo: 0.20, velHi: 0.45 },
+    { gainDb: -12, noiseDb: -46, velLo: 0.24, velHi: 0.55 },
+    { gainDb: -16, noiseDb: -50, velLo: 0.30, velHi: 0.65 },
+  ];
+  for (let q = 0; q < quietAugConfigs.length; q++) {
+    const cfg = quietAugConfigs[q];
+    const preset = q === 0 ? digitalPianoRoom : q === 1 ? brightDigitalReverb : presets[1];
+    const events: SimNoteEvent[] = [];
+    let t = 0.15;
+    // Quiet low solo notes E2..C4 (MIDI 40..60)
+    for (let m = 38; m <= 64; m++) {
+      const dur = rng.range(0.35, 0.55);
+      events.push({ midi: m, startSec: t, durationSec: dur, velocity: rng.range(cfg.velLo, cfg.velHi) });
+      t += dur + rng.range(0.08, 0.15);
+    }
+    // Quiet low triads & 2-hand bass+mid chords (E2..B3 roots!)
+    const lowChords = [
+      [40, 47, 52], // E2-B2-E3
+      [43, 47, 50], // G2-B2-D3
+      [45, 48, 52], // A2-C3-E3
+      [48, 52, 55], // C3-E3-G3
+      [50, 53, 57], // D3-F3-A3
+      [53, 57, 60], // F3-A3-C4
+      [48, 55, 64], // C3-G3-E4
+      [43, 55, 67], // G2-G3-G4
+    ];
+    for (const ch of lowChords) {
+      const dur = 0.55;
+      for (const m of ch) {
+        events.push({ midi: m, startSec: t + rng.range(0, 0.014), durationSec: dur, velocity: rng.range(cfg.velLo, cfg.velHi) });
+      }
+      t += dur + 0.18;
+    }
+    const rawAudio = renderAcousticPianoAudio(events, preset, { leadInSec: 0, tailPadSec: 0.45, seed: 500 + q });
+    const noisyQuiet = applyGainAndPinkNoise(rawAudio, cfg.gainDb, cfg.noiseDb, rng);
+    extractFramesFromClip(noisyQuiet, events, false, 4, allFrames);
+  }
+
+  // 6. Real Hardware Dual-Session Ground Truth (first 24s ONLY of 1798565888.wav — 24..35.8s strictly held out!)
+  //    Added strictly to `train` (never polluting exact-onset `val` metrics) at 0 dB, -8 dB & -14 dB + pink noise!
+  const realTrainFrames: TrainingFrame[] = [];
+  const realWavPath = '/tmp/piano-samples/piano-remora-dual-session-1798565888.wav';
+  if (fs.existsSync(realWavPath)) {
+    const buf = fs.readFileSync(realWavPath);
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const meta = extractEmbeddedWavMetadata(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+    const wavSr = view.getUint32(24, true);
+    const dataBytes = view.getUint32(40, true);
+    const numSamples = Math.floor(Math.min(dataBytes, buf.length - 44) / 2);
+    if (meta && wavSr === SR && numSamples > SR * 24) {
+      const fullPcm = new Float32Array(numSamples);
+      for (let i = 0; i < numSamples; i++) fullPcm[i] = view.getInt16(44 + i * 2, true) / 32768;
+
+      // 6a. Real human speech opening (1.5s .. 4.8s, active talking only, zero MIDI notes!) at 0 dB & -8 dB + pink noise
+      const speechSlice = fullPcm.subarray(Math.floor(1.5 * SR), Math.floor(4.8 * SR));
+      extractFramesFromClip(speechSlice, [], true, 6, realTrainFrames);
+      extractFramesFromClip(applyGainAndPinkNoise(speechSlice, -8, -46, rng), [], true, 8, realTrainFrames);
+
+      // 6b. Real Casio piano playing (5.0s .. 24.0s) paired with USB-MIDI ground truth (+48ms acoustic offset)
+      const pianoStartSec = 5.0;
+      const pianoEndSec = 24.0;
+      const pianoSlice = fullPcm.subarray(Math.floor(pianoStartSec * SR), Math.floor(pianoEndSec * SR));
+      const midiEvs = meta.events
+        .filter(
+          (e) =>
+            e.source === 'midi' &&
+            e.tMs >= pianoStartSec * 1000 - 200 &&
+            e.tMs <= pianoEndSec * 1000 &&
+            (e.type === 'noteOff' || (e.velocity ?? 1) >= 0.30),
+        )
+        .sort((a, b) => a.tMs - b.tMs);
+      const openNotes = new Map<number, { startSec: number; vel: number }>();
+      const realSimEvents: SimNoteEvent[] = [];
+      for (const me of midiEvs) {
+        const relSec = (me.tMs + 48) / 1000 - pianoStartSec;
+        if (me.type === 'noteOn') {
+          if (relSec < 0 || relSec >= pianoEndSec - pianoStartSec) continue;
+          const prev = openNotes.get(me.midi);
+          if (prev) {
+            realSimEvents.push({
+              midi: me.midi,
+              startSec: prev.startSec,
+              durationSec: Math.max(0.08, relSec - prev.startSec),
+              velocity: prev.vel,
+            });
+          }
+          openNotes.set(me.midi, { startSec: relSec, vel: me.velocity ?? 0.6 });
+        } else {
+          const prev = openNotes.get(me.midi);
+          if (prev) {
+            realSimEvents.push({
+              midi: me.midi,
+              startSec: prev.startSec,
+              durationSec: Math.max(0.08, Math.min(2.5, relSec - prev.startSec)),
+              velocity: prev.vel,
+            });
+            openNotes.delete(me.midi);
+          }
+        }
+      }
+      openNotes.forEach((prev, midi) => {
+        realSimEvents.push({
+          midi,
+          startSec: prev.startSec,
+          durationSec: Math.max(0.1, Math.min(1.2, pianoEndSec - pianoStartSec - prev.startSec)),
+          velocity: prev.vel,
+        });
+      });
+
+      console.log(`Loaded real hardware GT training slice (5s..24s): ${realSimEvents.length} USB-MIDI notes (24s..35.8s strictly held out).`);
+      extractFramesFromClip(pianoSlice, realSimEvents, false, 4, realTrainFrames, true);
+      extractFramesFromClip(applyGainAndPinkNoise(pianoSlice, -8, -46, rng), realSimEvents, false, 4, realTrainFrames, true);
+      extractFramesFromClip(applyGainAndPinkNoise(pianoSlice, -14, -50, rng), realSimEvents, false, 4, realTrainFrames, true);
+    }
+  }
+
+  // Shuffle synthetic+quiet frames deterministically & split 85% train / 15% clean validation
   for (let i = allFrames.length - 1; i > 0; i--) {
     const j = Math.floor(rng.next() * (i + 1));
     const tmp = allFrames[i];
@@ -387,7 +561,7 @@ function buildDataset(rng: Rng): { train: TrainingFrame[]; val: TrainingFrame[] 
 
   const split = Math.floor(allFrames.length * 0.85);
   return {
-    train: allFrames.slice(0, split),
+    train: [...allFrames.slice(0, split), ...realTrainFrames],
     val: allFrames.slice(split),
   };
 }
@@ -506,7 +680,7 @@ function trainModel(): void {
       if (item.isSpeechClip) {
         speechScorePos += maxSp;
         speechCntPos++;
-      } else {
+      } else if (!item.skipSpeechLoss) {
         speechScoreNeg += maxSp;
         speechCntNeg++;
       }
@@ -518,6 +692,10 @@ function trainModel(): void {
     const speechSep = Math.max(0, Math.min(1, 0.5 + (spPos - spNeg) * 0.5));
     return { frameF1, onsetF1, speechSep, spPos, spNeg };
   };
+
+  let bestScore = -1;
+  let bestEpoch = 0;
+  let bestParams: Float32Array[] | null = null;
 
   for (let epoch = 1; epoch <= epochs; epoch++) {
     // Shuffle train set each epoch
@@ -559,7 +737,7 @@ function trainModel(): void {
           // Balanced positive weighting for sparse notes & onsets
           const wf = yf === 1 ? 3.2 : 1.0;
           const wo = yo === 1 ? 6.0 : 0.65;
-          const ws = ys === 1 ? 3.0 : 1.0;
+          const ws = item.skipSpeechLoss ? 0 : ys === 1 ? 2.1 : 1.0;
 
           const g0 = wf * (pf - yf) * scale;
           const g1 = wo * (po - yo) * scale * 0.8;
@@ -649,11 +827,29 @@ function trainModel(): void {
       }
     }
 
-    if (epoch === 1 || epoch % 5 === 0 || epoch === epochs) {
+    const shouldEval = epoch === 1 || epoch >= 8 || epoch === epochs;
+    if (shouldEval) {
       const m = evaluate(val);
-      console.log(
-        `Epoch ${String(epoch).padStart(2, '0')}/${epochs} | loss=${(epochLoss / train.length).toFixed(4)} | valFrameF1=${(m.frameF1 * 100).toFixed(1)}% | valOnsetF1=${(m.onsetF1 * 100).toFixed(1)}% | speechPos=${m.spPos.toFixed(2)} vs music=${m.spNeg.toFixed(2)}`,
-      );
+      const composite = m.frameF1 + 0.30 * m.onsetF1 + 0.70 * (m.spPos - m.spNeg);
+      let tag = '';
+      if (epoch >= 8 && composite > bestScore) {
+        bestScore = composite;
+        bestEpoch = epoch;
+        bestParams = params.map((p) => new Float32Array(p));
+        tag = ' *BEST*';
+      }
+      if (epoch === 1 || epoch % 3 === 0 || epoch === epochs || tag) {
+        console.log(
+          `Epoch ${String(epoch).padStart(2, '0')}/${epochs} | loss=${(epochLoss / train.length).toFixed(4)} | valFrameF1=${(m.frameF1 * 100).toFixed(1)}% | valOnsetF1=${(m.onsetF1 * 100).toFixed(1)}% | speechPos=${m.spPos.toFixed(2)} vs music=${m.spNeg.toFixed(2)}${tag}`,
+        );
+      }
+    }
+  }
+
+  if (bestParams) {
+    console.log(`Restoring best validation checkpoint from Epoch ${bestEpoch} (composite=${bestScore.toFixed(4)})`);
+    for (let pi = 0; pi < params.length; pi++) {
+      params[pi].set(bestParams[pi]);
     }
   }
 
@@ -704,7 +900,7 @@ export interface TrainedNeuralWeights {
 }
 
 export const PRETRAINED_NEURAL_WEIGHTS: TrainedNeuralWeights = {
-  version: 'remora-nn-v1.0',
+  version: 'remora-nn-v1.1',
   trainedFrames: ${train.length + val.length},
   valFrameF1: ${Math.round(finalMetrics.frameF1 * 1000) / 1000},
   valOnsetF1: ${Math.round(finalMetrics.onsetF1 * 1000) / 1000},
