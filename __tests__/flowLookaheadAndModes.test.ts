@@ -1,4 +1,8 @@
-import { computeKeyboardLaneGeometry } from '../src/modes/keyboardGeometry';
+import {
+  MultiTouchKeyTracker,
+  computeKeyboardLaneGeometry,
+  hitTestKeyboardMidi,
+} from '../src/modes/keyboardGeometry';
 import {
   computeCatchUpRewindBeat,
   computeHalfPageSystemSlots,
@@ -124,3 +128,94 @@ describe('Note Highway Lane Geometry & Extensible Play Mode Registry', () => {
     expect(book.supportsScoredPractice).toBe(false);
   });
 });
+
+describe('Multi-Touch Virtual Keyboard Hit-Testing & Chord Tracker', () => {
+  test('hitTestKeyboardMidi resolves E2..C6 white keys, black-key upper priority, and out-of-bounds', () => {
+    const W = 810; // 27 white keys (E2..C6) -> exactly 30 px per white key!
+    const H = 120;
+    const geom = computeKeyboardLaneGeometry(40, 84);
+    expect(geom.whiteCount).toBe(27);
+
+    // Leftmost key E2 (MIDI 40) and rightmost key C6 (MIDI 84)
+    expect(hitTestKeyboardMidi(15, 100, W, H, 40, 84, geom)).toBe(40);
+    expect(hitTestKeyboardMidi(W - 5, 100, W, H, 40, 84, geom)).toBe(84);
+
+    // C#4 (MIDI 61) sits on boundary between C4 and D4: top 60% hits C#4, bottom 40% hits C4/D4
+    const cs4 = geom.laneByMidi.get(61)!;
+    const cs4CenterX = (cs4.centerPct / 100) * W;
+    expect(hitTestKeyboardMidi(cs4CenterX, 30, W, H, 40, 84, geom)).toBe(61);
+    expect(hitTestKeyboardMidi(cs4CenterX - 3, 105, W, H, 40, 84, geom)).toBe(60); // C4 under left half
+    expect(hitTestKeyboardMidi(cs4CenterX + 3, 105, W, H, 40, 84, geom)).toBe(62); // D4 under right half
+
+    // Out-of-bounds coordinates return null
+    expect(hitTestKeyboardMidi(-1, 50, W, H, 40, 84, geom)).toBeNull();
+    expect(hitTestKeyboardMidi(W + 1, 50, W, H, 40, 84, geom)).toBeNull();
+    expect(hitTestKeyboardMidi(100, -5, W, H, 40, 84, geom)).toBeNull();
+    expect(hitTestKeyboardMidi(100, H + 5, W, H, 40, 84, geom)).toBeNull();
+  });
+
+  test('MultiTouchKeyTracker handles simultaneous 5-finger chords, glissando slides, shared keys & releaseAll', () => {
+    const tracker = new MultiTouchKeyTracker();
+
+    // 1. Press 5-note Cmaj9 chord simultaneously across 5 fingers
+    const chord = tracker.syncPointers([
+      { id: 'f1', midi: 48 }, // C3
+      { id: 'f2', midi: 55 }, // G3
+      { id: 'f3', midi: 60 }, // C4
+      { id: 'f4', midi: 64 }, // E4
+      { id: 'f5', midi: 74 }, // D5
+    ]);
+    expect(chord.pressed.sort((a, b) => a - b)).toEqual([48, 55, 60, 64, 74]);
+    expect(chord.released).toEqual([]);
+    expect(tracker.getHeldMidis()).toEqual([48, 55, 60, 64, 74]);
+
+    // 2. Slide finger f4 from E4 (64) -> F4 (65) while keeping all other 4 fingers down
+    const slide = tracker.syncPointers([
+      { id: 'f1', midi: 48 },
+      { id: 'f2', midi: 55 },
+      { id: 'f3', midi: 60 },
+      { id: 'f4', midi: 65 },
+      { id: 'f5', midi: 74 },
+    ]);
+    expect(slide.pressed).toEqual([65]);
+    expect(slide.released).toEqual([64]);
+
+    // 3. Second finger f6 lands on already-held C4 (60) -> no duplicate press; lifting f3 keeps C4 held!
+    const sharedDown = tracker.syncPointers([
+      { id: 'f1', midi: 48 },
+      { id: 'f2', midi: 55 },
+      { id: 'f3', midi: 60 },
+      { id: 'f4', midi: 65 },
+      { id: 'f5', midi: 74 },
+      { id: 'f6', midi: 60 },
+    ]);
+    expect(sharedDown.pressed).toEqual([]);
+    expect(sharedDown.released).toEqual([]);
+
+    const liftOneOfTwo = tracker.syncPointers([
+      { id: 'f1', midi: 48 },
+      { id: 'f2', midi: 55 },
+      { id: 'f4', midi: 65 },
+      { id: 'f5', midi: 74 },
+      { id: 'f6', midi: 60 },
+    ]);
+    expect(liftOneOfTwo.pressed).toEqual([]);
+    expect(liftOneOfTwo.released).toEqual([]);
+    expect(tracker.getHeldMidis()).toContain(60);
+
+    // 4. Lift last finger on C4 -> releases C4 cleanly
+    const liftSecond = tracker.syncPointers([
+      { id: 'f1', midi: 48 },
+      { id: 'f2', midi: 55 },
+      { id: 'f4', midi: 65 },
+      { id: 'f5', midi: 74 },
+    ]);
+    expect(liftSecond.released).toEqual([60]);
+
+    // 5. Terminate/unmount releases all remaining keys
+    const terminated = tracker.releaseAll();
+    expect(terminated.sort((a, b) => a - b)).toEqual([48, 55, 65, 74]);
+    expect(tracker.getHeldMidis()).toEqual([]);
+  });
+});
+

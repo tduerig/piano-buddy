@@ -284,6 +284,9 @@ export default function PianoBuddyApp() {
   const [freePlayRecording, setFreePlayRecording] = useState<boolean>(true);
   const [freePlayWriteBeat, setFreePlayWriteBeat] = useState<number>(0);
   const [freePlaySystemIndex, setFreePlaySystemIndex] = useState<number | null>(null);
+  const freePlayFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const freePlayLastFlushMsRef = useRef<number>(0);
+  const freePlayPendingNoteNameRef = useRef<string | null>(null);
   const [isReplayingBook, setIsReplayingBook] = useState<boolean>(false);
   const [replayBeat, setReplayBeat] = useState<number>(0);
   const [replayActiveMidis, setReplayActiveMidis] = useState<number[]>([]);
@@ -662,6 +665,57 @@ export default function PianoBuddyApp() {
     [pushTransientWrongGhost],
   );
 
+  // Throttle Free Play Book SVG/sheet refreshes to ~80 ms (~12.5 Hz) during rapid chord bursts
+  // so multi-note playing never stalls the JS thread or batches CoreMIDI / native audio callbacks.
+  const flushFreePlayBookNow = useCallback(() => {
+    if (freePlayFlushTimerRef.current) {
+      clearTimeout(freePlayFlushTimerRef.current);
+      freePlayFlushTimerRef.current = null;
+    }
+    freePlayLastFlushMsRef.current = Date.now();
+    const nextBook = freePlayRecorderRef.current.toSheetSong();
+    setFreePlaySong(nextBook);
+    setFreePlayWriteBeat(freePlayRecorderRef.current.getNextWriteBeat());
+    setFreePlaySystemIndex(null);
+    const lastNoteName = freePlayPendingNoteNameRef.current;
+    freePlayPendingNoteNameRef.current = null;
+    if (lastNoteName) {
+      const bars = Math.max(1, Math.ceil(songTotalBeats(nextBook) / 4));
+      setCoachBanner(
+        `📖 Recorded ${lastNoteName} • ${nextBook.notes.length} ${
+          nextBook.notes.length === 1 ? 'note' : 'notes'
+        } (${bars} ${bars === 1 ? 'bar' : 'bars'}) — tap Replay anytime!`,
+      );
+    }
+  }, []);
+
+  const scheduleFreePlayBookFlush = useCallback(
+    (noteName?: string) => {
+      if (noteName) {
+        freePlayPendingNoteNameRef.current = noteName;
+      }
+      const FREEPLAY_UI_THROTTLE_MS = 80;
+      const elapsed = Date.now() - freePlayLastFlushMsRef.current;
+      if (elapsed >= FREEPLAY_UI_THROTTLE_MS) {
+        flushFreePlayBookNow();
+      } else if (!freePlayFlushTimerRef.current) {
+        freePlayFlushTimerRef.current = setTimeout(() => {
+          flushFreePlayBookNow();
+        }, FREEPLAY_UI_THROTTLE_MS - elapsed);
+      }
+    },
+    [flushFreePlayBookNow],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (freePlayFlushTimerRef.current) {
+        clearTimeout(freePlayFlushTimerRef.current);
+        freePlayFlushTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // --- Core Real-Time Note-On Matching Handler (Acoustic Mic / MIDI / Sim / Touch) ---
   const handleDetectedNoteOn = useCallback(
     (ev: MidiNoteEvent) => {
@@ -676,17 +730,7 @@ export default function PianoBuddyApp() {
         if (freePlayRecordingRef.current) {
           const added = freePlayRecorderRef.current.recordNoteOn(ev.midi, Date.now());
           if (added) {
-            const nextBook = freePlayRecorderRef.current.toSheetSong();
-            setFreePlaySong(nextBook);
-            setFreePlayWriteBeat(freePlayRecorderRef.current.getNextWriteBeat());
-            // Auto-follow the latest page as new notes fill measure after measure
-            setFreePlaySystemIndex(null);
-            const bars = Math.max(1, Math.ceil(songTotalBeats(nextBook) / 4));
-            setCoachBanner(
-              `📖 Recorded ${ev.name} • ${nextBook.notes.length} ${
-                nextBook.notes.length === 1 ? 'note' : 'notes'
-              } (${bars} ${bars === 1 ? 'bar' : 'bars'}) — tap Replay anytime!`,
-            );
+            scheduleFreePlayBookFlush(ev.name);
             return;
           }
         }
@@ -1148,7 +1192,7 @@ export default function PianoBuddyApp() {
         pendingWrongOnsetsRef.current.set(heardMidi, { timer, onsetMs: onsetSnapshotMs });
       }
     },
-    [finalizeActiveHitDuration, finishRun, recordWrongKey, resetPracticeState],
+    [finalizeActiveHitDuration, finishRun, recordWrongKey, resetPracticeState, scheduleFreePlayBookFlush],
   );
 
   // Match noteOff back to active hit note (for duration) AND forgive <100ms transient wrong spikes!
@@ -1157,7 +1201,7 @@ export default function PianoBuddyApp() {
       if (modeRef.current === 'freeplay') {
         if (freePlayRecordingRef.current && !isReplayingBookRef.current) {
           if (freePlayRecorderRef.current.recordNoteOff(ev.midi, Date.now())) {
-            setFreePlaySong(freePlayRecorderRef.current.toSheetSong());
+            scheduleFreePlayBookFlush();
           }
         }
         return;
@@ -1187,7 +1231,7 @@ export default function PianoBuddyApp() {
 
       finalizeActiveHitDuration(tracker, heldMs);
     },
-    [finalizeActiveHitDuration],
+    [finalizeActiveHitDuration, scheduleFreePlayBookFlush],
   );
 
   const audio = useAudioInput({
@@ -1337,6 +1381,11 @@ export default function PianoBuddyApp() {
 
   const handleUndoFreePlayChord = useCallback(() => {
     if (isReplayingBookRef.current) stopBookReplay();
+    if (freePlayFlushTimerRef.current) {
+      clearTimeout(freePlayFlushTimerRef.current);
+      freePlayFlushTimerRef.current = null;
+    }
+    freePlayPendingNoteNameRef.current = null;
     if (freePlayRecorderRef.current.undoLastChord()) {
       const nextBook = freePlayRecorderRef.current.toSheetSong();
       setFreePlaySong(nextBook);
@@ -1352,6 +1401,11 @@ export default function PianoBuddyApp() {
 
   const handleClearFreePlayBook = useCallback(() => {
     if (isReplayingBookRef.current) stopBookReplay();
+    if (freePlayFlushTimerRef.current) {
+      clearTimeout(freePlayFlushTimerRef.current);
+      freePlayFlushTimerRef.current = null;
+    }
+    freePlayPendingNoteNameRef.current = null;
     freePlayRecorderRef.current.clear('My Music Book');
     setFreePlaySong(freePlayRecorderRef.current.toSheetSong());
     setFreePlayWriteBeat(0);

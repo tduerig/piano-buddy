@@ -81,3 +81,128 @@ export function computeKeyboardLaneGeometry(
   lanes.sort((a, b) => a.midi - b.midi);
   return { lanes, laneByMidi, whiteCount, whitePct };
 }
+
+/** Exact vertical proportion of the keyboard occupied by black keys (shared with CompactKeyboard). */
+export const BLACK_KEY_HEIGHT_RATIO = 0.6;
+
+/**
+ * Pure sub-pixel hit-test mapping local (x, y) coordinates inside a keyboard rectangle
+ * `[0..width, 0..height]` to the exact MIDI key underneath, giving black keys priority
+ * inside the top `BLACK_KEY_HEIGHT_RATIO` (60%) strip.
+ */
+export function hitTestKeyboardMidi(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  startMidi = 40,
+  endMidi = 84,
+  precomputed?: ReturnType<typeof computeKeyboardLaneGeometry>,
+): number | null {
+  if (width <= 0 || height <= 0 || !Number.isFinite(x) || !Number.isFinite(y)) {
+    return null;
+  }
+  if (x < 0 || x > width || y < 0 || y > height) {
+    return null;
+  }
+
+  const geom = precomputed ?? computeKeyboardLaneGeometry(startMidi, endMidi);
+  const xPct = (x / width) * 100;
+
+  if (y <= height * BLACK_KEY_HEIGHT_RATIO) {
+    for (let i = 0; i < geom.lanes.length; i++) {
+      const lane = geom.lanes[i];
+      if (!lane.isBlack) continue;
+      if (xPct >= lane.leftPct && xPct <= lane.leftPct + lane.widthPct) {
+        return lane.midi;
+      }
+    }
+  }
+
+  // Fall through to the white key underneath
+  for (let i = 0; i < geom.lanes.length; i++) {
+    const lane = geom.lanes[i];
+    if (lane.isBlack) continue;
+    if (xPct >= lane.leftPct && xPct <= lane.leftPct + lane.widthPct + 1e-6) {
+      return lane.midi;
+    }
+  }
+
+  return null;
+}
+
+export interface PointerKeyTarget {
+  id: string;
+  midi: number | null;
+}
+
+/**
+ * Atomic multi-touch reference counter supporting 10-finger simultaneous chords,
+ * finger sliding (glissando) between keys, and multiple fingers sharing one key
+ * without premature note-off until the final finger leaves that key.
+ */
+export class MultiTouchKeyTracker {
+  private pointerToMidi = new Map<string, number>();
+  private midiRefCounts = new Map<number, number>();
+
+  /**
+   * Reconciles the complete set of currently active pointers against the previous frame.
+   * Returns newly pressed MIDI notes (count 0 -> >=1) and newly released MIDI notes (count >=1 -> 0).
+   */
+  syncPointers(activePointers: ReadonlyArray<PointerKeyTarget>): {
+    pressed: number[];
+    released: number[];
+  } {
+    const nextPointerToMidi = new Map<string, number>();
+    const nextMidiCounts = new Map<number, number>();
+
+    for (let i = 0; i < activePointers.length; i++) {
+      const p = activePointers[i];
+      if (p.midi !== null) {
+        nextPointerToMidi.set(p.id, p.midi);
+        nextMidiCounts.set(p.midi, (nextMidiCounts.get(p.midi) ?? 0) + 1);
+      }
+    }
+
+    const pressed: number[] = [];
+    const released: number[] = [];
+
+    this.midiRefCounts.forEach((prevCount, midi) => {
+      if (prevCount > 0 && (nextMidiCounts.get(midi) ?? 0) === 0) {
+        released.push(midi);
+      }
+    });
+
+    nextMidiCounts.forEach((nextCount, midi) => {
+      if (nextCount > 0 && (this.midiRefCounts.get(midi) ?? 0) === 0) {
+        pressed.push(midi);
+      }
+    });
+
+    this.pointerToMidi = nextPointerToMidi;
+    this.midiRefCounts = nextMidiCounts;
+
+    return { pressed, released };
+  }
+
+  /** Releases all currently held keys (e.g. responder termination or component unmount). */
+  releaseAll(): number[] {
+    const released: number[] = [];
+    this.midiRefCounts.forEach((count, midi) => {
+      if (count > 0) released.push(midi);
+    });
+    this.pointerToMidi.clear();
+    this.midiRefCounts.clear();
+    return released;
+  }
+
+  /** Returns the current set of held MIDI keys (for diagnostics/tests). */
+  getHeldMidis(): number[] {
+    const held: number[] = [];
+    this.midiRefCounts.forEach((count, midi) => {
+      if (count > 0) held.push(midi);
+    });
+    return held.sort((a, b) => a - b);
+  }
+}
+

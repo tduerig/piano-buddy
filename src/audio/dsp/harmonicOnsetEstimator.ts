@@ -2127,23 +2127,62 @@ export class AcousticPolyphonicEngine {
                 cand.salience >= activeLock.typicalSalience * 0.42));
 
           // Real acoustic/sampled piano strikes (like Casio CDP-S360) exhibit sharp percussive attack flux
-          // (>= 7 dB) + high SNR (>= 19 dB) + on-grid tuning (<= 14¢) alongside ±10-14¢ unison-string wobble.
-          // Conversational speech lacks percussive hammer flux, swells slowly, and carries high vocal formants!
+          // (>= 7 dB) + high SNR (>= 16 dB) + on-grid tuning (<= 14¢) alongside ±10-16¢ unison-string/room wobble.
+          // Conversational speech lacks percussive hammer flux, swells slowly, carries high vocal formants,
+          // and scores high on the neural speech detector!
+          const neuralNotSpeech = neuralOut === null || neuralOut.frameSpeechProb < 0.45;
           const isStrongOnGridPiano =
             !isStrictVoice &&
-            cand.f0SnrDb >= 19.0 &&
+            neuralNotSpeech &&
+            cand.f0SnrDb >= 16.0 &&
             tr.pendingPeakFluxDb >= 7.0 &&
             tr.pendingSwellFrames === 0 &&
-            absGridOffsetCents <= 14.0 &&
+            absGridOffsetCents <= 12.0 &&
             cand.matchedHarmonics >= 3 &&
-            cand.formantRatio <= (midi <= 55 ? 1.85 : 0.95) &&
-            cand.peakToValleyContrastDb >= 7.0 &&
-            (!activeLock || cand.timbreSimilarity >= 0.72);
+            cand.formantRatio <= (midi <= 55 ? 1.85 : 1.05) &&
+            cand.peakToValleyContrastDb >= 6.5 &&
+            (!activeLock || cand.timbreSimilarity >= 0.65);
+
+          // Real polyphonic chords & rapid legato melodies (e.g. E4-G4-B4, F4-A4-C5) raise the 1-octave median
+          // floor so individual chord members sit at +12..+18 dB SNR with brief frame-1 attack phase wobble (7-16¢)
+          // and overlapping harmonic skirts (formantRatio <= 1.35). Strictly require neuralNotSpeech!
+          const isOnGridPolyChordStrike =
+            !isStrictVoice &&
+            neuralNotSpeech &&
+            (isPolyChord || isConfirmedPoly) &&
+            cand.f0SnrDb >= 12.0 &&
+            tr.pendingPeakFluxDb >= 4.5 &&
+            tr.pendingSwellFrames === 0 &&
+            absGridOffsetCents <= 11.0 &&
+            cand.matchedHarmonics >= 2 &&
+            cand.formantRatio <= 1.35 &&
+            (!activeLock || cand.timbreSimilarity >= 0.65);
+
+          // When the neural head explicitly confirms a clean non-speech piano pitch (frameSpeechProb < 0.22,
+          // pitch speechProb < 0.10, and frameProb >= 0.55), allow natural room/unison-string phase wobble
+          // (±22¢ step / 28¢ drift) so real piano block chords (E4-G4-B4, F4-A4-C5) aren't killed by Voice glide!
+          const nIdxCand = midi - NEURAL_MIN_MIDI;
+          const inNeuralCand = nIdxCand >= 0 && nIdxCand < NEURAL_NUM_PITCHES;
+          const neuralPitchProb =
+            neuralOut !== null && inNeuralCand ? neuralOut.frameProb[nIdxCand] : 0;
+          const neuralPitchSpeechProb =
+            neuralOut !== null && inNeuralCand ? neuralOut.speechProb[nIdxCand] : 0;
+          const isNeuralConfirmedPiano =
+            !isStrictVoice &&
+            neuralOut !== null &&
+            neuralOut.frameSpeechProb < 0.22 &&
+            neuralPitchSpeechProb < 0.10 &&
+            neuralPitchProb >= 0.55 &&
+            cand.f0SnrDb >= 11.0 &&
+            absGridOffsetCents <= 24.0;
+
+          const isVerifiedPianoAttack =
+            isStrongOnGridPiano || isOnGridPolyChordStrike || isNeuralConfirmedPiano;
 
           if (
             voiceFilterOn &&
             midi >= VOCAL_FUND_MIN_MIDI &&
-            midi <= 83 &&
+            midi <= 84 &&
             !isExpectedNote &&
             !isCleanLegatoNeighborEntry
           ) {
@@ -2152,28 +2191,32 @@ export class AcousticPolyphonicEngine {
               tr.presentFrames >= 3 ? Math.abs(cand.centsOffset - tr.prev2PendingCents) : totalDrift;
             const maxAllowedStep = isStrictVoice
               ? 5.2
-              : isStrongOnGridPiano
-                ? 14.5
-                : isConfirmedPoly
-                  ? activeLock
-                    ? 8.5
-                    : 10.5
-                  : 6.8;
+              : isNeuralConfirmedPiano
+                ? 22.0
+                : isVerifiedPianoAttack
+                  ? 16.0
+                  : isConfirmedPoly
+                    ? activeLock
+                      ? 8.5
+                      : 10.5
+                    : 6.8;
             const maxAllowedDrift = isStrictVoice
               ? 7.5
-              : isStrongOnGridPiano
-                ? 19.0
-                : isConfirmedPoly
-                  ? activeLock
-                    ? 11.5
-                    : 14.0
-                  : 9.8;
+              : isNeuralConfirmedPiano
+                ? 28.0
+                : isVerifiedPianoAttack
+                  ? 22.0
+                  : isConfirmedPoly
+                    ? activeLock
+                      ? 11.5
+                      : 14.0
+                    : 9.8;
 
             if (
               tr.presentFrames >= 2 &&
               (tr.pendingMaxStepCents > maxAllowedStep ||
                 totalDrift > maxAllowedDrift ||
-                threeFrameDrift > 28 ||
+                (!isNeuralConfirmedPiano && threeFrameDrift > 28) ||
                 (!isConfirmedPoly && !isPolyChord && tr.pendingOffGridFrames >= 2))
             ) {
               blockedAsVoice = true;
@@ -2196,23 +2239,34 @@ export class AcousticPolyphonicEngine {
             !blockedAsVoice &&
             voiceFilterOn &&
             midi >= VOCAL_FUND_MIN_MIDI &&
-            midi <= VOCAL_FUND_MAX_MIDI &&
+            midi <= 84 &&
             !isExpectedNote &&
             !isCleanLegatoNeighborEntry &&
-            !isStrongOnGridPiano &&
+            !isVerifiedPianoAttack &&
             neuralOut !== null
           ) {
             const nIdx = midi - NEURAL_MIN_MIDI;
-            if (
-              nIdx >= 0 &&
-              nIdx < NEURAL_NUM_PITCHES &&
-              neuralOut.frameSpeechProb >= 0.82 &&
-              neuralOut.speechProb[nIdx] >= 0.78 &&
-              neuralOut.frameProb[nIdx] < 0.20 &&
-              tr.pendingPeakFluxDb < 8.0
-            ) {
+            const inNeuralRange = nIdx >= 0 && nIdx < NEURAL_NUM_PITCHES;
+            const pitchFrameProb = inNeuralRange ? neuralOut.frameProb[nIdx] : 0;
+            const pitchSpeechProb = inNeuralRange ? neuralOut.speechProb[nIdx] : 0;
+            const perPitchSpeechVeto =
+              inNeuralRange &&
+              pitchSpeechProb >= 0.72 &&
+              pitchFrameProb < 0.15 &&
+              cand.fluxDb < 7.5;
+            const frameSpeechVeto =
+              neuralOut.frameSpeechProb >= 0.62 &&
+              pitchFrameProb < 0.25 &&
+              (midi > VOCAL_FUND_MAX_MIDI || !inNeuralRange || pitchSpeechProb >= 0.35) &&
+              cand.fluxDb < 6.0 &&
+              tr.pendingPeakFluxDb < 12.0;
+            const highSpeechFrameVeto =
+              neuralOut.frameSpeechProb >= 0.74 &&
+              pitchFrameProb < 0.55 &&
+              cand.fluxDb < 5.0;
+            if (perPitchSpeechVeto || frameSpeechVeto || highSpeechFrameVeto) {
               blockedAsVoice = true;
-              voiceBlockReason = `Neural speech (${Math.round(neuralOut.speechProb[nIdx] * 100)}%)`;
+              voiceBlockReason = `Neural speech (${Math.round(Math.max(neuralOut.frameSpeechProb, pitchSpeechProb) * 100)}%)`;
             }
           }
 
@@ -2262,26 +2316,30 @@ export class AcousticPolyphonicEngine {
               tr.pendingSwellFrames === 0;
             const formantLim = isStrongBassSoundboard
               ? 1.95
-              : isConfirmedPoly
-                ? isStrictVoice
-                  ? 1.10
-                  : activeLock
-                    ? 1.18
-                    : 1.50
-                : isStrictVoice
-                  ? 0.72
-                  : 0.88;
+              : isOnGridPolyChordStrike || isNeuralConfirmedPiano
+                ? 1.35
+                : isConfirmedPoly
+                  ? isStrictVoice
+                    ? 1.10
+                    : activeLock
+                      ? 1.18
+                      : 1.50
+                  : isStrictVoice
+                    ? 0.72
+                    : 0.88;
             const upperMaxLim = isStrongBassSoundboard
               ? 1.95
-              : isConfirmedPoly
-                ? isStrictVoice
-                  ? 1.05
-                  : activeLock
-                    ? 1.12
-                    : 1.38
-                : isStrictVoice
-                  ? 0.74
-                  : 0.86;
+              : isOnGridPolyChordStrike || isNeuralConfirmedPiano
+                ? 1.35
+                : isConfirmedPoly
+                  ? isStrictVoice
+                    ? 1.05
+                    : activeLock
+                      ? 1.12
+                      : 1.38
+                  : isStrictVoice
+                    ? 0.74
+                    : 0.86;
             const isFormantBulge =
               cand.formantRatio > formantLim || cand.maxUpperOverBase > upperMaxLim;
 
@@ -2296,6 +2354,8 @@ export class AcousticPolyphonicEngine {
             // Feature 3: Percussive Onset Sharpness vs. Slow Vocal Vowel Swell (>70ms rise + drifting f0)
             const isSyllableSwell =
               !isConfirmedPoly &&
+              !isNeuralConfirmedPiano &&
+              tr.pendingPeakHfFluxDb < 9.0 &&
               (tr.pendingSwellFrames >= 2 ||
                 (riseTimeMs > 70 &&
                   echoCurFast > tr.pendingPrevFast * 1.04 &&
@@ -2316,8 +2376,8 @@ export class AcousticPolyphonicEngine {
               tr.pendingSwellFrames = 0;
             } else if (!blockedAsVoice && isFormantBulge) {
               // Strong vocal formant bulge: demand >= 80ms rock-steady hold!
-              const formStepLim = isStrongOnGridPiano ? 11.0 : 4.0;
-              const formDriftLim = isStrongOnGridPiano ? 15.0 : 5.5;
+              const formStepLim = isVerifiedPianoAttack ? 11.0 : 4.0;
+              const formDriftLim = isVerifiedPianoAttack ? 15.0 : 5.5;
               extraVoiceFrames = Math.max(extraVoiceFrames, Math.max(5, Math.round(80 / this.hopMs)));
               if (tr.presentFrames >= 2 && (tr.pendingMaxStepCents > formStepLim || totalDrift > formDriftLim)) {
                 blockedAsVoice = true;
@@ -2443,10 +2503,30 @@ export class AcousticPolyphonicEngine {
             }
           }
 
-          // Single-frame fast-transient latch for upper notes (C5–C6; >= C#6 requires 2 harmonics to reject glass clinks!)
+          // Single-frame fast-transient latch for upper notes (C5–C6; >= C#6 requires 2 harmonics to reject glass clinks!).
+          // When voiceFilterOn is active, require on-grid tuning (<= 12¢), percussive attack flux (>= 6.5 dB),
+          // and non-speech neural gating so sweeping high-register human voices/whistles wait 1 hop (16 ms)
+          // for Feature 1 pitch-glide verification instead of leaking on Frame 1!
+          const upperNeuralIdx = midi - NEURAL_MIN_MIDI;
+          const upperNeuralSpeechFlag =
+            neuralOut !== null &&
+            neuralOut.frameSpeechProb >= 0.60 &&
+            (upperNeuralIdx < 0 ||
+              upperNeuralIdx >= NEURAL_NUM_PITCHES ||
+              neuralOut.frameProb[upperNeuralIdx] < 0.25);
+          const upperVoiceSafe =
+            !voiceFilterOn ||
+            isExpectedNote ||
+            (midi <= 84
+              ? absGridOffsetCents <= 12.0 && cand.fluxDb >= 6.5 && !upperNeuralSpeechFlag
+              : absGridOffsetCents <= 10.0 &&
+                cand.fluxDb >= 8.5 &&
+                cand.matchedHarmonics >= 2 &&
+                !(neuralOut !== null && neuralOut.frameSpeechProb >= 0.45));
           const fastUpperLatch =
             !blockedAsVoice &&
             midi >= 72 &&
+            upperVoiceSafe &&
             !hasEmergingBassSub &&
             !hasUnconfirmedLowerParent &&
             (midi <= 84
@@ -2455,9 +2535,18 @@ export class AcousticPolyphonicEngine {
               : cand.f0SnrDb >= 12.0 && cand.matchedHarmonics >= 2);
 
           // Vocal-band notes (F#2..G4) & C2-D2 rumble zone MUST confirm across >= 2 frames when voiceFilterOn so pitch glide/sweep is checked!
+          // Upper-mid notes (G#4..C6) also defer to 2-frame pitch-glide verification unless crisp, on-grid (<= 10¢), and non-speech!
+          const fastCrispVoiceSafe =
+            !voiceFilterOn ||
+            isExpectedNote ||
+            (midi > 38 && midi < VOCAL_FUND_MIN_MIDI) ||
+            (midi > VOCAL_FUND_MAX_MIDI &&
+              absGridOffsetCents <= 10.0 &&
+              cand.fluxDb >= 9.0 &&
+              !upperNeuralSpeechFlag);
           const fastCrispStrike =
             !blockedAsVoice &&
-            (!voiceFilterOn || (midi > 38 && midi < VOCAL_FUND_MIN_MIDI) || midi > VOCAL_FUND_MAX_MIDI || isExpectedNote) &&
+            fastCrispVoiceSafe &&
             !hasEmergingBassSub &&
             !hasUnconfirmedLowerParent &&
             cand.f0SnrDb >= 16.0 &&
@@ -2804,7 +2893,18 @@ export class AcousticPolyphonicEngine {
                 p23JumpDb >= 4.5 &&
                 (multiPartialFluxDb >= 6.0 || Math.max(broadbandHfDb, tr.lastBroadbandHammerDb) >= 5.5));
 
+            const restrikeNIdx = midi - NEURAL_MIN_MIDI;
+            const neuralSpeechRestrikeBlocked =
+              voiceFilterOn &&
+              this.expectedMidiMask[i] !== 1 &&
+              neuralOut !== null &&
+              neuralOut.frameSpeechProb >= 0.70 &&
+              (restrikeNIdx < 0 ||
+                restrikeNIdx >= NEURAL_NUM_PITCHES ||
+                neuralOut.frameProb[restrikeNIdx] < 0.25);
+
             const isEnvelopeRestrike =
+              !neuralSpeechRestrikeBlocked &&
               !neighborOrParentJustAttacked &&
               passesBeatingGuard &&
               sinceLast >= RESTRIKE_REFRACTORY_MS &&

@@ -307,7 +307,7 @@ export class QaSessionRecorder {
           .map((e) => ({ ...e, tMs: Math.max(0, e.tMs - (now - seconds * 1000)) }));
 
     const metadata: QaBundleMetadata = {
-      version: '1.18.0',
+      version: '1.19.0',
       exportedAtIso: new Date(now).toISOString(),
       mode: useSession ? 'dual_session' : 'rolling_clip',
       sampleRate: this.sampleRate,

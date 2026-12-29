@@ -1,9 +1,28 @@
-import React, { useMemo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import {
+  GestureResponderEvent,
+  LayoutChangeEvent,
+  Platform,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { isBlackKey, midiToName } from '../dsp/musicTheory';
 import { NoteColorMode, getNoteColorStyle } from '../theme/noteColors';
-export { computeKeyboardLaneGeometry } from '../modes/keyboardGeometry';
-export type { KeyboardLane } from '../modes/keyboardGeometry';
+import {
+  BLACK_KEY_HEIGHT_RATIO,
+  MultiTouchKeyTracker,
+  PointerKeyTarget,
+  computeKeyboardLaneGeometry,
+  hitTestKeyboardMidi,
+} from '../modes/keyboardGeometry';
+export {
+  BLACK_KEY_HEIGHT_RATIO,
+  MultiTouchKeyTracker,
+  computeKeyboardLaneGeometry,
+  hitTestKeyboardMidi,
+} from '../modes/keyboardGeometry';
+export type { KeyboardLane, PointerKeyTarget } from '../modes/keyboardGeometry';
 
 export interface CompactKeyboardProps {
   startMidi?: number; // default 40 (E2)
@@ -37,7 +56,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
   onReleaseKey,
   height = 84,
 }) => {
-  const { whiteKeys, blackKeys } = useMemo(() => {
+  const { whiteKeys, blackKeys, laneGeometry } = useMemo(() => {
     const whites: Array<{ midi: number; name: string; index: number }> = [];
     const blacks: Array<{ midi: number; name: string; whiteIndexBefore: number }> = [];
 
@@ -56,8 +75,186 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
         });
       }
     }
-    return { whiteKeys: whites, blackKeys: blacks };
+    return {
+      whiteKeys: whites,
+      blackKeys: blacks,
+      laneGeometry: computeKeyboardLaneGeometry(startMidi, endMidi),
+    };
   }, [startMidi, endMidi]);
+
+  const layoutRef = useRef<{ width: number; height: number }>({ width: 0, height });
+  const trackerRef = useRef<MultiTouchKeyTracker>(new MultiTouchKeyTracker());
+  const webPointersRef = useRef<Map<string, number | null>>(new Map());
+  const onPressKeyRef = useRef(onPressKey);
+  const onReleaseKeyRef = useRef(onReleaseKey);
+  onPressKeyRef.current = onPressKey;
+  onReleaseKeyRef.current = onReleaseKey;
+
+  const emitTransition = useCallback((pressed: number[], released: number[]) => {
+    for (let i = 0; i < released.length; i++) {
+      onReleaseKeyRef.current?.(released[i]);
+    }
+    for (let i = 0; i < pressed.length; i++) {
+      onPressKeyRef.current(pressed[i]);
+    }
+  }, []);
+
+  const releaseAllKeys = useCallback(() => {
+    webPointersRef.current.clear();
+    const released = trackerRef.current.releaseAll();
+    if (released.length > 0) {
+      emitTransition([], released);
+    }
+  }, [emitTransition]);
+
+  // Release any held touch keys cleanly on unmount or range change
+  useEffect(() => {
+    return () => {
+      const released = trackerRef.current.releaseAll();
+      for (let i = 0; i < released.length; i++) {
+        onReleaseKeyRef.current?.(released[i]);
+      }
+    };
+  }, [startMidi, endMidi]);
+
+  const handleLayout = useCallback((e: LayoutChangeEvent) => {
+    const { width, height: h } = e.nativeEvent.layout;
+    layoutRef.current = { width, height: h };
+  }, []);
+
+  // Native iOS / Android multi-touch responder:
+  // Because all child key views have pointerEvents="none", the outer container owns every touch
+  // simultaneously, giving exact local (locationX, locationY) for up to 10 fingers + smooth glissando.
+  const syncNativeTouches = useCallback(
+    (e: GestureResponderEvent, excludeChanged: boolean) => {
+      const { width, height: h } = layoutRef.current;
+      const effHeight = h > 0 ? h : height;
+      const nativeEvent = e.nativeEvent;
+      const touches = nativeEvent.touches ?? [];
+      const excludedIds = new Set<string>();
+      if (excludeChanged && Array.isArray(nativeEvent.changedTouches)) {
+        for (let i = 0; i < nativeEvent.changedTouches.length; i++) {
+          excludedIds.add(String(nativeEvent.changedTouches[i].identifier));
+        }
+      }
+
+      const activePointers: PointerKeyTarget[] = [];
+      for (let i = 0; i < touches.length; i++) {
+        const t = touches[i];
+        const id = String(t.identifier);
+        if (excludeChanged && excludedIds.has(id)) continue;
+        const midi = hitTestKeyboardMidi(
+          t.locationX,
+          t.locationY,
+          width,
+          effHeight,
+          startMidi,
+          endMidi,
+          laneGeometry,
+        );
+        activePointers.push({ id, midi });
+      }
+
+      const { pressed, released } = trackerRef.current.syncPointers(activePointers);
+      emitTransition(pressed, released);
+    },
+    [emitTransition, endMidi, height, laneGeometry, startMidi],
+  );
+
+  const handleResponderGrant = useCallback(
+    (e: GestureResponderEvent) => syncNativeTouches(e, false),
+    [syncNativeTouches],
+  );
+  const handleResponderMove = useCallback(
+    (e: GestureResponderEvent) => syncNativeTouches(e, false),
+    [syncNativeTouches],
+  );
+  const handleResponderRelease = useCallback(
+    (e: GestureResponderEvent) => syncNativeTouches(e, true),
+    [syncNativeTouches],
+  );
+
+  // Web Pointer Events multi-touch & mouse glissando support (zero overlap with native responder)
+  const syncWebPointers = useCallback(() => {
+    const activePointers: PointerKeyTarget[] = [];
+    webPointersRef.current.forEach((midi, id) => {
+      activePointers.push({ id, midi });
+    });
+    const { pressed, released } = trackerRef.current.syncPointers(activePointers);
+    emitTransition(pressed, released);
+  }, [emitTransition]);
+
+  const hitTestWebPointer = useCallback(
+    (e: any): number | null => {
+      const target = e.currentTarget as HTMLElement | null;
+      if (!target || typeof target.getBoundingClientRect !== 'function') return null;
+      const rect = target.getBoundingClientRect();
+      return hitTestKeyboardMidi(
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        rect.width,
+        rect.height,
+        startMidi,
+        endMidi,
+        laneGeometry,
+      );
+    },
+    [endMidi, laneGeometry, startMidi],
+  );
+
+  const webPointerProps = useMemo(() => {
+    if (Platform.OS !== 'web') return {};
+    return {
+      onPointerDown: (e: any) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const pid = String(e.pointerId ?? 'mouse');
+        try {
+          e.currentTarget?.setPointerCapture?.(e.pointerId);
+        } catch {
+          // Ignore synthetic events without active pointer capture
+        }
+        webPointersRef.current.set(pid, hitTestWebPointer(e));
+        syncWebPointers();
+      },
+      onPointerMove: (e: any) => {
+        const pid = String(e.pointerId ?? 'mouse');
+        if (!webPointersRef.current.has(pid)) return;
+        webPointersRef.current.set(pid, hitTestWebPointer(e));
+        syncWebPointers();
+      },
+      onPointerUp: (e: any) => {
+        const pid = String(e.pointerId ?? 'mouse');
+        if (!webPointersRef.current.has(pid)) return;
+        webPointersRef.current.delete(pid);
+        syncWebPointers();
+      },
+      onPointerCancel: (e: any) => {
+        const pid = String(e.pointerId ?? 'mouse');
+        if (!webPointersRef.current.has(pid)) return;
+        webPointersRef.current.delete(pid);
+        syncWebPointers();
+      },
+      onLostPointerCapture: (e: any) => {
+        const pid = String(e.pointerId ?? 'mouse');
+        if (!webPointersRef.current.has(pid)) return;
+        webPointersRef.current.delete(pid);
+        syncWebPointers();
+      },
+    };
+  }, [hitTestWebPointer, syncWebPointers]);
+
+  const nativeResponderProps =
+    Platform.OS === 'web'
+      ? {}
+      : {
+          onStartShouldSetResponder: () => true,
+          onMoveShouldSetResponder: () => true,
+          onResponderTerminationRequest: () => false,
+          onResponderGrant: handleResponderGrant,
+          onResponderMove: handleResponderMove,
+          onResponderRelease: handleResponderRelease,
+          onResponderTerminate: releaseAllKeys,
+        };
 
   const whiteCount = whiteKeys.length;
   const whitePct = 100 / Math.max(1, whiteCount);
@@ -65,8 +262,17 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
   const isQmg = noteColorMode === 'qmg';
 
   return (
-    <View style={[styles.container, { height }]}>
-      <View style={styles.whiteRow}>
+    <View
+      onLayout={handleLayout}
+      {...nativeResponderProps}
+      {...(webPointerProps as any)}
+      style={[
+        styles.container,
+        { height },
+        Platform.OS === 'web' && ({ touchAction: 'none', userSelect: 'none' } as any),
+      ]}
+    >
+      <View style={styles.whiteRow} pointerEvents="none">
         {whiteKeys.map((k) => {
           const isActive = activeMidis.has(k.midi);
           const isTarget = targetMidis.has(k.midi);
@@ -91,10 +297,9 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
           const activeLabelColor = isActive && !isTarget && isQmg ? pal.onFillText : '#0F172A';
 
           return (
-            <Pressable
+            <View
               key={k.midi}
-              onPressIn={() => onPressKey(k.midi)}
-              onPressOut={() => onReleaseKey?.(k.midi)}
+              pointerEvents="none"
               style={[
                 styles.whiteKey,
                 {
@@ -139,7 +344,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
                   {k.name}
                 </Text>
               )}
-            </Pressable>
+            </View>
           );
         })}
       </View>
@@ -174,16 +379,15 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
 
         const leftPct = k.whiteIndexBefore * whitePct - whitePct * 0.32;
         return (
-          <Pressable
+          <View
             key={k.midi}
-            onPressIn={() => onPressKey(k.midi)}
-            onPressOut={() => onReleaseKey?.(k.midi)}
+            pointerEvents="none"
             style={[
               styles.blackKey,
               {
                 left: `${leftPct}%`,
                 width: `${whitePct * 0.64}%`,
-                height: height * 0.6,
+                height: height * BLACK_KEY_HEIGHT_RATIO,
                 backgroundColor: bg,
                 borderColor: borderCol,
                 borderWidth: isQmg && (isTarget || isActive) ? 1.8 : 1,
@@ -198,7 +402,7 @@ export const CompactKeyboard: React.FC<CompactKeyboardProps> = React.memo(({
                 {prettyBlackName}
               </Text>
             )}
-          </Pressable>
+          </View>
         );
       })}
     </View>
