@@ -7,10 +7,17 @@ on:
         description: "Upload signed .ipa straight to TestFlight after building"
         type: boolean
         default: true
+      runner:
+        description: "GitHub macOS 26 runner pool (use macos-26-intel if arm64 queue is congested)"
+        type: choice
+        default: "macos-26"
+        options:
+          - "macos-26"
+          - "macos-26-intel"
 
 jobs:
   build-ios-local:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
