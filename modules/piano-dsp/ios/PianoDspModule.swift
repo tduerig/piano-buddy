@@ -1022,47 +1022,50 @@ public final class PianoDspModule: Module {
       )
     }
 
-    Function("setTier1NeuralWeights") { (
-      w1: ExpoModulesCore.Float32Array,
-      b1: ExpoModulesCore.Float32Array,
-      wLat: ExpoModulesCore.Float32Array,
-      bLat: ExpoModulesCore.Float32Array,
-      wGruX: ExpoModulesCore.Float32Array,
-      bGruX: ExpoModulesCore.Float32Array,
-      wGruH: ExpoModulesCore.Float32Array,
-      bGruH: ExpoModulesCore.Float32Array,
-      wPost: ExpoModulesCore.Float32Array,
-      bPost: ExpoModulesCore.Float32Array,
-      wOut: ExpoModulesCore.Float32Array,
-      bOut: ExpoModulesCore.Float32Array
-    ) -> Bool in
-      guard w1.length >= kT1H1Dim * kT1InDim,
-            b1.length >= kT1H1Dim,
-            wLat.length >= kT1H2Dim * kT1LatInDim,
-            bLat.length >= kT1H2Dim,
-            wGruX.length >= kT1GruGateDim * kT1H2Dim,
-            bGruX.length >= kT1GruGateDim,
-            wGruH.length >= kT1GruGateDim * kT1GruDim,
-            bGruH.length >= kT1GruGateDim,
-            wPost.length >= kT1H3Dim * kT1PostInDim,
-            bPost.length >= kT1H3Dim,
-            wOut.length >= kNeuralOutDim * kT1H3Dim,
-            bOut.length >= kNeuralOutDim else {
+    Function("setTier1NeuralWeights") { (packedWeights: ExpoModulesCore.Float32Array) -> Bool in
+      let nW1 = kT1H1Dim * kT1InDim
+      let nB1 = kT1H1Dim
+      let nWLat = kT1H2Dim * kT1LatInDim
+      let nBLat = kT1H2Dim
+      let nWGruX = kT1GruGateDim * kT1H2Dim
+      let nBGruX = kT1GruGateDim
+      let nWGruH = kT1GruGateDim * kT1GruDim
+      let nBGruH = kT1GruGateDim
+      let nWPost = kT1H3Dim * kT1PostInDim
+      let nBPost = kT1H3Dim
+      let nWOut = kNeuralOutDim * kT1H3Dim
+      let nBOut = kNeuralOutDim
+      let total = nW1 + nB1 + nWLat + nBLat + nWGruX + nBGruX + nWGruH + nBGruH + nWPost + nBPost + nWOut + nBOut
+      guard packedWeights.length >= total else {
         return false
       }
+      let base = packedWeights.rawPointer.assumingMemoryBound(to: Float.self)
+      var off = 0
+      let pW1 = base.advanced(by: off); off += nW1
+      let pB1 = base.advanced(by: off); off += nB1
+      let pWLat = base.advanced(by: off); off += nWLat
+      let pBLat = base.advanced(by: off); off += nBLat
+      let pWGruX = base.advanced(by: off); off += nWGruX
+      let pBGruX = base.advanced(by: off); off += nBGruX
+      let pWGruH = base.advanced(by: off); off += nWGruH
+      let pBGruH = base.advanced(by: off); off += nBGruH
+      let pWPost = base.advanced(by: off); off += nWPost
+      let pBPost = base.advanced(by: off); off += nBPost
+      let pWOut = base.advanced(by: off); off += nWOut
+      let pBOut = base.advanced(by: off)
       self.dspEngine.setTier1NeuralWeights(
-        w1: w1.rawPointer.assumingMemoryBound(to: Float.self),
-        b1: b1.rawPointer.assumingMemoryBound(to: Float.self),
-        wLat: wLat.rawPointer.assumingMemoryBound(to: Float.self),
-        bLat: bLat.rawPointer.assumingMemoryBound(to: Float.self),
-        wGruX: wGruX.rawPointer.assumingMemoryBound(to: Float.self),
-        bGruX: bGruX.rawPointer.assumingMemoryBound(to: Float.self),
-        wGruH: wGruH.rawPointer.assumingMemoryBound(to: Float.self),
-        bGruH: bGruH.rawPointer.assumingMemoryBound(to: Float.self),
-        wPost: wPost.rawPointer.assumingMemoryBound(to: Float.self),
-        bPost: bPost.rawPointer.assumingMemoryBound(to: Float.self),
-        wOut: wOut.rawPointer.assumingMemoryBound(to: Float.self),
-        bOut: bOut.rawPointer.assumingMemoryBound(to: Float.self)
+        w1: pW1,
+        b1: pB1,
+        wLat: pWLat,
+        bLat: pBLat,
+        wGruX: pWGruX,
+        bGruX: pBGruX,
+        wGruH: pWGruH,
+        bGruH: pBGruH,
+        wPost: pWPost,
+        bPost: pBPost,
+        wOut: pWOut,
+        bOut: pBOut
       )
       return true
     }

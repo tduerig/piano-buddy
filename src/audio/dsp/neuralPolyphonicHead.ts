@@ -30,20 +30,7 @@ const LAT_IN_DIM = NEURAL_LAT_TAPS * NEURAL_H1_DIM; // 9 * 32 = 288
 const POST_IN_DIM = NEURAL_POST_TAPS * NEURAL_GRU_DIM; // 6 * 32 = 192
 
 export interface NativeNeuralRunner {
-  setTier1NeuralWeights?: (
-    w1: Float32Array,
-    b1: Float32Array,
-    wLat: Float32Array,
-    bLat: Float32Array,
-    wGruX: Float32Array,
-    bGruX: Float32Array,
-    wGruH: Float32Array,
-    bGruH: Float32Array,
-    wPost: Float32Array,
-    bPost: Float32Array,
-    wOut: Float32Array,
-    bOut: Float32Array,
-  ) => boolean;
+  setTier1NeuralWeights?: (packedWeights: Float32Array) => boolean;
   runTier1NeuralForwardInto?: (
     features: Float32Array,
     gruStateInOut: Float32Array,
@@ -250,7 +237,22 @@ export class NeuralPolyphonicHead {
       return false;
     }
     try {
-      const ok = runner.setTier1NeuralWeights(
+      const totalLen =
+        this.w1.length +
+        this.b1.length +
+        this.wLat.length +
+        this.bLat.length +
+        this.wGruX.length +
+        this.bGruX.length +
+        this.wGruH.length +
+        this.bGruH.length +
+        this.wPost.length +
+        this.bPost.length +
+        this.wOut.length +
+        this.bOut.length;
+      const packed = new Float32Array(totalLen);
+      let off = 0;
+      for (const arr of [
         this.w1,
         this.b1,
         this.wLat,
@@ -263,7 +265,11 @@ export class NeuralPolyphonicHead {
         this.bPost,
         this.wOut,
         this.bOut,
-      );
+      ]) {
+        packed.set(arr, off);
+        off += arr.length;
+      }
+      const ok = runner.setTier1NeuralWeights(packed);
       this.nativeRunner = ok ? runner : null;
       return ok;
     } catch {

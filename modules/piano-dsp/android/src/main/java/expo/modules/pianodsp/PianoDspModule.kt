@@ -340,40 +340,28 @@ class PianoDspModule : Module() {
       true
     }
 
-    Function("setTier1NeuralWeights") {
-      w1: Float32Array,
-      b1: Float32Array,
-      wLat: Float32Array,
-      bLat: Float32Array,
-      wGruX: Float32Array,
-      bGruX: Float32Array,
-      wGruH: Float32Array,
-      bGruH: Float32Array,
-      wPost: Float32Array,
-      bPost: Float32Array,
-      wOut: Float32Array,
-      bOut: Float32Array ->
-      if (w1.length < t1W1Arr.size || b1.length < t1B1Arr.size ||
-        wLat.length < t1WLatArr.size || bLat.length < t1BLatArr.size ||
-        wGruX.length < t1WGruXArr.size || bGruX.length < t1BGruXArr.size ||
-        wGruH.length < t1WGruHArr.size || bGruH.length < t1BGruHArr.size ||
-        wPost.length < t1WPostArr.size || bPost.length < t1BPostArr.size ||
-        wOut.length < t1WOutArr.size || bOut.length < t1BOutArr.size
-      ) {
+    Function("setTier1NeuralWeights") { packedWeights: Float32Array ->
+      val total = t1W1Arr.size + t1B1Arr.size + t1WLatArr.size + t1BLatArr.size +
+        t1WGruXArr.size + t1BGruXArr.size + t1WGruHArr.size + t1BGruHArr.size +
+        t1WPostArr.size + t1BPostArr.size + t1WOutArr.size + t1BOutArr.size
+      if (packedWeights.length < total) {
         return@Function false
       }
-      readFloatArray(w1, t1W1Arr, t1W1Arr.size)
-      readFloatArray(b1, t1B1Arr, t1B1Arr.size)
-      readFloatArray(wLat, t1WLatArr, t1WLatArr.size)
-      readFloatArray(bLat, t1BLatArr, t1BLatArr.size)
-      readFloatArray(wGruX, t1WGruXArr, t1WGruXArr.size)
-      readFloatArray(bGruX, t1BGruXArr, t1BGruXArr.size)
-      readFloatArray(wGruH, t1WGruHArr, t1WGruHArr.size)
-      readFloatArray(bGruH, t1BGruHArr, t1BGruHArr.size)
-      readFloatArray(wPost, t1WPostArr, t1WPostArr.size)
-      readFloatArray(bPost, t1BPostArr, t1BPostArr.size)
-      readFloatArray(wOut, t1WOutArr, t1WOutArr.size)
-      readFloatArray(bOut, t1BOutArr, t1BOutArr.size)
+      val tmp = FloatArray(total)
+      readFloatArray(packedWeights, tmp, total)
+      var off = 0
+      System.arraycopy(tmp, off, t1W1Arr, 0, t1W1Arr.size); off += t1W1Arr.size
+      System.arraycopy(tmp, off, t1B1Arr, 0, t1B1Arr.size); off += t1B1Arr.size
+      System.arraycopy(tmp, off, t1WLatArr, 0, t1WLatArr.size); off += t1WLatArr.size
+      System.arraycopy(tmp, off, t1BLatArr, 0, t1BLatArr.size); off += t1BLatArr.size
+      System.arraycopy(tmp, off, t1WGruXArr, 0, t1WGruXArr.size); off += t1WGruXArr.size
+      System.arraycopy(tmp, off, t1BGruXArr, 0, t1BGruXArr.size); off += t1BGruXArr.size
+      System.arraycopy(tmp, off, t1WGruHArr, 0, t1WGruHArr.size); off += t1WGruHArr.size
+      System.arraycopy(tmp, off, t1BGruHArr, 0, t1BGruHArr.size); off += t1BGruHArr.size
+      System.arraycopy(tmp, off, t1WPostArr, 0, t1WPostArr.size); off += t1WPostArr.size
+      System.arraycopy(tmp, off, t1BPostArr, 0, t1BPostArr.size); off += t1BPostArr.size
+      System.arraycopy(tmp, off, t1WOutArr, 0, t1WOutArr.size); off += t1WOutArr.size
+      System.arraycopy(tmp, off, t1BOutArr, 0, t1BOutArr.size)
       t1WeightsReady = true
       true
     }
