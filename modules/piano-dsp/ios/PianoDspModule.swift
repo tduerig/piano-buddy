@@ -30,6 +30,20 @@ private let kNeuralH2Dim = 16
 private let kNeuralOutDim = 3
 private let kNeuralLatOffsets: [Int] = [-12, -1, 0, 1, 12]
 
+// Tier 1.5 Causal Temporal GRU constants (remora-tier1-v2.0, 11,875 params, 0 ms lookahead)
+private let kT1InDim = 28
+private let kT1H1Dim = 24
+private let kT1LatTaps = 9
+private let kT1LatOffsets: [Int] = [-24, -19, -12, -2, -1, 0, 1, 2, 12]
+private let kT1LatInDim = 216 // 9 * 24
+private let kT1H2Dim = 24
+private let kT1GruDim = 24
+private let kT1GruGateDim = 72 // 3 * 24 ([r, z, n] PyTorch gate order)
+private let kT1PostTaps = 6
+private let kT1PostOffsets: [Int] = [-19, -12, -1, 0, 1, 12]
+private let kT1PostInDim = 144 // 6 * 24
+private let kT1H3Dim = 16
+
 private final class NativeAccelerateCqtEngine {
   private var sampleRate: Float = 48000.0
   private var a4Hz: Float = 440.0
@@ -76,7 +90,7 @@ private final class NativeAccelerateCqtEngine {
   private var frameCount: Int = 0
   private var configured = false
 
-  // Preallocated neural weights & matmul scratch buffers (for vDSP_mmul AMX/NEON acceleration)
+  // Legacy 1-frame MLP buffers
   private var neuralWeightsReady = false
   private var w1T = [Float](repeating: 0, count: kNeuralInDim * kNeuralH1Dim)
   private var b1Cached = [Float](repeating: 0, count: kNeuralH1Dim)
@@ -88,6 +102,30 @@ private final class NativeAccelerateCqtEngine {
   private var wOutT = [Float](repeating: 0, count: kNeuralH2Dim * kNeuralOutDim)
   private var bOutCached = [Float](repeating: 0, count: kNeuralOutDim)
   private var logitsBuf = [Float](repeating: 0, count: kNeuralPitches * kNeuralOutDim)
+
+  // Tier 1.5 Causal GRU weights & matmul scratch buffers (zero allocations per hop, <0.15ms via vDSP_mmul)
+  private var t1WeightsReady = false
+  private var t1W1T = [Float](repeating: 0, count: kT1InDim * kT1H1Dim)
+  private var t1B1 = [Float](repeating: 0, count: kT1H1Dim)
+  private var t1WLatT = [Float](repeating: 0, count: kT1LatInDim * kT1H2Dim)
+  private var t1BLat = [Float](repeating: 0, count: kT1H2Dim)
+  private var t1WGruXT = [Float](repeating: 0, count: kT1H2Dim * kT1GruGateDim)
+  private var t1BGruX = [Float](repeating: 0, count: kT1GruGateDim)
+  private var t1WGruHT = [Float](repeating: 0, count: kT1GruDim * kT1GruGateDim)
+  private var t1BGruH = [Float](repeating: 0, count: kT1GruGateDim)
+  private var t1WPostT = [Float](repeating: 0, count: kT1PostInDim * kT1H3Dim)
+  private var t1BPost = [Float](repeating: 0, count: kT1H3Dim)
+  private var t1WOutT = [Float](repeating: 0, count: kT1H3Dim * kNeuralOutDim)
+  private var t1BOut = [Float](repeating: 0, count: kNeuralOutDim)
+
+  private var t1H1 = [Float](repeating: 0, count: kNeuralPitches * kT1H1Dim)
+  private var t1LatIn = [Float](repeating: 0, count: kNeuralPitches * kT1LatInDim)
+  private var t1H2 = [Float](repeating: 0, count: kNeuralPitches * kT1H2Dim)
+  private var t1GruXProj = [Float](repeating: 0, count: kNeuralPitches * kT1GruGateDim)
+  private var t1GruHProj = [Float](repeating: 0, count: kNeuralPitches * kT1GruGateDim)
+  private var t1PostIn = [Float](repeating: 0, count: kNeuralPitches * kT1PostInDim)
+  private var t1H3 = [Float](repeating: 0, count: kNeuralPitches * kT1H3Dim)
+  private var t1Logits = [Float](repeating: 0, count: kNeuralPitches * kNeuralOutDim)
 
   init() {
     self.lowFftSetup = vDSP_create_fftsetup(kLowLog2N, FFTRadix(kFFTRadix2))
@@ -557,6 +595,175 @@ private final class NativeAccelerateCqtEngine {
     return true
   }
 
+  func setTier1NeuralWeights(
+    w1: UnsafePointer<Float>,
+    b1: UnsafePointer<Float>,
+    wLat: UnsafePointer<Float>,
+    bLat: UnsafePointer<Float>,
+    wGruX: UnsafePointer<Float>,
+    bGruX: UnsafePointer<Float>,
+    wGruH: UnsafePointer<Float>,
+    bGruH: UnsafePointer<Float>,
+    wPost: UnsafePointer<Float>,
+    bPost: UnsafePointer<Float>,
+    wOut: UnsafePointer<Float>,
+    bOut: UnsafePointer<Float>
+  ) {
+    vDSP_mtrans(w1, 1, &t1W1T, 1, vDSP_Length(kT1InDim), vDSP_Length(kT1H1Dim))
+    vDSP_mtrans(wLat, 1, &t1WLatT, 1, vDSP_Length(kT1LatInDim), vDSP_Length(kT1H2Dim))
+    vDSP_mtrans(wGruX, 1, &t1WGruXT, 1, vDSP_Length(kT1H2Dim), vDSP_Length(kT1GruGateDim))
+    vDSP_mtrans(wGruH, 1, &t1WGruHT, 1, vDSP_Length(kT1GruDim), vDSP_Length(kT1GruGateDim))
+    vDSP_mtrans(wPost, 1, &t1WPostT, 1, vDSP_Length(kT1PostInDim), vDSP_Length(kT1H3Dim))
+    vDSP_mtrans(wOut, 1, &t1WOutT, 1, vDSP_Length(kT1H3Dim), vDSP_Length(kNeuralOutDim))
+    for i in 0..<kT1H1Dim { t1B1[i] = b1[i] }
+    for i in 0..<kT1H2Dim { t1BLat[i] = bLat[i] }
+    for i in 0..<kT1GruGateDim { t1BGruX[i] = bGruX[i]; t1BGruH[i] = bGruH[i] }
+    for i in 0..<kT1H3Dim { t1BPost[i] = bPost[i] }
+    for i in 0..<kNeuralOutDim { t1BOut[i] = bOut[i] }
+    t1WeightsReady = true
+  }
+
+  /// Hardware vDSP_mmul (Apple Silicon AMX/NEON) accelerated Tier 1.5 Causal GRU forward pass (<0.15ms/hop!).
+  /// Updates `gruHInOut` in place from h_{t-1} -> h_t and writes 61x3 [frame, onset, speech] probs to `outProbs`.
+  func runTier1NeuralForward(
+    features: UnsafePointer<Float>,
+    gruHInOut: UnsafeMutablePointer<Float>,
+    pitchBias: UnsafePointer<Float>,
+    outProbs: UnsafeMutablePointer<Float>
+  ) -> Bool {
+    guard t1WeightsReady else { return false }
+
+    // Layer 1: h1 = ReLU(features [61 x 28] * W1^T [28 x 24] + b1)
+    vDSP_mmul(
+      features, 1,
+      t1W1T, 1,
+      &t1H1, 1,
+      vDSP_Length(kNeuralPitches),
+      vDSP_Length(kT1H1Dim),
+      vDSP_Length(kT1InDim)
+    )
+    for p in 0..<kNeuralPitches {
+      let base = p * kT1H1Dim
+      for j in 0..<kT1H1Dim {
+        let v = t1H1[base + j] + t1B1[j]
+        t1H1[base + j] = v > 0.0 ? v : 0.0
+      }
+    }
+
+    // Layer 2: 9-tap Lateral Pitch Context [-24,-19,-12,-2,-1,0,+1,+2,+12] + Residual -> h2 [61 x 24]
+    for p in 0..<kNeuralPitches {
+      let dstRow = p * kT1LatInDim
+      for t in 0..<kT1LatTaps {
+        let np = p + kT1LatOffsets[t]
+        let dstOff = dstRow + t * kT1H1Dim
+        if np >= 0 && np < kNeuralPitches {
+          let srcOff = np * kT1H1Dim
+          for j in 0..<kT1H1Dim { t1LatIn[dstOff + j] = t1H1[srcOff + j] }
+        } else {
+          for j in 0..<kT1H1Dim { t1LatIn[dstOff + j] = 0.0 }
+        }
+      }
+    }
+    vDSP_mmul(
+      t1LatIn, 1,
+      t1WLatT, 1,
+      &t1H2, 1,
+      vDSP_Length(kNeuralPitches),
+      vDSP_Length(kT1H2Dim),
+      vDSP_Length(kT1LatInDim)
+    )
+    for p in 0..<kNeuralPitches {
+      let base = p * kT1H2Dim
+      for k in 0..<kT1H2Dim {
+        let v = t1H2[base + k] + t1BLat[k] + t1H1[base + k]
+        t1H2[base + k] = v > 0.0 ? v : 0.0
+      }
+    }
+
+    // Layer 3: Causal Per-Pitch GRU (24 -> 24, batched across all 61 pitches via vDSP_mmul!)
+    vDSP_mmul(
+      t1H2, 1,
+      t1WGruXT, 1,
+      &t1GruXProj, 1,
+      vDSP_Length(kNeuralPitches),
+      vDSP_Length(kT1GruGateDim),
+      vDSP_Length(kT1H2Dim)
+    )
+    vDSP_mmul(
+      gruHInOut, 1,
+      t1WGruHT, 1,
+      &t1GruHProj, 1,
+      vDSP_Length(kNeuralPitches),
+      vDSP_Length(kT1GruGateDim),
+      vDSP_Length(kT1GruDim)
+    )
+    for p in 0..<kNeuralPitches {
+      let gBase = p * kT1GruGateDim
+      let hBase = p * kT1GruDim
+      for j in 0..<kT1GruDim {
+        let jZ = kT1GruDim + j
+        let jN = 2 * kT1GruDim + j
+        let r = Self.sigmoid(t1GruXProj[gBase + j] + t1BGruX[j] + t1GruHProj[gBase + j] + t1BGruH[j])
+        let z = Self.sigmoid(t1GruXProj[gBase + jZ] + t1BGruX[jZ] + t1GruHProj[gBase + jZ] + t1BGruH[jZ])
+        let nh = t1GruHProj[gBase + jN] + t1BGruH[jN]
+        let n = tanhf(t1GruXProj[gBase + jN] + t1BGruX[jN] + r * nh)
+        let hPrev = gruHInOut[hBase + j]
+        gruHInOut[hBase + j] = (1.0 - z) * n + z * hPrev
+      }
+    }
+
+    // Layer 4: 6-tap Post-GRU Cross-Pitch Context [-19,-12,-1,0,+1,+12] -> h3 [61 x 16]
+    for p in 0..<kNeuralPitches {
+      let dstRow = p * kT1PostInDim
+      for t in 0..<kT1PostTaps {
+        let np = p + kT1PostOffsets[t]
+        let dstOff = dstRow + t * kT1GruDim
+        if np >= 0 && np < kNeuralPitches {
+          let srcOff = np * kT1GruDim
+          for j in 0..<kT1GruDim { t1PostIn[dstOff + j] = gruHInOut[srcOff + j] }
+        } else {
+          for j in 0..<kT1GruDim { t1PostIn[dstOff + j] = 0.0 }
+        }
+      }
+    }
+    vDSP_mmul(
+      t1PostIn, 1,
+      t1WPostT, 1,
+      &t1H3, 1,
+      vDSP_Length(kNeuralPitches),
+      vDSP_Length(kT1H3Dim),
+      vDSP_Length(kT1PostInDim)
+    )
+    for p in 0..<kNeuralPitches {
+      let base = p * kT1H3Dim
+      for k in 0..<kT1H3Dim {
+        let v = t1H3[base + k] + t1BPost[k]
+        t1H3[base + k] = v > 0.0 ? v : 0.0
+      }
+    }
+
+    // Layer 5: Multi-Task Output Head [61 x 16] * W_out^T [16 x 3] + b_out + pitchBias -> sigmoid
+    vDSP_mmul(
+      t1H3, 1,
+      t1WOutT, 1,
+      &t1Logits, 1,
+      vDSP_Length(kNeuralPitches),
+      vDSP_Length(kNeuralOutDim),
+      vDSP_Length(kT1H3Dim)
+    )
+    let b0 = t1BOut[0]
+    let b1o = t1BOut[1]
+    let b2o = t1BOut[2]
+    for p in 0..<kNeuralPitches {
+      let o = p * kNeuralOutDim
+      let pb = pitchBias[p]
+      outProbs[o] = Self.sigmoid(t1Logits[o] + b0 + pb)
+      outProbs[o + 1] = Self.sigmoid(t1Logits[o + 1] + b1o + pb)
+      outProbs[o + 2] = Self.sigmoid(t1Logits[o + 2] + b2o)
+    }
+    return true
+  }
+
   @inline(__always)
   private static func sigmoid(_ x: Float) -> Float {
     if x > 16.0 { return 1.0 - 1e-7 }
@@ -568,7 +775,7 @@ private final class NativeAccelerateCqtEngine {
 private final class NativeQaAudioRing {
   private let lock = NSLock()
   private let maxRingSeconds = 15
-  private let maxSessionSeconds = 60
+  private let maxSessionSeconds = 180
   private var sampleRate: Int = 48000
   private var ring: [Int16]
   private var ringWrite: Int = 0
@@ -810,6 +1017,71 @@ public final class PianoDspModule: Module {
       }
       return self.dspEngine.runNeuralForward(
         features: features.rawPointer.assumingMemoryBound(to: Float.self),
+        pitchBias: pitchBias.rawPointer.assumingMemoryBound(to: Float.self),
+        outProbs: outProbs.rawPointer.assumingMemoryBound(to: Float.self)
+      )
+    }
+
+    Function("setTier1NeuralWeights") { (
+      w1: ExpoModulesCore.Float32Array,
+      b1: ExpoModulesCore.Float32Array,
+      wLat: ExpoModulesCore.Float32Array,
+      bLat: ExpoModulesCore.Float32Array,
+      wGruX: ExpoModulesCore.Float32Array,
+      bGruX: ExpoModulesCore.Float32Array,
+      wGruH: ExpoModulesCore.Float32Array,
+      bGruH: ExpoModulesCore.Float32Array,
+      wPost: ExpoModulesCore.Float32Array,
+      bPost: ExpoModulesCore.Float32Array,
+      wOut: ExpoModulesCore.Float32Array,
+      bOut: ExpoModulesCore.Float32Array
+    ) -> Bool in
+      guard w1.length >= kT1H1Dim * kT1InDim,
+            b1.length >= kT1H1Dim,
+            wLat.length >= kT1H2Dim * kT1LatInDim,
+            bLat.length >= kT1H2Dim,
+            wGruX.length >= kT1GruGateDim * kT1H2Dim,
+            bGruX.length >= kT1GruGateDim,
+            wGruH.length >= kT1GruGateDim * kT1GruDim,
+            bGruH.length >= kT1GruGateDim,
+            wPost.length >= kT1H3Dim * kT1PostInDim,
+            bPost.length >= kT1H3Dim,
+            wOut.length >= kNeuralOutDim * kT1H3Dim,
+            bOut.length >= kNeuralOutDim else {
+        return false
+      }
+      self.dspEngine.setTier1NeuralWeights(
+        w1: w1.rawPointer.assumingMemoryBound(to: Float.self),
+        b1: b1.rawPointer.assumingMemoryBound(to: Float.self),
+        wLat: wLat.rawPointer.assumingMemoryBound(to: Float.self),
+        bLat: bLat.rawPointer.assumingMemoryBound(to: Float.self),
+        wGruX: wGruX.rawPointer.assumingMemoryBound(to: Float.self),
+        bGruX: bGruX.rawPointer.assumingMemoryBound(to: Float.self),
+        wGruH: wGruH.rawPointer.assumingMemoryBound(to: Float.self),
+        bGruH: bGruH.rawPointer.assumingMemoryBound(to: Float.self),
+        wPost: wPost.rawPointer.assumingMemoryBound(to: Float.self),
+        bPost: bPost.rawPointer.assumingMemoryBound(to: Float.self),
+        wOut: wOut.rawPointer.assumingMemoryBound(to: Float.self),
+        bOut: bOut.rawPointer.assumingMemoryBound(to: Float.self)
+      )
+      return true
+    }
+
+    Function("runTier1NeuralForwardInto") { (
+      features: ExpoModulesCore.Float32Array,
+      gruHInOut: ExpoModulesCore.Float32Array,
+      pitchBias: ExpoModulesCore.Float32Array,
+      outProbs: ExpoModulesCore.Float32Array
+    ) -> Bool in
+      guard features.length >= kNeuralPitches * kT1InDim,
+            gruHInOut.length >= kNeuralPitches * kT1GruDim,
+            pitchBias.length >= kNeuralPitches,
+            outProbs.length >= kNeuralPitches * kNeuralOutDim else {
+        return false
+      }
+      return self.dspEngine.runTier1NeuralForward(
+        features: features.rawPointer.assumingMemoryBound(to: Float.self),
+        gruHInOut: gruHInOut.rawPointer.assumingMemoryBound(to: Float.self),
         pitchBias: pitchBias.rawPointer.assumingMemoryBound(to: Float.self),
         outProbs: outProbs.rawPointer.assumingMemoryBound(to: Float.self)
       )

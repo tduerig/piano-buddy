@@ -6,6 +6,7 @@ import { LegacyEventEmitter, type EventSubscription } from 'expo-modules-core';
 import { DetectedChord, identifyChord, midiToName } from '../dsp/musicTheory';
 import {
   AcousticDebugFrame,
+  AcousticDecoderMode,
   AcousticPolyphonicEngine,
   BackgroundAutoGainController,
   CqtFrameSnapshot,
@@ -33,6 +34,7 @@ import {
   NativeMidiDiagnostics,
   addNativeMidiDevicesListener,
   addNativeMidiMessageListener,
+  getConnectedMidiDevices,
   getNativeMidiDiagnostics,
   isNativePianoMidiAvailable,
   rescanNativeMidiDevices,
@@ -186,6 +188,7 @@ export interface AudioInputState {
   autoGainEnabled: boolean;
   matchInstrumentPlayback: boolean;
   neuralAssistEnabled: boolean;
+  decoderMode: AcousticDecoderMode;
   cableAutoTuneEnabled: boolean;
   qaSessionRecording: boolean;
   lastQaExportStatus: string | null;
@@ -196,6 +199,7 @@ export interface AudioInputState {
   activeConfidences: Record<number, number>;
   liveChord: DetectedChord | null;
   midiDeviceName: string | null;
+  midiDiagSummary: string;
   sustainPedalDown: boolean;
   getTelemetry: () => AudioTelemetry;
   subscribeTelemetry: (listener: TelemetryListener) => () => void;
@@ -208,6 +212,7 @@ export interface AudioInputState {
   setAutoGainEnabled: (enabled: boolean) => void;
   setMatchInstrumentPlayback: (enabled: boolean) => void;
   setNeuralAssistEnabled: (enabled: boolean) => void;
+  setDecoderMode: (mode: AcousticDecoderMode) => void;
   setCableAutoTuneEnabled: (enabled: boolean) => void;
   resetNeuralAdapter: () => void;
   saveRollingQaClip: (songTitle?: string) => Promise<QaClipExportOutcome | null>;
@@ -427,6 +432,7 @@ export function useAudioInput({
   const [autoGainEnabled, setAutoGainEnabledState] = useState<boolean>(true);
   const [matchInstrumentPlayback, setMatchInstrumentPlaybackState] = useState<boolean>(true);
   const [neuralAssistEnabled, setNeuralAssistEnabledState] = useState<boolean>(true);
+  const [decoderMode, setDecoderModeState] = useState<AcousticDecoderMode>('neural_primary');
   const [cableAutoTuneEnabled, setCableAutoTuneEnabledState] = useState<boolean>(true);
   const [qaSessionRecording, setQaSessionRecording] = useState<boolean>(false);
   const [lastQaExportStatus, setLastQaExportStatus] = useState<string | null>(null);
@@ -439,6 +445,7 @@ export function useAudioInput({
   const [activeConfidences, setActiveConfidences] = useState<Record<number, number>>({});
   const [liveChord, setLiveChord] = useState<DetectedChord | null>(null);
   const [midiDeviceName, setMidiDeviceName] = useState<string | null>(null);
+  const [midiDiagSummary, setMidiDiagSummary] = useState<string>('');
   const [sustainPedalDown, setSustainPedalDown] = useState<boolean>(false);
 
   const onNoteOnRef = useRef(onNoteOn);
@@ -448,6 +455,7 @@ export function useAudioInput({
   const autoGainEnabledRef = useRef<boolean>(autoGainEnabled);
   const matchInstrumentPlaybackRef = useRef<boolean>(matchInstrumentPlayback);
   const neuralAssistEnabledRef = useRef<boolean>(neuralAssistEnabled);
+  const decoderModeRef = useRef<AcousticDecoderMode>(decoderMode);
   const cableAutoTuneEnabledRef = useRef<boolean>(cableAutoTuneEnabled);
   const echoGuardRef = useRef<EchoGuardLevel>(echoGuard);
   const voiceFilterModeRef = useRef<VoiceFilterMode>(voiceFilterMode);
@@ -774,6 +782,7 @@ export function useAudioInput({
         echoGuard: useCalibratedEchoGuard ? echoGuardRef.current : 'standard',
         voiceFilterMode: useCalibratedEchoGuard ? voiceFilterModeRef.current : 'auto',
         neuralAssist: neuralAssistEnabledRef.current,
+        decoderMode: decoderModeRef.current,
         a4Hz: useCalibratedEchoGuard ? calibratedA4Ref.current : 440,
       });
       if (expectedMidisRef.current.length > 0) {
@@ -880,6 +889,12 @@ export function useAudioInput({
     },
     [createDetector, persistCalibration],
   );
+
+  const setDecoderMode = useCallback((mode: AcousticDecoderMode) => {
+    decoderModeRef.current = mode;
+    setDecoderModeState(mode);
+    detectorRef.current?.setDecoderMode(mode);
+  }, []);
 
   const setVoiceFilterMode = useCallback(
     (mode: VoiceFilterMode) => {
@@ -1737,6 +1752,13 @@ export function useAudioInput({
             lastScanAt: Date.now(),
           };
       telemetryRef.current = { ...telemetryRef.current, midiDiag: next };
+      const epList =
+        next.allEndpoints.length > 0
+          ? next.allEndpoints.join(', ')
+          : `${next.connectedDevices.length} endpoints`;
+      setMidiDiagSummary(
+        `${next.platform} • ${next.listening ? 'Listening' : 'Idle'} • ${epList} • ${next.messageCount} msgs`,
+      );
       emitTelemetry(true);
     },
     [emitTelemetry],
@@ -2059,8 +2081,22 @@ export function useAudioInput({
       });
     });
 
+    // Lightweight 2.5s background poll while waiting for a USB/BLE keyboard:
+    // recovers automatically if iPadOS CoreMIDI or Android MidiManager misses a hot-plug notification.
+    const pollTimer = setInterval(() => {
+      if (cancelled || midiDeviceNameRef.current) return;
+      getConnectedMidiDevices().then((devices) => {
+        if (cancelled || devices.length === 0) return;
+        setMidiDeviceName(devices[0]);
+        getNativeMidiDiagnostics().then((diag) => {
+          if (!cancelled) applyNativeDiag(diag, devices);
+        });
+      });
+    }, 2500);
+
     return () => {
       cancelled = true;
+      clearInterval(pollTimer);
       appStateSub.remove();
       msgSub?.remove();
       devSub?.remove();
@@ -2128,6 +2164,7 @@ export function useAudioInput({
     autoGainEnabled,
     matchInstrumentPlayback,
     neuralAssistEnabled,
+    decoderMode,
     cableAutoTuneEnabled,
     qaSessionRecording,
     lastQaExportStatus,
@@ -2138,6 +2175,7 @@ export function useAudioInput({
     activeConfidences,
     liveChord,
     midiDeviceName,
+    midiDiagSummary,
     sustainPedalDown,
     getTelemetry,
     subscribeTelemetry,
@@ -2150,6 +2188,7 @@ export function useAudioInput({
     setAutoGainEnabled,
     setMatchInstrumentPlayback,
     setNeuralAssistEnabled,
+    setDecoderMode,
     setCableAutoTuneEnabled,
     resetNeuralAdapter,
     saveRollingQaClip,

@@ -273,7 +273,7 @@ export class QaSessionRecorder {
         // fallback to JS
       }
     }
-    this.jsSessionBuf = new Int16Array(this.sampleRate * 60);
+    this.jsSessionBuf = new Int16Array(this.sampleRate * 180);
     this.jsSessionCount = 0;
   }
 
@@ -307,7 +307,7 @@ export class QaSessionRecorder {
           .map((e) => ({ ...e, tMs: Math.max(0, e.tMs - (now - seconds * 1000)) }));
 
     const metadata: QaBundleMetadata = {
-      version: '1.20.0',
+      version: '1.21.0',
       exportedAtIso: new Date(now).toISOString(),
       mode: useSession ? 'dual_session' : 'rolling_clip',
       sampleRate: this.sampleRate,

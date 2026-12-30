@@ -39,7 +39,11 @@ export interface SettingsDrawerModalProps {
   inputMode: AudioInputMode;
   midiDeviceCount: number;
   midiDeviceNames: string[];
+  midiDiagSummary?: string;
   onChangeInputMode: (mode: AudioInputMode) => void;
+  onRescanMidi?: () => void;
+  decoderMode?: 'neural_primary' | 'hybrid_heuristic';
+  onChangeDecoderMode?: (mode: 'neural_primary' | 'hybrid_heuristic') => void;
   voiceRejectionMode: VoiceFilterMode;
   onChangeVoiceRejectionMode: (mode: VoiceFilterMode) => void;
   instrumentLabel: string;
@@ -89,7 +93,11 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
   inputMode,
   midiDeviceCount,
   midiDeviceNames,
+  midiDiagSummary = '',
   onChangeInputMode,
+  onRescanMidi,
+  decoderMode = 'neural_primary',
+  onChangeDecoderMode,
   voiceRejectionMode,
   onChangeVoiceRejectionMode,
   instrumentLabel,
@@ -309,6 +317,20 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
                       ? `USB/BLE MIDI: ${midiDeviceNames.join(', ')}`
                       : 'Acoustic Mic active (plug USB/BLE MIDI anytime)'}
                   </Text>
+                  {midiDiagSummary ? (
+                    <Text style={[styles.rowHint, { color: '#64748B', fontSize: 10.5, marginTop: 2 }]}>
+                      {midiDiagSummary}
+                    </Text>
+                  ) : null}
+                  {onRescanMidi && (
+                    <Pressable
+                      onPress={onRescanMidi}
+                      style={[styles.secondaryBtn, { alignSelf: 'flex-start', marginTop: 6 }]}
+                      accessibilityLabel="Rescan USB MIDI devices"
+                    >
+                      <Text style={styles.secondaryBtnText}>↻ Rescan USB/BLE MIDI</Text>
+                    </Pressable>
+                  )}
                 </View>
                 <View style={styles.segRow}>
                   {(['mic', 'midi', 'dual'] as const).map((m) => {
@@ -333,6 +355,36 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
                   })}
                 </View>
               </View>
+
+              {onChangeDecoderMode && (
+                <>
+                  <View style={styles.divider} />
+                  <View style={styles.row}>
+                    <View style={styles.rowText}>
+                      <Text style={styles.rowLabel}>Listening Engine</Text>
+                      <Text style={styles.rowHint}>
+                        Tier 1.5 Causal GRU (real pianos & noisy rooms) or Classic Hybrid DSP
+                      </Text>
+                    </View>
+                    <View style={styles.segRow}>
+                      {(['neural_primary', 'hybrid_heuristic'] as const).map((dm) => {
+                        const active = decoderMode === dm;
+                        return (
+                          <Pressable
+                            key={dm}
+                            onPress={() => onChangeDecoderMode(dm)}
+                            style={[styles.segBtn, active && styles.segBtnActive]}
+                          >
+                            <Text style={[styles.segText, active && styles.segTextActive]}>
+                              {dm === 'neural_primary' ? '⚡ Tier 1.5' : 'Hybrid'}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                </>
+              )}
 
               <View style={styles.divider} />
 

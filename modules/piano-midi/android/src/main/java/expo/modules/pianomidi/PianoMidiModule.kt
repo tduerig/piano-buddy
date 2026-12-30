@@ -6,14 +6,17 @@ import android.media.midi.MidiDeviceInfo
 import android.media.midi.MidiManager
 import android.media.midi.MidiOutputPort
 import android.media.midi.MidiReceiver
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 
 class PianoMidiModule : Module() {
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val mainExecutor = Executor { runnable -> mainHandler.post(runnable) }
   private val openDevices = ConcurrentHashMap<Int, MidiDevice>()
   private val openPorts = ConcurrentHashMap<Int, List<MidiOutputPort>>()
   private val deviceNames = ConcurrentHashMap<Int, String>()
@@ -52,13 +55,21 @@ class PianoMidiModule : Module() {
     }
   }
 
+  private fun queryMidiDevices(manager: MidiManager): List<MidiDeviceInfo> {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      manager.getDevicesForTransport(MidiManager.TRANSPORT_MIDI_BYTE_STREAM).toList()
+    } else {
+      @Suppress("DEPRECATION")
+      manager.devices.toList()
+    }
+  }
+
   private fun rescanAndroidMidi(): List<String> {
     if (!isListening) {
       return startAndroidMidi()
     }
     val manager = midiManager ?: return emptyList()
-    @Suppress("DEPRECATION")
-    val existing = manager.devices
+    val existing = queryMidiDevices(manager)
     for (info in existing) {
       connectDevice(manager, info)
     }
@@ -70,8 +81,7 @@ class PianoMidiModule : Module() {
     val manager = midiManager
     val allEndpoints = mutableListOf<String>()
     if (manager != null) {
-      @Suppress("DEPRECATION")
-      for (info in manager.devices) {
+      for (info in queryMidiDevices(manager)) {
         val props = info.properties
         val name = props.getString(MidiDeviceInfo.PROPERTY_NAME)
           ?: props.getString(MidiDeviceInfo.PROPERTY_PRODUCT)
@@ -113,10 +123,14 @@ class PianoMidiModule : Module() {
       }
     }
     deviceCallback = cb
-    manager.registerDeviceCallback(cb, mainHandler)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      manager.registerDeviceCallback(MidiManager.TRANSPORT_MIDI_BYTE_STREAM, mainExecutor, cb)
+    } else {
+      @Suppress("DEPRECATION")
+      manager.registerDeviceCallback(cb, mainHandler)
+    }
 
-    @Suppress("DEPRECATION")
-    val existing = manager.devices
+    val existing = queryMidiDevices(manager)
     for (info in existing) {
       connectDevice(manager, info)
     }

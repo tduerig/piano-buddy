@@ -84,6 +84,8 @@ export interface AcousticDebugFrame {
   candidates: AcousticDebugCandidate[];
 }
 
+export type AcousticDecoderMode = 'hybrid_heuristic' | 'neural_primary';
+
 export interface CqtHarmonicConfig {
   sampleRate: number;
   /** Hop size in samples (default ~12-16ms: 512 @ 48kHz = 10.7ms, 768 @ 48kHz = 16ms) */
@@ -96,6 +98,8 @@ export interface CqtHarmonicConfig {
   voiceFilterMode?: VoiceFilterMode;
   /** Enable hybrid pitch-equivariant neural polyphonic head + linear input layer (default true) */
   neuralAssist?: boolean;
+  /** Decoder architecture: 'hybrid_heuristic' (default) or 'neural_primary' (Tier 1 Causal GRU direct decoding) */
+  decoderMode?: AcousticDecoderMode;
   /** Default instrument track ID emitted on DetectedVoiceEvent */
   instrumentTrackId?: string;
 }

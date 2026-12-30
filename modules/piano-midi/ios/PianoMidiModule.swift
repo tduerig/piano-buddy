@@ -33,10 +33,22 @@ public final class PianoMidiModule: Module {
     }.runOnQueue(.main)
 
     AsyncFunction("rescanDevices") { () -> [String] in
-      if !self.isListening {
+      self.stateLock.lock()
+      let broken = !self.isListening || self.midiClient == 0 || self.inputPort == 0 || self.lastClientStatus != noErr || self.lastPortStatus != noErr
+      self.stateLock.unlock()
+      if broken {
+        self.stopCoreMidi()
+        MIDIRestart()
         return self.startCoreMidi()
       }
-      return self.refreshSources(emitChange: true)
+      var names = self.refreshSources(emitChange: true)
+      if names.isEmpty {
+        MIDIRestart()
+        self.scheduleDelayedRefresh(afterSeconds: 0.35)
+        self.scheduleDelayedRefresh(afterSeconds: 1.2)
+        names = self.refreshSources(emitChange: true)
+      }
+      return names
     }.runOnQueue(.main)
 
     AsyncFunction("getDiagnostics") { () -> [String: Any] in
@@ -50,6 +62,18 @@ public final class PianoMidiModule: Module {
         DispatchQueue.main.async { [weak self] in
           self?.stopCoreMidi()
         }
+      }
+    }
+  }
+
+  private func scheduleDelayedRefresh(afterSeconds delay: Double) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self = self else { return }
+      self.stateLock.lock()
+      let listening = self.isListening
+      self.stateLock.unlock()
+      if listening {
+        self.refreshSources(emitChange: true)
       }
     }
   }
@@ -77,6 +101,12 @@ public final class PianoMidiModule: Module {
          msgId == .msgObjectRemoved ||
          msgId == .msgPropertyChanged {
         self.refreshSources(emitChange: true)
+        // USB-MIDI devices often briefly report kMIDIPropertyOffline=1 on initial attach;
+        // re-probe once enumeration settles so hot-plug never misses a keyboard.
+        if msgId == .msgSetupChanged || msgId == .msgObjectAdded {
+          self.scheduleDelayedRefresh(afterSeconds: 0.45)
+          self.scheduleDelayedRefresh(afterSeconds: 1.4)
+        }
       }
     }
     stateLock.lock()
@@ -109,7 +139,12 @@ public final class PianoMidiModule: Module {
     self.isListening = true
     stateLock.unlock()
 
-    return refreshSources(emitChange: true)
+    let initial = refreshSources(emitChange: true)
+    if initial.isEmpty {
+      scheduleDelayedRefresh(afterSeconds: 0.6)
+      scheduleDelayedRefresh(afterSeconds: 1.8)
+    }
+    return initial
   }
 
   private func stopCoreMidi() {
@@ -148,15 +183,32 @@ public final class PianoMidiModule: Module {
 
     let sourceCount = MIDIGetNumberOfSources()
     var activeSources: [MIDIEndpointRef: String] = [:]
+    var onlineNames: Set<String> = []
+    var fallbackNames: Set<String> = []
 
     for idx in 0..<sourceCount {
       let endpoint = MIDIGetSource(idx)
-      guard endpoint != 0, !Self.isEndpointOffline(endpoint) else { continue }
+      guard endpoint != 0 else { continue }
+      let offline = Self.isEndpointOffline(endpoint)
       let name = Self.endpointName(endpoint)
-      activeSources[endpoint] = name
       if prevSources[endpoint] == nil {
         let refCon = UnsafeMutableRawPointer(bitPattern: UInt(endpoint))
-        MIDIPortConnectSource(port, endpoint, refCon)
+        let status = MIDIPortConnectSource(port, endpoint, refCon)
+        if status == noErr {
+          activeSources[endpoint] = name
+          if offline {
+            fallbackNames.insert(name)
+          } else {
+            onlineNames.insert(name)
+          }
+        }
+      } else {
+        activeSources[endpoint] = name
+        if offline {
+          fallbackNames.insert(name)
+        } else {
+          onlineNames.insert(name)
+        }
       }
     }
 
@@ -166,7 +218,7 @@ public final class PianoMidiModule: Module {
 
     stateLock.lock()
     self.connectedSources = activeSources
-    let names = Array(Set(activeSources.values)).sorted()
+    let names = Array(onlineNames.isEmpty ? fallbackNames : onlineNames).sorted()
     stateLock.unlock()
 
     if emitChange {

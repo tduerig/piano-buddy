@@ -34,6 +34,27 @@ export interface PianoDspNativeModule {
     pitchBias: Float32Array,
     outProbs: Float32Array,
   ): boolean;
+  /** Optional Tier 1 Causal GRU native acceleration hooks */
+  setTier1NeuralWeights?: (
+    w1: Float32Array,
+    b1: Float32Array,
+    wLat: Float32Array,
+    bLat: Float32Array,
+    wGruX: Float32Array,
+    bGruX: Float32Array,
+    wGruH: Float32Array,
+    bGruH: Float32Array,
+    wPost: Float32Array,
+    bPost: Float32Array,
+    wOut: Float32Array,
+    bOut: Float32Array,
+  ) => boolean;
+  runTier1NeuralForwardInto?: (
+    features: Float32Array,
+    gruStateInOut: Float32Array,
+    pitchBias: Float32Array,
+    outProbs: Float32Array,
+  ) => boolean;
   appendQaPcm(samples: Float32Array, length: number, sampleRate: number): void;
   startQaSessionRecording(sampleRate: number): void;
   stopQaSessionRecording(): void;

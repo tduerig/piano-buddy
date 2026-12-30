@@ -18,6 +18,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 private const val CQT_NUM_BINS = 243
 private const val CQT_BASE_MIDI = 35
@@ -42,6 +43,19 @@ private const val NEURAL_LAT_IN_DIM = 120
 private const val NEURAL_H2_DIM = 16
 private const val NEURAL_OUT_DIM = 3
 private val NEURAL_LAT_OFFSETS = intArrayOf(-12, -1, 0, 1, 12)
+
+private const val T1_IN_DIM = 28
+private const val T1_H1_DIM = 24
+private const val T1_LAT_TAPS = 9
+private val T1_LAT_OFFSETS = intArrayOf(-24, -19, -12, -2, -1, 0, 1, 2, 12)
+private const val T1_LAT_IN_DIM = 216
+private const val T1_H2_DIM = 24
+private const val T1_GRU_DIM = 24
+private const val T1_GRU_GATE_DIM = 72
+private const val T1_POST_TAPS = 6
+private val T1_POST_OFFSETS = intArrayOf(-19, -12, -1, 0, 1, 12)
+private const val T1_POST_IN_DIM = 144
+private const val T1_H3_DIM = 16
 
 private class FastRealFft(val size: Int, val normWindowSize: Int = size) {
   private val half = size shr 1
@@ -213,7 +227,28 @@ class PianoDspModule : Module() {
   private val h2Arr = FloatArray(NEURAL_PITCHES * NEURAL_H2_DIM)
   private val probsArr = FloatArray(NEURAL_PITCHES * NEURAL_OUT_DIM)
 
-  // QA 15-second rolling + 60-second dual session Int16 buffer
+  // Tier 1.5 Causal GRU cached weights & scratch buffers (zero GC)
+  private var t1WeightsReady = false
+  private val t1FeatArr = FloatArray(NEURAL_PITCHES * T1_IN_DIM)
+  private val t1W1Arr = FloatArray(T1_H1_DIM * T1_IN_DIM)
+  private val t1B1Arr = FloatArray(T1_H1_DIM)
+  private val t1WLatArr = FloatArray(T1_H2_DIM * T1_LAT_IN_DIM)
+  private val t1BLatArr = FloatArray(T1_H2_DIM)
+  private val t1WGruXArr = FloatArray(T1_GRU_GATE_DIM * T1_H2_DIM)
+  private val t1BGruXArr = FloatArray(T1_GRU_GATE_DIM)
+  private val t1WGruHArr = FloatArray(T1_GRU_GATE_DIM * T1_GRU_DIM)
+  private val t1BGruHArr = FloatArray(T1_GRU_GATE_DIM)
+  private val t1WPostArr = FloatArray(T1_H3_DIM * T1_POST_IN_DIM)
+  private val t1BPostArr = FloatArray(T1_H3_DIM)
+  private val t1WOutArr = FloatArray(NEURAL_OUT_DIM * T1_H3_DIM)
+  private val t1BOutArr = FloatArray(NEURAL_OUT_DIM)
+  private val t1H1Arr = FloatArray(NEURAL_PITCHES * T1_H1_DIM)
+  private val t1H2Arr = FloatArray(NEURAL_PITCHES * T1_H2_DIM)
+  private val t1GruHPrevArr = FloatArray(NEURAL_PITCHES * T1_GRU_DIM)
+  private val t1GruHNextArr = FloatArray(NEURAL_PITCHES * T1_GRU_DIM)
+  private val t1H3Arr = FloatArray(NEURAL_PITCHES * T1_H3_DIM)
+
+  // QA 15-second rolling + 180-second dual session Int16 buffer
   private val qaLock = Object()
   private var qaSampleRate = 48000
   private var qaRing = ShortArray(48000 * 15)
@@ -305,6 +340,64 @@ class PianoDspModule : Module() {
       true
     }
 
+    Function("setTier1NeuralWeights") {
+      w1: Float32Array,
+      b1: Float32Array,
+      wLat: Float32Array,
+      bLat: Float32Array,
+      wGruX: Float32Array,
+      bGruX: Float32Array,
+      wGruH: Float32Array,
+      bGruH: Float32Array,
+      wPost: Float32Array,
+      bPost: Float32Array,
+      wOut: Float32Array,
+      bOut: Float32Array ->
+      if (w1.length < t1W1Arr.size || b1.length < t1B1Arr.size ||
+        wLat.length < t1WLatArr.size || bLat.length < t1BLatArr.size ||
+        wGruX.length < t1WGruXArr.size || bGruX.length < t1BGruXArr.size ||
+        wGruH.length < t1WGruHArr.size || bGruH.length < t1BGruHArr.size ||
+        wPost.length < t1WPostArr.size || bPost.length < t1BPostArr.size ||
+        wOut.length < t1WOutArr.size || bOut.length < t1BOutArr.size
+      ) {
+        return@Function false
+      }
+      readFloatArray(w1, t1W1Arr, t1W1Arr.size)
+      readFloatArray(b1, t1B1Arr, t1B1Arr.size)
+      readFloatArray(wLat, t1WLatArr, t1WLatArr.size)
+      readFloatArray(bLat, t1BLatArr, t1BLatArr.size)
+      readFloatArray(wGruX, t1WGruXArr, t1WGruXArr.size)
+      readFloatArray(bGruX, t1BGruXArr, t1BGruXArr.size)
+      readFloatArray(wGruH, t1WGruHArr, t1WGruHArr.size)
+      readFloatArray(bGruH, t1BGruHArr, t1BGruHArr.size)
+      readFloatArray(wPost, t1WPostArr, t1WPostArr.size)
+      readFloatArray(bPost, t1BPostArr, t1BPostArr.size)
+      readFloatArray(wOut, t1WOutArr, t1WOutArr.size)
+      readFloatArray(bOut, t1BOutArr, t1BOutArr.size)
+      t1WeightsReady = true
+      true
+    }
+
+    Function("runTier1NeuralForwardInto") {
+      features: Float32Array,
+      gruHInOut: Float32Array,
+      pitchBias: Float32Array,
+      outProbs: Float32Array ->
+      if (!t1WeightsReady || features.length < t1FeatArr.size ||
+        gruHInOut.length < t1GruHPrevArr.size ||
+        pitchBias.length < pitchBiasArr.size || outProbs.length < probsArr.size
+      ) {
+        return@Function false
+      }
+      readFloatArray(features, t1FeatArr, t1FeatArr.size)
+      readFloatArray(gruHInOut, t1GruHPrevArr, t1GruHPrevArr.size)
+      readFloatArray(pitchBias, pitchBiasArr, pitchBiasArr.size)
+      runTier1NeuralCore()
+      writeFloatArray(gruHInOut, t1GruHNextArr, t1GruHNextArr.size)
+      writeFloatArray(outProbs, probsArr, probsArr.size)
+      true
+    }
+
     Function("appendQaPcm") { samples: Float32Array, length: Int, sr: Int ->
       val n = min(length, samples.length)
       if (n <= 0) return@Function
@@ -318,7 +411,7 @@ class PianoDspModule : Module() {
     Function("startQaSessionRecording") { sr: Int ->
       synchronized(qaLock) {
         qaSampleRate = max(8000, sr)
-        sessionSamples = ShortArray(qaSampleRate * 60)
+        sessionSamples = ShortArray(qaSampleRate * 180)
         sessionCount = 0
         sessionActive = true
       }
@@ -621,6 +714,105 @@ class PianoDspModule : Module() {
         val wRow = c * NEURAL_H2_DIM
         for (k in 0 until NEURAL_H2_DIM) {
           sum += wOutArr[wRow + k] * h2Arr[h2Base + k]
+        }
+        probsArr[oBase + c] = sigmoid(sum)
+      }
+    }
+  }
+
+  private fun runTier1NeuralCore() {
+    // Layer 1: Shared Harmonic Encoder (28 -> 24 + ReLU)
+    for (p in 0 until NEURAL_PITCHES) {
+      val fBase = p * T1_IN_DIM
+      val hBase = p * T1_H1_DIM
+      for (j in 0 until T1_H1_DIM) {
+        var sum = t1B1Arr[j]
+        val wRow = j * T1_IN_DIM
+        for (i in 0 until T1_IN_DIM) {
+          sum += t1W1Arr[wRow + i] * t1FeatArr[fBase + i]
+        }
+        t1H1Arr[hBase + j] = if (sum > 0f) sum else 0f
+      }
+    }
+    // Layer 2: 9-tap Lateral Conv1D + Residual (216 -> 24 + ReLU)
+    for (p in 0 until NEURAL_PITCHES) {
+      val h2Base = p * T1_H2_DIM
+      val resBase = p * T1_H1_DIM
+      for (k in 0 until T1_H2_DIM) {
+        var sum = t1BLatArr[k] + t1H1Arr[resBase + k]
+        val wRow = k * T1_LAT_IN_DIM
+        for (t in 0 until T1_LAT_TAPS) {
+          val np = p + T1_LAT_OFFSETS[t]
+          if (np < 0 || np >= NEURAL_PITCHES) continue
+          val nhBase = np * T1_H1_DIM
+          val tCol = wRow + t * T1_H1_DIM
+          for (j in 0 until T1_H1_DIM) {
+            sum += t1WLatArr[tCol + j] * t1H1Arr[nhBase + j]
+          }
+        }
+        t1H2Arr[h2Base + k] = if (sum > 0f) sum else 0f
+      }
+    }
+    // Layer 3: Causal Per-Pitch GRU (24 -> 24, [r, z, n] PyTorch gate order)
+    for (p in 0 until NEURAL_PITCHES) {
+      val xBase = p * T1_H2_DIM
+      val hBase = p * T1_GRU_DIM
+      for (j in 0 until T1_GRU_DIM) {
+        val jZ = T1_GRU_DIM + j
+        val jN = 2 * T1_GRU_DIM + j
+        var rx = t1BGruXArr[j]
+        var rh = t1BGruHArr[j]
+        var zx = t1BGruXArr[jZ]
+        var zh = t1BGruHArr[jZ]
+        var nx = t1BGruXArr[jN]
+        var nh = t1BGruHArr[jN]
+        val rowR = j * T1_GRU_DIM
+        val rowZ = jZ * T1_GRU_DIM
+        val rowN = jN * T1_GRU_DIM
+        for (i in 0 until T1_GRU_DIM) {
+          val xi = t1H2Arr[xBase + i]
+          val hi = t1GruHPrevArr[hBase + i]
+          rx += t1WGruXArr[rowR + i] * xi
+          rh += t1WGruHArr[rowR + i] * hi
+          zx += t1WGruXArr[rowZ + i] * xi
+          zh += t1WGruHArr[rowZ + i] * hi
+          nx += t1WGruXArr[rowN + i] * xi
+          nh += t1WGruHArr[rowN + i] * hi
+        }
+        val r = sigmoid(rx + rh)
+        val z = sigmoid(zx + zh)
+        val n = tanh((nx + r * nh).toDouble()).toFloat()
+        t1GruHNextArr[hBase + j] = (1f - z) * n + z * t1GruHPrevArr[hBase + j]
+      }
+    }
+    // Layer 4: 6-tap Post-GRU Cross-Pitch Context (144 -> 16 + ReLU)
+    for (p in 0 until NEURAL_PITCHES) {
+      val h3Base = p * T1_H3_DIM
+      for (k in 0 until T1_H3_DIM) {
+        var sum = t1BPostArr[k]
+        val wRow = k * T1_POST_IN_DIM
+        for (t in 0 until T1_POST_TAPS) {
+          val np = p + T1_POST_OFFSETS[t]
+          if (np < 0 || np >= NEURAL_PITCHES) continue
+          val ngBase = np * T1_GRU_DIM
+          val tCol = wRow + t * T1_GRU_DIM
+          for (j in 0 until T1_GRU_DIM) {
+            sum += t1WPostArr[tCol + j] * t1GruHNextArr[ngBase + j]
+          }
+        }
+        t1H3Arr[h3Base + k] = if (sum > 0f) sum else 0f
+      }
+    }
+    // Layer 5: Multi-Task Output Head (16 -> 3 + pitchBias + sigmoid)
+    for (p in 0 until NEURAL_PITCHES) {
+      val h3Base = p * T1_H3_DIM
+      val oBase = p * NEURAL_OUT_DIM
+      val pb = pitchBiasArr[p]
+      for (c in 0 until NEURAL_OUT_DIM) {
+        var sum = t1BOutArr[c] + if (c < 2) pb else 0f
+        val wRow = c * T1_H3_DIM
+        for (k in 0 until T1_H3_DIM) {
+          sum += t1WOutArr[wRow + k] * t1H3Arr[h3Base + k]
         }
         probsArr[oBase + c] = sigmoid(sum)
       }

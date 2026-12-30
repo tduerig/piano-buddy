@@ -2210,15 +2210,21 @@ export default function PianoBuddyApp() {
                   ? '🔬 Dual'
                   : audio.sourceMode === 'mic'
                     ? isPhoneCompact
-                      ? '🎤 ON'
-                      : audio.instrumentProfile.locked && audio.voiceFilterMode !== 'off'
-                        ? '🎤 🔒'
+                      ? audio.midiDeviceName
+                        ? '🎤•🎹'
                         : '🎤 ON'
+                      : audio.midiDeviceName
+                        ? '🎤 ON • 🎹'
+                        : audio.instrumentProfile.locked && audio.voiceFilterMode !== 'off'
+                          ? '🎤 🔒'
+                          : '🎤 ON'
                     : audio.sourceMode === 'sim'
                       ? 'Sim'
-                      : isPhoneCompact
-                        ? '🎤'
-                        : '🎤 Off'}
+                      : audio.midiDeviceName
+                        ? '🎹 Ready'
+                        : isPhoneCompact
+                          ? '🎤'
+                          : '🎤 Off'}
             </Text>
           </Pressable>
 
@@ -3076,10 +3082,16 @@ export default function PianoBuddyApp() {
         inputMode={audio.inputPreference}
         midiDeviceCount={audio.midiDeviceName ? 1 : 0}
         midiDeviceNames={audio.midiDeviceName ? [audio.midiDeviceName] : []}
+        midiDiagSummary={audio.midiDiagSummary}
         onChangeInputMode={(pref) => {
           audio.setInputPreference(pref).catch(() => {});
           if (pref === 'dual') setShowDebugOverlay(true);
         }}
+        onRescanMidi={() => {
+          audio.rescanMidi().catch(() => {});
+        }}
+        decoderMode={audio.decoderMode}
+        onChangeDecoderMode={(dm) => audio.setDecoderMode(dm)}
         voiceRejectionMode={audio.voiceFilterMode}
         onChangeVoiceRejectionMode={(vr) => audio.setVoiceFilterMode(vr)}
         instrumentLabel={audio.instrumentProfile.label}

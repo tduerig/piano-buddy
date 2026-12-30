@@ -35,15 +35,21 @@ export type {
   NeuralInferenceOutput,
   OnlineAdaptationResult,
 } from './neuralPolyphonicHead';
+export { NeuralPrimaryDecoder } from './neuralPrimaryDecoder';
+export type { NeuralDecoderConfig } from './neuralPrimaryDecoder';
 export {
+  NEURAL_GRU_DIM,
   NEURAL_H1_DIM,
   NEURAL_H2_DIM,
+  NEURAL_H3_DIM,
   NEURAL_IN_DIM,
   NEURAL_LAT_OFFSETS,
   NEURAL_LAT_TAPS,
   NEURAL_MIN_MIDI,
   NEURAL_NUM_PITCHES,
   NEURAL_OUT_DIM,
+  NEURAL_POST_OFFSETS,
+  NEURAL_POST_TAPS,
   PRETRAINED_NEURAL_WEIGHTS,
 } from './neuralWeights';
 export type { TrainedNeuralWeights } from './neuralWeights';
@@ -60,6 +66,7 @@ export type {
 export type {
   AcousticDebugCandidate,
   AcousticDebugFrame,
+  AcousticDecoderMode,
   ActiveDetectedNote,
   CqtFrameSnapshot,
   CqtHarmonicConfig,

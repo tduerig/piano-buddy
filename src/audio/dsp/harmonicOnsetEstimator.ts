@@ -39,6 +39,7 @@ import {
   OnlineAdaptationResult,
 } from './neuralPolyphonicHead';
 import { NEURAL_MIN_MIDI, NEURAL_NUM_PITCHES } from './neuralWeights';
+import { NeuralPrimaryDecoder } from './neuralPrimaryDecoder';
 import { getNativePianoDspModule } from '../../../modules/piano-dsp';
 
 const HARMONIC_WEIGHTS = [1.0, 0.78, 0.58, 0.42, 0.30, 0.22] as const;
@@ -233,6 +234,8 @@ export class AcousticPolyphonicEngine {
   private readonly pickedByIdx: Array<RawCandidate | null>;
   private readonly pickedList: RawCandidate[] = [];
 
+  private readonly neuralDecoder = new NeuralPrimaryDecoder();
+  private decoderMode: 'hybrid_heuristic' | 'neural_primary' = 'hybrid_heuristic';
   private lastFrame: CqtFrameSnapshot | null = null;
   private lastBroadbandHfDb = 0;
   private lastMultiPartialFluxDb = 0;
@@ -249,6 +252,7 @@ export class AcousticPolyphonicEngine {
     this.echoGuard = config.echoGuard ?? 'standard';
     this.voiceFilterMode = config.voiceFilterMode ?? 'auto';
     this.neuralAssistEnabled = config.neuralAssist ?? true;
+    this.decoderMode = config.decoderMode ?? 'hybrid_heuristic';
     this.instrumentTrackId = config.instrumentTrackId ?? 'piano-acoustic-0';
 
     this.cqt = new LogFreqCqtAnalyzer(this.sampleRate, this.a4Hz, this.hopSize);
@@ -495,6 +499,11 @@ export class AcousticPolyphonicEngine {
     });
   }
 
+  public setDecoderMode(mode: 'hybrid_heuristic' | 'neural_primary'): void {
+    this.decoderMode = mode;
+    this.neuralDecoder.reset();
+  }
+
   public reset(): void {
     this.ringBuf.fill(0);
     this.linearBuf.fill(0);
@@ -504,6 +513,7 @@ export class AcousticPolyphonicEngine {
     this.frameIndex = 0;
     this.cqt.reset();
     this.neuralHead.resetTemporalState();
+    this.neuralDecoder.reset();
     this.lastCqt = null;
     this.noteEnergies.fill(0);
     this.prevFastPreview.fill(0);
@@ -1285,10 +1295,77 @@ export class AcousticPolyphonicEngine {
     const isSilentOrUnpitched =
       cqt.rmsDb < -70 || (cqt.tonalityScore < 0.14 && noiseFactor > 0.45 && cqt.globalFluxRatio < 1.35);
 
-    // Hybrid Compact Neural Polyphonic Head (Layer 0 Linear Adapter -> Shared MLP -> Lateral Conv1D -> Heads)
+    // Hybrid Compact Neural Polyphonic Head (Layer 0 Linear Adapter -> Tier 1 Causal GRU -> Heads)
     let neuralOut: NeuralInferenceOutput | null = null;
-    if (this.neuralAssistEnabled && this.neuralHead.isTrained && !isSilentOrUnpitched) {
+    if (this.neuralAssistEnabled && this.neuralHead.isTrained && (!isSilentOrUnpitched || this.decoderMode === 'neural_primary')) {
       neuralOut = this.neuralHead.infer(cqt, true);
+    }
+
+    // Tier 1 Neural-Primary direct decoding path (zero heuristic sieve!)
+    if (this.decoderMode === 'neural_primary' && neuralOut) {
+      const dec = this.neuralDecoder.decodeFrame(cqt, neuralOut, timeMs, {
+        voiceFilterMode: this.voiceFilterMode,
+        instrumentLock: this.instrumentLock,
+        expectedMidiMask: this.expectedMidiMask,
+        minMidi: this.minMidi,
+        maxMidi: this.maxMidi,
+      });
+      this.prevFastPreview.set(cqt.fastPreview);
+      let peakConf = 0;
+      const activeNotesOut: ActiveDetectedNote[] = [];
+      for (let i = 0; i < dec.activeNotes.length; i++) {
+        const midi = dec.activeNotes[i];
+        const v = dec.activeVoices[i];
+        const conf = v ? v.confidence : 0.7;
+        if (conf > peakConf) peakConf = conf;
+        activeNotesOut.push({
+          midi,
+          name: midiToName(midi),
+          confidence: conf,
+          energy: conf,
+          centsOffset: 0,
+          onsetTimeMs: timeMs,
+        });
+      }
+      for (let i = 0; i < numNotes; i++) {
+        const p = this.minMidi + i - NEURAL_MIN_MIDI;
+        this.noteEnergies[i] = p >= 0 && p < NEURAL_NUM_PITCHES ? neuralOut.frameProb[p] : 0;
+      }
+      const neuralTel = this.neuralHead.getTelemetry();
+      const snap: CqtFrameSnapshot = {
+        timeMs,
+        rms: cqt.rms,
+        rmsDb: cqt.rmsDb,
+        noiseFloorDb: cqt.noiseFloorDb,
+        activeNotes: activeNotesOut,
+        chord: identifyChord(dec.activeNotes),
+        events: dec.events,
+        noteEnergies: this.noteEnergies,
+        minMidi: this.minMidi,
+        maxMidi: this.maxMidi,
+        estimatedA4Hz: this.a4Hz,
+        tonalityScore: cqt.tonalityScore,
+        voices: dec.activeVoices,
+        debug: {
+          timeMs,
+          hopMs: Math.round(this.hopMs * 10) / 10,
+          rmsDb: Math.round(cqt.rmsDb * 10) / 10,
+          noiseFloorDb: Math.round(cqt.noiseFloorDb * 10) / 10,
+          peakConfidence: Number(peakConf.toFixed(2)),
+          instrumentLocked: Boolean(this.instrumentLock && this.instrumentLock.locked),
+          voiceRejectedCount: 0,
+          backendName: `${this.cqt.backendName} + Tier1 GRU`,
+          nativeAccelerated: this.cqt.isNativeAccelerated || neuralTel.nativeAccelerated,
+          neuralAssist: true,
+          neuralSpeechProb: Number(neuralOut.frameSpeechProb.toFixed(2)),
+          adapterSteps: neuralTel.steps,
+          adapterEqMinDb: neuralTel.eqMinDb,
+          adapterEqMaxDb: neuralTel.eqMaxDb,
+          candidates: dec.debugCandidates,
+        },
+      };
+      this.lastFrame = snap;
+      return snap;
     }
 
     let jointMaxAct = 0;
@@ -2318,8 +2395,8 @@ export class AcousticPolyphonicEngine {
               (!activeLock || cand.timbreSimilarity >= 0.80);
             const highSpeechFrameVeto =
               !isCleanLowBassPiano &&
-              neuralOut.frameSpeechProb >= 0.75 &&
-              pitchFrameProb < 0.50 &&
+              neuralOut.frameSpeechProb >= 0.82 &&
+              pitchFrameProb < 0.45 &&
               cand.fluxDb < 5.0;
             if (perPitchSpeechVeto || frameSpeechVeto || highSpeechFrameVeto) {
               blockedAsVoice = true;
