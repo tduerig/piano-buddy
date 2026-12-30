@@ -30,19 +30,19 @@ private let kNeuralH2Dim = 16
 private let kNeuralOutDim = 3
 private let kNeuralLatOffsets: [Int] = [-12, -1, 0, 1, 12]
 
-// Tier 1.5 Causal Temporal GRU constants (remora-tier1-v2.0, 11,875 params, 0 ms lookahead)
+// Tier 2 Causal Temporal GRU constants (remora-tier2-v2.0, 21,219 params, 0 ms lookahead)
 private let kT1InDim = 28
-private let kT1H1Dim = 24
+private let kT1H1Dim = 32
 private let kT1LatTaps = 9
 private let kT1LatOffsets: [Int] = [-24, -19, -12, -2, -1, 0, 1, 2, 12]
-private let kT1LatInDim = 216 // 9 * 24
-private let kT1H2Dim = 24
-private let kT1GruDim = 24
-private let kT1GruGateDim = 72 // 3 * 24 ([r, z, n] PyTorch gate order)
+private let kT1LatInDim = 288 // 9 * 32
+private let kT1H2Dim = 32
+private let kT1GruDim = 32
+private let kT1GruGateDim = 96 // 3 * 32 ([r, z, n] PyTorch gate order)
 private let kT1PostTaps = 6
 private let kT1PostOffsets: [Int] = [-19, -12, -1, 0, 1, 12]
-private let kT1PostInDim = 144 // 6 * 24
-private let kT1H3Dim = 16
+private let kT1PostInDim = 192 // 6 * 32
+private let kT1H3Dim = 24
 
 private final class NativeAccelerateCqtEngine {
   private var sampleRate: Float = 48000.0

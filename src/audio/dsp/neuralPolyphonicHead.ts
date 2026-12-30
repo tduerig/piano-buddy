@@ -41,6 +41,7 @@ export interface NativeNeuralRunner {
 
 export interface LinearInputAdapterSnapshot {
   version: number;
+  modelVersion?: string;
   updatedAt: number;
   steps: number;
   emaLoss: number;
@@ -324,7 +325,8 @@ export class NeuralPolyphonicHead {
 
   public exportAdapterSnapshot(): LinearInputAdapterSnapshot {
     return {
-      version: 2,
+      version: 3,
+      modelVersion: this.weightsVersion,
       updatedAt: Date.now(),
       steps: this.adaptSteps,
       emaLoss: Math.round(this.emaLoss * 10000) / 10000,
@@ -341,6 +343,7 @@ export class NeuralPolyphonicHead {
   public loadAdapterSnapshot(snap: LinearInputAdapterSnapshot | null | undefined): boolean {
     if (
       !snap ||
+      snap.modelVersion !== this.weightsVersion ||
       !Array.isArray(snap.inputGain) ||
       snap.inputGain.length !== CQT_NUM_BINS ||
       !Array.isArray(snap.inputBias) ||
@@ -355,13 +358,13 @@ export class NeuralPolyphonicHead {
       return false;
     }
     for (let b = 0; b < CQT_NUM_BINS; b++) {
-      this.inputGain[b] = clamp(snap.inputGain[b], 0.35, 2.8);
-      this.inputBias[b] = clamp(snap.inputBias[b], -1.5, 1.5);
-      this.deSmearLeft[b] = clamp(snap.deSmearLeft[b], -0.35, 0.35);
-      this.deSmearRight[b] = clamp(snap.deSmearRight[b], -0.35, 0.35);
+      this.inputGain[b] = clamp(snap.inputGain[b], 0.65, 1.85);
+      this.inputBias[b] = clamp(snap.inputBias[b], -0.55, 0.55);
+      this.deSmearLeft[b] = clamp(snap.deSmearLeft[b], -0.25, 0.25);
+      this.deSmearRight[b] = clamp(snap.deSmearRight[b], -0.25, 0.25);
     }
     for (let p = 0; p < NEURAL_NUM_PITCHES; p++) {
-      this.pitchBias[p] = clamp(snap.pitchBias[p], -2.0, 2.0);
+      this.pitchBias[p] = clamp(snap.pitchBias[p], -0.55, 0.55);
     }
     this.adaptSteps = Math.max(0, snap.steps | 0);
     this.emaLoss = Number.isFinite(snap.emaLoss) ? snap.emaLoss : 0;
@@ -863,8 +866,8 @@ export class NeuralPolyphonicHead {
       this.vGain[b] = beta2 * this.vGain[b] + (1 - beta2) * gg * gg;
       this.inputGain[b] = clamp(
         this.inputGain[b] - stepLr * (this.mGain[b] / (Math.sqrt(this.vGain[b]) + eps)),
-        0.35,
-        2.8,
+        0.65,
+        1.85,
       );
 
       const gb = clamp(dBias[b], -1.5, 1.5);
@@ -872,8 +875,8 @@ export class NeuralPolyphonicHead {
       this.vBias[b] = beta2 * this.vBias[b] + (1 - beta2) * gb * gb;
       this.inputBias[b] = clamp(
         this.inputBias[b] - stepLr * 0.65 * (this.mBias[b] / (Math.sqrt(this.vBias[b]) + eps)),
-        -1.5,
-        1.5,
+        -0.55,
+        0.55,
       );
 
       const gl = clamp(dLeft[b], -1.0, 1.0);
@@ -881,8 +884,8 @@ export class NeuralPolyphonicHead {
       this.vLeft[b] = beta2 * this.vLeft[b] + (1 - beta2) * gl * gl;
       this.deSmearLeft[b] = clamp(
         this.deSmearLeft[b] - stepLr * 0.4 * (this.mLeft[b] / (Math.sqrt(this.vLeft[b]) + eps)),
-        -0.35,
-        0.35,
+        -0.25,
+        0.25,
       );
 
       const gr = clamp(dRight[b], -1.0, 1.0);
@@ -890,19 +893,19 @@ export class NeuralPolyphonicHead {
       this.vRight[b] = beta2 * this.vRight[b] + (1 - beta2) * gr * gr;
       this.deSmearRight[b] = clamp(
         this.deSmearRight[b] - stepLr * 0.4 * (this.mRight[b] / (Math.sqrt(this.vRight[b]) + eps)),
-        -0.35,
-        0.35,
+        -0.25,
+        0.25,
       );
     }
 
     for (let p = 0; p < NEURAL_NUM_PITCHES; p++) {
-      const gp = clamp(dPitch[p] + l2Prior * 1.5 * this.pitchBias[p], -1.5, 1.5);
+      const gp = clamp(dPitch[p] + l2Prior * 2.0 * this.pitchBias[p], -1.5, 1.5);
       this.mPitch[p] = beta1 * this.mPitch[p] + (1 - beta1) * gp;
       this.vPitch[p] = beta2 * this.vPitch[p] + (1 - beta2) * gp * gp;
       this.pitchBias[p] = clamp(
         this.pitchBias[p] - stepLr * 0.5 * (this.mPitch[p] / (Math.sqrt(this.vPitch[p]) + eps)),
-        -2.0,
-        2.0,
+        -0.55,
+        0.55,
       );
     }
 

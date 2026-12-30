@@ -90,8 +90,8 @@ class HttpRangeFile(io.RawIOBase):
         return len(data)
 
 
-def select_curated_tracks(meta: dict) -> list[dict]:
-    """Selects diverse 2-6 min pieces across years & composers totaling ~2.5h train + ~0.5h val."""
+def select_curated_tracks(meta: dict, target_train_sec: float, target_val_sec: float) -> list[dict]:
+    """Selects diverse 2-6 min pieces across years & composers totaling target train + val hours."""
     keys = sorted(meta["audio_filename"].keys(), key=int)
     by_split = {"train": [], "validation": [], "test": []}
     for k in keys:
@@ -135,20 +135,29 @@ def select_curated_tracks(meta: dict) -> list[dict]:
             idx += 1
         return chosen
 
-    train_tracks = pick_diverse(by_split["train"], TARGET_TRAIN_SEC)
-    val_tracks = pick_diverse(by_split["validation"], TARGET_VAL_SEC)
+    train_tracks = pick_diverse(by_split["train"], target_train_sec)
+    val_tracks = pick_diverse(by_split["validation"], target_val_sec)
     return train_tracks + val_tracks
 
 
 def main():
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    meta_path = OUT_DIR / "maestro-v3.0.0.json"
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--train-hours", type=float, default=2.5)
+    ap.add_argument("--val-hours", type=float, default=0.5)
+    ap.add_argument("--out-dir", default=str(OUT_DIR))
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = out_dir / "maestro-v3.0.0.json"
     if not meta_path.exists():
         print("Downloading MAESTRO v3.0.0 metadata...")
         urllib.request.urlretrieve(META_URL, meta_path)
 
     meta = json.loads(meta_path.read_text())
-    selected = select_curated_tracks(meta)
+    selected = select_curated_tracks(meta, args.train_hours * 3600.0, args.val_hours * 3600.0)
     total_sec = sum(t["duration"] for t in selected)
     train_sec = sum(t["duration"] for t in selected if t["split"] == "train")
     val_sec = sum(t["duration"] for t in selected if t["split"] != "train")
@@ -174,15 +183,13 @@ def main():
             print(f"  [SKIP] missing in zip: {audio_member}", flush=True)
             continue
 
-        out_wav = OUT_DIR / tr["audio_filename"]
-        out_mid = OUT_DIR / tr["midi_filename"]
+        out_wav = out_dir / tr["audio_filename"]
+        out_mid = out_dir / tr["midi_filename"]
         out_wav.parent.mkdir(parents=True, exist_ok=True)
 
         if not out_mid.exists():
             out_mid.write_bytes(zf.read(midi_member))
         if not out_wav.exists():
-            # Stream via zip entry directly into mono 16-bit WAV? Keep raw WAV (or verify size)
-            info = zf.getinfo(audio_member)
             data = zf.read(audio_member)
             out_wav.write_bytes(data)
             downloaded_bytes += len(data)
@@ -202,10 +209,10 @@ def main():
             flush=True,
         )
 
-    (OUT_DIR / "subset_manifest.json").write_text(json.dumps(manifest, indent=2))
+    (out_dir / "subset_manifest.json").write_text(json.dumps(manifest, indent=2))
     print(
         f"DONE! Saved {len(manifest)} MAESTRO tracks ({total_sec/3600:.2f}h, {downloaded_bytes/1e6:.1f} MB) "
-        f"to {OUT_DIR} in {time.time()-t0:.1f}s.",
+        f"to {out_dir} in {time.time()-t0:.1f}s.",
         flush=True,
     )
 

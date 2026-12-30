@@ -7,6 +7,8 @@ import { LinearInputAdapterSnapshot, NeuralAdapterTelemetry } from './neuralPoly
 
 export interface QaLoggedEvent {
   tMs: number;
+  /** Sample-clock timestamp in ms relative to session WAV start (zero drift even across OS stalls) */
+  audioMs?: number;
   source: 'midi' | 'dsp' | 'expected';
   type: 'noteOn' | 'noteOff' | 'expectedSet';
   midi?: number;
@@ -194,6 +196,7 @@ export function extractEmbeddedWavMetadata(wavBytes: Uint8Array): QaBundleMetada
  */
 export class QaSessionRecorder {
   private readonly maxRingSeconds = 15;
+  private readonly maxSessionSeconds = 180;
   private readonly maxEvents = 600;
   private sampleRate = 48000;
   private jsRing: Int16Array | null = null;
@@ -203,6 +206,8 @@ export class QaSessionRecorder {
   private jsSessionCount = 0;
   private sessionActive = false;
   private sessionStartWall = 0;
+  private sessionSamplesRecorded = 0;
+  private sessionMaxSamples = 48000 * 180;
 
   private events: QaLoggedEvent[] = [];
   private sessionEvents: QaLoggedEvent[] = [];
@@ -211,10 +216,20 @@ export class QaSessionRecorder {
     return this.sessionActive;
   }
 
+  public get sessionAudioMs(): number {
+    return Math.round((this.sessionSamplesRecorded / Math.max(8000, this.sampleRate)) * 1000);
+  }
+
   public appendPcm(samples: Float32Array, length: number, sampleRate: number): void {
     const n = Math.min(length, samples.length);
     if (n <= 0) return;
     this.sampleRate = Math.max(8000, Math.round(sampleRate));
+    if (this.sessionActive && this.sessionSamplesRecorded < this.sessionMaxSamples) {
+      this.sessionSamplesRecorded = Math.min(
+        this.sessionMaxSamples,
+        this.sessionSamplesRecorded + n,
+      );
+    }
 
     const native = getNativePianoDspModule();
     if (native) {
@@ -246,15 +261,19 @@ export class QaSessionRecorder {
     }
   }
 
-  public logEvent(ev: Omit<QaLoggedEvent, 'tMs'>): void {
+  public logEvent(ev: Omit<QaLoggedEvent, 'tMs' | 'audioMs'>): void {
     const now = Date.now();
     const entry: QaLoggedEvent = { ...ev, tMs: now };
     this.events.push(entry);
     if (this.events.length > this.maxEvents) {
       this.events.splice(0, this.events.length - this.maxEvents);
     }
-    if (this.sessionActive) {
-      this.sessionEvents.push({ ...ev, tMs: now - this.sessionStartWall });
+    if (this.sessionActive && this.sessionSamplesRecorded < this.sessionMaxSamples) {
+      this.sessionEvents.push({
+        ...ev,
+        tMs: now - this.sessionStartWall,
+        audioMs: this.sessionAudioMs,
+      });
     }
   }
 
@@ -262,6 +281,8 @@ export class QaSessionRecorder {
     this.sampleRate = Math.max(8000, Math.round(sampleRate));
     this.sessionActive = true;
     this.sessionStartWall = Date.now();
+    this.sessionSamplesRecorded = 0;
+    this.sessionMaxSamples = this.sampleRate * this.maxSessionSeconds;
     this.sessionEvents = [];
 
     const native = getNativePianoDspModule();
@@ -273,7 +294,7 @@ export class QaSessionRecorder {
         // fallback to JS
       }
     }
-    this.jsSessionBuf = new Int16Array(this.sampleRate * 180);
+    this.jsSessionBuf = new Int16Array(this.sessionMaxSamples);
     this.jsSessionCount = 0;
   }
 
@@ -307,7 +328,7 @@ export class QaSessionRecorder {
           .map((e) => ({ ...e, tMs: Math.max(0, e.tMs - (now - seconds * 1000)) }));
 
     const metadata: QaBundleMetadata = {
-      version: '1.21.0',
+      version: '1.22.0',
       exportedAtIso: new Date(now).toISOString(),
       mode: useSession ? 'dual_session' : 'rolling_clip',
       sampleRate: this.sampleRate,

@@ -363,7 +363,7 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
                     <View style={styles.rowText}>
                       <Text style={styles.rowLabel}>Listening Engine</Text>
                       <Text style={styles.rowHint}>
-                        Tier 1.5 Causal GRU (real pianos & noisy rooms) or Classic Hybrid DSP
+                        Tier 2 Causal GRU (real pianos & noisy rooms) or Classic Hybrid DSP
                       </Text>
                     </View>
                     <View style={styles.segRow}>
@@ -376,7 +376,7 @@ export const SettingsDrawerModal: React.FC<SettingsDrawerModalProps> = ({
                             style={[styles.segBtn, active && styles.segBtnActive]}
                           >
                             <Text style={[styles.segText, active && styles.segTextActive]}>
-                              {dm === 'neural_primary' ? '⚡ Tier 1.5' : 'Hybrid'}
+                              {dm === 'neural_primary' ? '⚡ Tier 2' : 'Hybrid'}
                             </Text>
                           </Pressable>
                         );

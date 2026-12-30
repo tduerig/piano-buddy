@@ -45,17 +45,17 @@ private const val NEURAL_OUT_DIM = 3
 private val NEURAL_LAT_OFFSETS = intArrayOf(-12, -1, 0, 1, 12)
 
 private const val T1_IN_DIM = 28
-private const val T1_H1_DIM = 24
+private const val T1_H1_DIM = 32
 private const val T1_LAT_TAPS = 9
 private val T1_LAT_OFFSETS = intArrayOf(-24, -19, -12, -2, -1, 0, 1, 2, 12)
-private const val T1_LAT_IN_DIM = 216
-private const val T1_H2_DIM = 24
-private const val T1_GRU_DIM = 24
-private const val T1_GRU_GATE_DIM = 72
+private const val T1_LAT_IN_DIM = 288
+private const val T1_H2_DIM = 32
+private const val T1_GRU_DIM = 32
+private const val T1_GRU_GATE_DIM = 96
 private const val T1_POST_TAPS = 6
 private val T1_POST_OFFSETS = intArrayOf(-19, -12, -1, 0, 1, 12)
-private const val T1_POST_IN_DIM = 144
-private const val T1_H3_DIM = 16
+private const val T1_POST_IN_DIM = 192
+private const val T1_H3_DIM = 24
 
 private class FastRealFft(val size: Int, val normWindowSize: Int = size) {
   private val half = size shr 1

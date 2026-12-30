@@ -17,6 +17,7 @@ import {
   LinearInputAdapterSnapshot,
   MidiNoteEvent,
   NeuralAdapterTelemetry,
+  PRETRAINED_NEURAL_WEIGHTS,
   QaClipExportOutcome,
   QaSessionRecorder,
   VoiceFilterMode,
@@ -48,7 +49,7 @@ export type InputPreference = 'mic' | 'midi' | 'dual';
 
 const STORAGE_KEY_AUDIO_CAL = 'piano_remora_audio_cal_v2';
 const STORAGE_KEY_INSTRUMENT_PROFILE = 'piano_remora_instrument_profile_v1';
-const STORAGE_KEY_NEURAL_ADAPTER = 'piano_remora_neural_adapter_v1';
+const STORAGE_KEY_NEURAL_ADAPTER = `piano_remora_neural_adapter_${PRETRAINED_NEURAL_WEIGHTS.version}`;
 const DEFAULT_GAIN_BY_PLATFORM = Platform.OS === 'ios' ? 4.0 : 1.0;
 
 /**
@@ -483,6 +484,7 @@ export function useAudioInput({
   // USB-MIDI packets arrive ~48-60 ms BEFORE the piano hammer wave peaks inside the 8192-sample CQT window.
   const midiStateHistoryForAdaptRef = useRef<Array<{ tMs: number; active: number[] }>>([]);
   const midiOnsetLogForAdaptRef = useRef<Array<{ tMs: number; midi: number }>>([]);
+  const lastAdapterStepWallRef = useRef<number>(0);
   const lastAdapterPersistWallRef = useRef<number>(0);
   const lastAutoPersistWallRef = useRef<number>(0);
   const lastProfilePersistWallRef = useRef<number>(0);
@@ -761,7 +763,7 @@ export function useAudioInput({
       .then((raw) => {
         if (!raw) return;
         const parsed = JSON.parse(raw) as Partial<LinearInputAdapterSnapshot>;
-        if (!parsed || parsed.version !== 1) return;
+        if (!parsed || parsed.modelVersion !== PRETRAINED_NEURAL_WEIGHTS.version) return;
         savedNeuralAdapterRef.current = parsed as LinearInputAdapterSnapshot;
         if (detectorRef.current?.importNeuralAdapter(parsed)) {
           telemetryRef.current = {
@@ -1147,17 +1149,32 @@ export function useAudioInput({
   }, []);
 
   const feedFloatPcm = useCallback(
-    (samples: Float32Array, sr: number, applyMicGain = true, sampleLen = samples.length) => {
+    (
+      samples: Float32Array,
+      sr: number,
+      applyMicGain = true,
+      sampleLen = samples.length,
+      alreadyRecordedInQa = false,
+    ) => {
       if (sampleLen <= 0) return;
+
+      // Always capture continuous untrimmed audio for QA WAV recording before any backlog trimming!
+      if (applyMicGain && !alreadyRecordedInQa) {
+        const qaGained = applyGainInto(samples, sampleLen, inputGainRef.current, gainScratchRef.current);
+        gainScratchRef.current = qaGained.buf;
+        qaRecorderRef.current.appendPcm(qaGained.view, qaGained.view.length, sr);
+      }
 
       // Real-time backlog guard for live mic: if an OS stall queued >250ms in one burst,
       // skip stale audio and analyze only the freshest ~140ms so detection never falls behind!
       let workSamples = samples;
       let workLen = sampleLen;
+      let backlogTrimmed = false;
       if (applyMicGain && workLen > sr * 0.25) {
         const keep = Math.round(sr * 0.14);
         workSamples = samples.subarray(workLen - keep, workLen);
         workLen = keep;
+        backlogTrimmed = true;
       }
 
       let peak = 0;
@@ -1188,10 +1205,6 @@ export function useAudioInput({
       } else {
         processedView =
           workLen === workSamples.length ? workSamples : workSamples.subarray(0, workLen);
-      }
-
-      if (applyMicGain) {
-        qaRecorderRef.current.appendPcm(processedView, processedView.length, sr);
       }
 
       const frames = detectorRef.current.processSamples(processedView);
@@ -1233,7 +1246,7 @@ export function useAudioInput({
       // Delay MIDI supervision by 48 ms (~3 hops) so MIDI note states align with the acoustic wave
       // peaking inside the 8192-sample CQT window (cuts online adaptation loss by ~8x!).
       let adapterUpdated = false;
-      if (isDualShadow && cableAutoTuneEnabledRef.current && detectorRef.current) {
+      if (isDualShadow && cableAutoTuneEnabledRef.current && detectorRef.current && !backlogTrimmed) {
         const ADAPT_ACOUSTIC_DELAY_MS = 48;
         const hist = midiStateHistoryForAdaptRef.current;
         const onsetLog = midiOnsetLogForAdaptRef.current;
@@ -1264,7 +1277,11 @@ export function useAudioInput({
         if (remainingStart > 0) {
           onsetLog.splice(0, remainingStart);
         }
-        if (alignedActive.length > 0 || alignedOnsets.length > 0) {
+        if (
+          (alignedActive.length > 0 || alignedOnsets.length > 0) &&
+          nowWall - lastAdapterStepWallRef.current >= 120
+        ) {
+          lastAdapterStepWallRef.current = nowWall;
           const adaptRes = detectorRef.current.adaptNeuralInputLayer(alignedActive, alignedOnsets);
           if (adaptRes) {
             adapterUpdated = true;
@@ -1611,24 +1628,38 @@ export function useAudioInput({
         nativeSubRef.current = emitter.addListener<NativeAudioDataPayload>('AudioData', (payload) => {
           if (!payload || payload.deltaSize === 0) return;
 
+          const sr = activeNativeSrRef.current;
+          let floatChunk: Float32Array | null = null;
+          let floatLen = 0;
+
+          if (payload.pcmFloat32 != null) {
+            floatChunk =
+              payload.pcmFloat32 instanceof Float32Array
+                ? payload.pcmFloat32
+                : Float32Array.from(payload.pcmFloat32);
+            floatLen = floatChunk.length;
+          } else if (typeof payload.encoded === 'string' && payload.encoded.length > 0) {
+            const decoded = decodeBase64Pcm16Into(payload.encoded, decodeScratchRef.current);
+            decodeScratchRef.current = decoded.out;
+            if (decoded.length > 0) {
+              floatChunk = decoded.out;
+              floatLen = decoded.length;
+            }
+          }
+          if (!floatChunk || floatLen <= 0) return;
+
+          // Always record continuous untrimmed PCM into QaSessionRecorder BEFORE any backpressure skip
+          // so Dual WAV+MIDI sessions never drop audio chunks or suffer sample-clock vs MIDI-clock drift!
+          const qaGained = applyGainInto(floatChunk, floatLen, inputGainRef.current, gainScratchRef.current);
+          gainScratchRef.current = qaGained.buf;
+          qaRecorderRef.current.appendPcm(qaGained.view, qaGained.view.length, sr);
+
           const startWall = typeof performance !== 'undefined' ? performance.now() : Date.now();
           if (startWall < nativeSkipUntilWallRef.current) {
             return;
           }
 
-          if (payload.pcmFloat32 != null) {
-            const floatChunk =
-              payload.pcmFloat32 instanceof Float32Array
-                ? payload.pcmFloat32
-                : Float32Array.from(payload.pcmFloat32);
-            feedFloatPcm(floatChunk, activeNativeSrRef.current, true);
-          } else if (typeof payload.encoded === 'string' && payload.encoded.length > 0) {
-            const decoded = decodeBase64Pcm16Into(payload.encoded, decodeScratchRef.current);
-            decodeScratchRef.current = decoded.out;
-            if (decoded.length > 0) {
-              feedFloatPcm(decoded.out, activeNativeSrRef.current, true, decoded.length);
-            }
-          }
+          feedFloatPcm(floatChunk, sr, true, floatLen, true);
 
           // Real-time RN bridge queue backpressure: if chunks arrive back-to-back (<4ms gap)
           // while processing takes >22ms, shed stale queued packets briefly so latency stays <50ms!
